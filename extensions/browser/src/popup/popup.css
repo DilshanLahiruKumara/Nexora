@@ -95,6 +95,12 @@ body {
   padding: 10px 12px;
 }
 
+.toggles-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
 .row-between {
   display: flex;
   align-items: center;

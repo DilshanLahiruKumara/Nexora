@@ -21,15 +21,57 @@
 
       <section id="status-error" class="alert hidden"></section>
 
-      <section class="card row-between">
-        <div>
-          <div class="label">Auto-Intercept Downloads</div>
-          <div class="hint">Hand off browser downloads (&ge; 1 MiB &amp; archives) to Nexora</div>
+      <section class="card toggles-card">
+        <div class="row-between">
+          <div>
+            <div class="label">Auto-Intercept Downloads</div>
+            <div class="hint">Hand off &ge; 1 MiB &amp; archives to Nexora</div>
+          </div>
+          <label class="switch">
+            <input id="toggle-intercept" type="checkbox" checked />
+            <span class="slider"></span>
+          </label>
         </div>
-        <label class="switch">
-          <input id="toggle-intercept" type="checkbox" checked />
-          <span class="slider"></span>
-        </label>
+        <div class="row-between">
+          <div>
+            <div class="label">Video Floating Panel</div>
+            <div class="hint">Show &ldquo;Download with Nexora&rdquo; on HTML5 videos</div>
+          </div>
+          <label class="switch">
+            <input id="toggle-video-panel" type="checkbox" checked />
+            <span class="slider"></span>
+          </label>
+        </div>
+        <div class="row-between">
+          <div>
+            <div class="label">Batch Selection Button</div>
+            <div class="hint">Offer batch download when selecting links</div>
+          </div>
+          <label class="switch">
+            <input id="toggle-batch-btn" type="checkbox" checked />
+            <span class="slider"></span>
+          </label>
+        </div>
+        <div class="row-between">
+          <div>
+            <div class="label">Mini Progress Overlay</div>
+            <div class="hint">Top-right floating progress card in tab</div>
+          </div>
+          <label class="switch">
+            <input id="toggle-mini-progress" type="checkbox" checked />
+            <span class="slider"></span>
+          </label>
+        </div>
+        <div class="row-between">
+          <div>
+            <div class="label">Ask Before Downloading</div>
+            <div class="hint">Open Desktop Download Info dialog</div>
+          </div>
+          <label class="switch">
+            <input id="toggle-ask-confirm" type="checkbox" />
+            <span class="slider"></span>
+          </label>
+        </div>
       </section>
 
       <section class="card stats-grid">

@@ -1,15 +1,17 @@
 import React from 'react';
 import { formatBytes, colorForInterface } from '../format';
-import { InterfaceProgress, XRayCell } from '../types';
+import { InterfaceProgress, WorkerProgress, XRayCell } from '../types';
 
 interface Props {
   cells: XRayCell[];
   interfaces: InterfaceProgress[];
+  workers?: WorkerProgress[];
 }
 
-export const XRayBlockMap: React.FC<Props> = ({ cells, interfaces }) => {
+export const XRayBlockMap: React.FC<Props> = ({ cells, interfaces, workers = [] }) => {
   const ifaceIds = interfaces.map((i) => i.id);
   const nameById = new Map(interfaces.map((i) => [i.id, i.name]));
+  const activeRegions = new Set(workers.map((w) => w.active_region_index));
 
   if (!cells || cells.length === 0) {
     return (
@@ -49,19 +51,20 @@ export const XRayBlockMap: React.FC<Props> = ({ cells, interfaces }) => {
       <div className="grid grid-cols-12 sm:grid-cols-20 md:grid-cols-24 lg:grid-cols-30 gap-1" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(12px, 1fr))' }}>
         {cells.map((cell) => {
           const ifaceName = cell.iface_id ? nameById.get(cell.iface_id) || cell.iface_id : 'Unassigned';
+          const isWorkerActive = activeRegions.has(cell.index);
           const title = `Region #${cell.index + 1}: ${formatBytes(cell.start_offset)} – ${formatBytes(cell.end_offset)}\nState: ${cell.state}\nInterface: ${ifaceName}`;
 
           let bgStyle: React.CSSProperties | undefined;
           let cls = 'h-3 rounded-[3px] transition-all duration-200 ';
 
-          if (cell.state === 'pending') {
+          if (cell.state === 'pending' && !isWorkerActive) {
             cls += 'bg-slate-200 dark:bg-slate-800';
           } else if (cell.state === 'stolen') {
             cls += 'bg-amber-400 ring-1 ring-amber-300/60';
-          } else if (cell.state === 'active') {
+          } else if (cell.state === 'active' || isWorkerActive) {
             const c = colorForInterface(cell.iface_id || '', ifaceIds);
-            cls += 'animate-pulse ring-1 ring-white/50';
-            bgStyle = { backgroundColor: c.hex, opacity: 0.78 };
+            cls += 'animate-pulse ring-2 ring-white/80';
+            bgStyle = { backgroundColor: c.hex, opacity: 0.9 };
           } else {
             const c = colorForInterface(cell.iface_id || '', ifaceIds);
             bgStyle = { backgroundColor: c.hex };

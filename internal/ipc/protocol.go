@@ -19,12 +19,15 @@ const (
 type MessageType string
 
 const (
-	MsgPing          MessageType = "ping"
-	MsgStatus        MessageType = "status"
-	MsgAddDownload   MessageType = "add_download"
-	MsgRefreshJob    MessageType = "refresh_job"
-	MsgOpenUI        MessageType = "open_ui"
-	MsgMediaDetected MessageType = "media_detected"
+	MsgPing              MessageType = "ping"
+	MsgStatus            MessageType = "status"
+	MsgAddDownload       MessageType = "add_download"
+	MsgAddBatchDownloads MessageType = "add_batch_downloads"
+	MsgAddTorrent        MessageType = "add_torrent"
+	MsgGetProgress       MessageType = "get_progress"
+	MsgRefreshJob        MessageType = "refresh_job"
+	MsgOpenUI            MessageType = "open_ui"
+	MsgMediaDetected     MessageType = "media_detected"
 )
 
 // Message is the versioned request envelope sent over Native Messaging and Named Pipes.
@@ -70,6 +73,27 @@ type MediaDetectedPayload struct {
 	SourcePageURL string            `json:"source_page_url,omitempty"`
 	TabTitle      string            `json:"tab_title,omitempty"`
 	Headers       map[string]string `json:"headers,omitempty"`
+}
+
+// AddBatchDownloadsPayload submits multiple selected links from a browser tab.
+type AddBatchDownloadsPayload struct {
+	Items []AddDownloadPayload `json:"items"`
+}
+
+// AddTorrentPayload submits a magnet URI or torrent file path/base64 from a browser.
+type AddTorrentPayload struct {
+	MagnetOrPath  string `json:"magnet_or_path"`
+	TorrentBase64 string `json:"torrent_base64,omitempty"`
+}
+
+// ProgressSummaryItem provides lightweight active download progress for browser overlays.
+type ProgressSummaryItem struct {
+	ID              string  `json:"id"`
+	Filename        string  `json:"filename"`
+	Status          string  `json:"status"`
+	TotalSize       int64   `json:"total_size"`
+	DownloadedBytes int64   `json:"downloaded_bytes"`
+	SpeedBps        float64 `json:"speed_bps"`
 }
 
 // StatusPayload describes daemon health and interception readiness.

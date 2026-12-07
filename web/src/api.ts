@@ -1,5 +1,7 @@
 import {
+  CategoryRule,
   DetectedMedia,
+  DownloadQueue,
   InterfaceOverview,
   Job,
   MediaInfo,
@@ -8,6 +10,8 @@ import {
   Settings,
   TelemetryFrame,
   ToolsStatusReport,
+  TorrentProbeInfo,
+  TorrentSnapshot,
 } from './types';
 
 const TOKEN_STORAGE_KEY = 'nexora_session_token';
@@ -96,6 +100,64 @@ export const api = {
     apiFetch<Job>('/api/v1/media/download', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+  updateJobOptions: (id: string, patch: Record<string, unknown>) =>
+    apiFetch<Job>(`/api/v1/jobs/${encodeURIComponent(id)}/options`, {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
+  openJobFolder: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/v1/jobs/${encodeURIComponent(id)}/open-folder`, {
+      method: 'POST',
+    }),
+  getCategories: () => apiFetch<{ categories: CategoryRule[] }>('/api/v1/categories'),
+  saveCategory: (c: CategoryRule) =>
+    apiFetch<CategoryRule>('/api/v1/categories', { method: 'PUT', body: JSON.stringify(c) }),
+  deleteCategory: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/v1/categories/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  getQueues: () => apiFetch<{ queues: DownloadQueue[] }>('/api/v1/queues'),
+  saveQueue: (q: DownloadQueue) =>
+    apiFetch<DownloadQueue>('/api/v1/queues', { method: 'PUT', body: JSON.stringify(q) }),
+  deleteQueue: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/v1/queues/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  reorderQueue: (id: string, jobIds: string[]) =>
+    apiFetch<{ ok: boolean }>(`/api/v1/queues/${encodeURIComponent(id)}/reorder`, {
+      method: 'POST',
+      body: JSON.stringify({ job_ids: jobIds }),
+    }),
+  getTorrents: () => apiFetch<{ torrents: TorrentSnapshot[] }>('/api/v1/torrents'),
+  probeTorrent: (payload: { magnet_or_path?: string; torrent_base64?: string }) =>
+    apiFetch<TorrentProbeInfo>('/api/v1/torrents/probe', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  addTorrent: (payload: Record<string, unknown>) =>
+    apiFetch<TorrentSnapshot>('/api/v1/torrents', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateTorrentFiles: (id: string, selectedFiles: number[]) =>
+    apiFetch<TorrentSnapshot>(`/api/v1/torrents/${encodeURIComponent(id)}/files`, {
+      method: 'POST',
+      body: JSON.stringify({ selected_files: selectedFiles }),
+    }),
+  torrentAction: (id: string, action: 'pause' | 'resume' | 'stop-seeding') =>
+    apiFetch<TorrentSnapshot>(`/api/v1/torrents/${encodeURIComponent(id)}/${action}`, {
+      method: 'POST',
+    }),
+  deleteTorrent: (id: string, deleteFiles: boolean) =>
+    apiFetch<{ ok: boolean }>(
+      `/api/v1/torrents/${encodeURIComponent(id)}?delete_files=${deleteFiles}`,
+      { method: 'DELETE' }
+    ),
+  confirmPending: (id: string, overrides: Record<string, unknown>) =>
+    apiFetch<Job>(`/api/v1/pending/${encodeURIComponent(id)}/confirm`, {
+      method: 'POST',
+      body: JSON.stringify(overrides),
+    }),
+  dismissPending: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/v1/pending/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
     }),
 };
 

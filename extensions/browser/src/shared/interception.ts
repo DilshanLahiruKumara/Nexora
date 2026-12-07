@@ -3,6 +3,11 @@ export interface InterceptionSettings {
   minSizeBytes: number;
   bypassHosts: string[];
   ignoredExtensions: string[];
+  videoFloatingPanel: boolean;
+  batchSelectionButton: boolean;
+  miniProgressOverlay: boolean;
+  askBeforeDownloading: boolean;
+  dismissedOverlayHosts: string[];
 }
 
 export const DEFAULT_INTERCEPTION_SETTINGS: InterceptionSettings = {
@@ -10,6 +15,11 @@ export const DEFAULT_INTERCEPTION_SETTINGS: InterceptionSettings = {
   minSizeBytes: 1024 * 1024, // 1 MiB minimum unless explicit archive/binary extension matches
   bypassHosts: [],
   ignoredExtensions: ['.htm', '.html', '.txt', '.json', '.xml', '.css', '.js', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.ico', '.pdf'],
+  videoFloatingPanel: true,
+  batchSelectionButton: true,
+  miniProgressOverlay: true,
+  askBeforeDownloading: false,
+  dismissedOverlayHosts: [],
 };
 
 const ALWAYS_INTERCEPT_EXTENSIONS = new Set([

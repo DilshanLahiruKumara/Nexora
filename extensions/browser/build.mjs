@@ -140,6 +140,19 @@ async function build() {
       sourcemap: false,
     });
 
+    await esbuild.build({
+      entryPoints: {
+        content: join(srcDir, 'content', 'overlay.ts'),
+      },
+      outdir: outDir,
+      bundle: true,
+      format: 'iife',
+      target: 'es2022',
+      platform: 'browser',
+      minify: false,
+      sourcemap: false,
+    });
+
     copyFileSync(join(manifestsDir, `${target}.json`), join(outDir, 'manifest.json'));
     copyFileSync(join(srcDir, 'popup', 'popup.html'), join(outDir, 'popup.html'));
     copyFileSync(join(srcDir, 'popup', 'popup.css'), join(outDir, 'popup.css'));

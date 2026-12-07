@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/nexora-dl/nexora/internal/netif"
+	"github.com/nexora-dl/nexora/internal/scheduler"
 	"github.com/nexora-dl/nexora/internal/storage"
 )
 
@@ -312,5 +313,54 @@ func TestMaxBytesNonAlignedRangedBenchmark(t *testing.T) {
 	}
 	if res.SHA256 != wantSHA {
 		t.Fatalf("prefix SHA-256 mismatch: got %s want %s", res.SHA256, wantSHA)
+	}
+}
+
+func TestLivePerConnectionWorkerTelemetryAndJobRateCap(t *testing.T) {
+	const totalSize = 4 * 1024 * 1024
+	payload, wantSHA, err := makePayloadAndHash(totalSize)
+	if err != nil {
+		t.Fatalf("makePayload: %v", err)
+	}
+
+	srv := newRangeTestServer(payload, `"workers-etag"`, 0, nil)
+	defer srv.Close()
+
+	// Cap at 4 MiB/s with multiple workers so telemetry ticks fire cleanly in < 1.5s.
+	jobBucket := scheduler.NewTokenBucket(4 * 1024 * 1024)
+	var sawWorkers bool
+	var maxWorkerCount int
+
+	outPath := filepath.Join(t.TempDir(), "workers.bin")
+	res, err := Download(context.Background(), Config{
+		URL:              srv.URL + "/workers.bin",
+		OutputPath:       outPath,
+		Interfaces:       testInterfaces(),
+		JobBucket:        jobBucket,
+		MaxConnsPerIface: 2,
+		ComputeSHA256:    true,
+		ClientFactory:    testClientFactory(srv),
+		OnProgress: func(snap ProgressSnapshot) {
+			if len(snap.Workers) > 0 {
+				sawWorkers = true
+				if len(snap.Workers) > maxWorkerCount {
+					maxWorkerCount = len(snap.Workers)
+				}
+				for _, w := range snap.Workers {
+					if w.WorkerID <= 0 || w.InterfaceName == "" || w.State == "" {
+						t.Errorf("incomplete worker row: %+v", w)
+					}
+				}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("Download failed: %v", err)
+	}
+	if res.SHA256 != wantSHA {
+		t.Fatalf("SHA-256 mismatch: got %s want %s", res.SHA256, wantSHA)
+	}
+	if !sawWorkers || maxWorkerCount == 0 {
+		t.Fatalf("expected live ProgressSnapshot.Workers telemetry rows, sawWorkers=%v", sawWorkers)
 	}
 }

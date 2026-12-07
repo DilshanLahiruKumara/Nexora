@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -51,6 +52,7 @@ type Config struct {
 	Interfaces           []InterfaceSpec
 	GlobalLimitBps       int64
 	ExternalGlobalBucket *scheduler.TokenBucket // optional shared bucket (e.g. Polite Mode)
+	JobBucket            *scheduler.TokenBucket // optional per-job live speed cap
 	Budget               scheduler.BoostBudgetPolicy
 	MaxConnsPerIface     int
 	SlidingWindowBytes int64
@@ -80,21 +82,36 @@ type InterfaceProgress struct {
 	Steals          int64   `json:"steals"`
 }
 
+// WorkerProgress captures live per-connection telemetry for the IDM-style
+// Live Connection Breakdown Table and active X-Ray cell pulse indicators.
+type WorkerProgress struct {
+	WorkerID          int     `json:"worker_id"`
+	InterfaceID       string  `json:"interface_id"`
+	InterfaceName     string  `json:"interface_name"`
+	DownloadedBytes   int64   `json:"downloaded_bytes"`
+	SpeedBps          float64 `json:"speed_bps"`
+	RangeStart        int64   `json:"range_start"`
+	RangeEnd          int64   `json:"range_end"`
+	State             string  `json:"state"`
+	ActiveRegionIndex int     `json:"active_region_index"`
+}
+
 // ProgressSnapshot captures live global and per-interface download metrics.
 type ProgressSnapshot struct {
-	Filename             string              `json:"filename"`
-	FinalPath            string              `json:"final_path"`
-	TotalSize            int64               `json:"total_size"`
-	DownloadedBytes      int64               `json:"downloaded_bytes"`
-	ResumedBytes         int64               `json:"resumed_bytes"`
-	SessionBytes         int64               `json:"session_bytes"`
-	SpeedBps             float64             `json:"speed_bps"`
-	ETASeconds           float64             `json:"eta_seconds"`
-	FrontierOffset       int64               `json:"frontier_offset"`
-	WindowEndOffset      int64               `json:"window_end_offset"`
+	Filename             string               `json:"filename"`
+	FinalPath            string               `json:"final_path"`
+	TotalSize            int64                `json:"total_size"`
+	DownloadedBytes      int64                `json:"downloaded_bytes"`
+	ResumedBytes         int64                `json:"resumed_bytes"`
+	SessionBytes         int64                `json:"session_bytes"`
+	SpeedBps             float64              `json:"speed_bps"`
+	ETASeconds           float64              `json:"eta_seconds"`
+	FrontierOffset       int64                `json:"frontier_offset"`
+	WindowEndOffset      int64                `json:"window_end_offset"`
 	TotalSteals          int64                `json:"total_steals"`
 	SingleStreamFallback bool                 `json:"single_stream_fallback"`
 	Interfaces           []InterfaceProgress  `json:"interfaces"`
+	Workers              []WorkerProgress     `json:"workers,omitempty"`
 	BlockMap             []scheduler.XRayCell `json:"block_map,omitempty"`
 }
 
@@ -403,6 +420,7 @@ func Download(ctx context.Context, cfg Config) (*Result, error) {
 		pool:         pool,
 		globalBucket: globalBucket,
 		runtimes:     make(map[string]*ifaceRuntime, len(runtimes)),
+		workers:      make(map[uint64]*workerTelemetry),
 		resumedBytes: resumedBytes,
 		startTime:    startTime,
 		finalPath:    finalPath,
@@ -489,6 +507,20 @@ func Download(ctx context.Context, cfg Config) (*Result, error) {
 	}, nil
 }
 
+type workerTelemetry struct {
+	workerID    int
+	ifaceID     string
+	ifaceName   string
+	downloaded  int64
+	speedBps    float64
+	rangeStart  int64
+	rangeEnd    int64
+	state       string
+	activeCell  int
+	lastSample  time.Time
+	sampleBytes int64
+}
+
 type coordinator struct {
 	cfg          Config
 	pre          *PreflightInfo
@@ -499,6 +531,10 @@ type coordinator struct {
 
 	rtMu     sync.RWMutex
 	runtimes map[string]*ifaceRuntime
+
+	workersMu    sync.Mutex
+	workers      map[uint64]*workerTelemetry
+	nextWorkerID atomic.Int32
 
 	resumedBytes int64
 	startTime    time.Time
@@ -767,7 +803,49 @@ func (c *coordinator) handleMonitorEvent(parentCtx context.Context, ev netif.Int
 	}
 }
 
+func (c *coordinator) registerWorker(lease *scheduler.Lease, rt *ifaceRuntime) *workerTelemetry {
+	startOff, _ := lease.BlockRange(lease.StartBlock)
+	_, endExcl := lease.BlockRange(lease.EndBlock)
+	wt := &workerTelemetry{
+		workerID:   int(c.nextWorkerID.Add(1)),
+		ifaceID:    rt.id,
+		ifaceName:  rt.spec.Interface.FriendlyName,
+		rangeStart: startOff,
+		rangeEnd:   endExcl - 1,
+		state:      "Connecting...",
+		activeCell: c.regionCellForOffset(startOff),
+		lastSample: time.Now(),
+	}
+	c.workersMu.Lock()
+	c.workers[lease.ID] = wt
+	c.workersMu.Unlock()
+	return wt
+}
+
+func (c *coordinator) unregisterWorker(leaseID uint64) {
+	c.workersMu.Lock()
+	delete(c.workers, leaseID)
+	c.workersMu.Unlock()
+}
+
+func (c *coordinator) regionCellForOffset(off int64) int {
+	if c.pre == nil || c.pre.TotalSize <= 0 || off <= 0 {
+		return 0
+	}
+	idx := int((off * 120) / c.pre.TotalSize)
+	if idx < 0 {
+		return 0
+	}
+	if idx >= 120 {
+		return 119
+	}
+	return idx
+}
+
 func (c *coordinator) runLeaseWorker(ctx context.Context, rt *ifaceRuntime, lease *scheduler.Lease) {
+	wt := c.registerWorker(lease, rt)
+	defer c.unregisterWorker(lease.ID)
+
 	curBlock := lease.StartBlock
 	curEnd := lease.EndBlock
 	resolved := rt.getResolvedURL()
@@ -791,6 +869,17 @@ func (c *coordinator) runLeaseWorker(ctx context.Context, rt *ifaceRuntime, leas
 		startOff, _ := lease.BlockRange(curBlock)
 		_, endOffExclusive := lease.BlockRange(curEnd)
 		endOff := endOffExclusive - 1
+
+		c.workersMu.Lock()
+		wt.rangeStart = startOff
+		wt.rangeEnd = endOff
+		wt.activeCell = c.regionCellForOffset(startOff)
+		if attempt > 0 {
+			wt.state = "Retrying"
+		} else {
+			wt.state = "Send GET..."
+		}
+		c.workersMu.Unlock()
 
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, resolved, nil)
 		if err != nil {
@@ -820,6 +909,9 @@ func (c *coordinator) runLeaseWorker(ctx context.Context, rt *ifaceRuntime, leas
 			if c.cfg.Monitor != nil {
 				c.cfg.Monitor.ReportFailure(rt.id, err.Error())
 			}
+			c.workersMu.Lock()
+			wt.state = "Retrying"
+			c.workersMu.Unlock()
 			continue
 		}
 
@@ -886,8 +978,16 @@ func (c *coordinator) runLeaseWorker(ctx context.Context, rt *ifaceRuntime, leas
 			return
 		}
 
-		lr := scheduler.NewLimitedReader(ctx, resp.Body, rt.bucket, c.globalBucket)
-		streamErr := c.consumeBlocksFromStream(ctx, rt, lease, lr, &curBlock, &curEnd)
+		c.workersMu.Lock()
+		if lease.IsDuplicate || lease.StolenFrom != 0 {
+			wt.state = "Tail-Stealing"
+		} else {
+			wt.state = "Receiving data..."
+		}
+		c.workersMu.Unlock()
+
+		lr := scheduler.NewLimitedReader(ctx, resp.Body, rt.bucket, c.globalBucket, c.cfg.JobBucket)
+		streamErr := c.consumeBlocksFromStream(ctx, rt, lease, wt, lr, &curBlock, &curEnd)
 		_ = resp.Body.Close()
 
 		if streamErr == nil {
@@ -910,6 +1010,7 @@ func (c *coordinator) consumeBlocksFromStream(
 	ctx context.Context,
 	rt *ifaceRuntime,
 	lease *scheduler.Lease,
+	wt *workerTelemetry,
 	r io.Reader,
 	curBlock *int64,
 	curEnd *int64,
@@ -927,6 +1028,10 @@ func (c *coordinator) consumeBlocksFromStream(
 		bIdx := *curBlock
 		bStart, bEnd := lease.BlockRange(bIdx)
 		bLen := int(bEnd - bStart)
+
+		c.workersMu.Lock()
+		wt.activeCell = c.regionCellForOffset(bStart)
+		c.workersMu.Unlock()
 
 		buf := c.pool.Get()
 		if cap(buf) < bLen {
@@ -951,6 +1056,25 @@ func (c *coordinator) consumeBlocksFromStream(
 					instBps = float64(readOff) / elapsed
 				}
 				c.sched.RecordProgress(lease.ID, lease.Generation, int64(n), instBps)
+
+				now := time.Now()
+				c.workersMu.Lock()
+				wt.downloaded += int64(n)
+				wt.sampleBytes += int64(n)
+				dt := now.Sub(wt.lastSample).Seconds()
+				if dt >= 0.15 {
+					curInst := float64(wt.sampleBytes) / dt
+					if wt.speedBps == 0 {
+						wt.speedBps = curInst
+					} else {
+						wt.speedBps = 0.35*curInst + 0.65*wt.speedBps
+					}
+					wt.sampleBytes = 0
+					wt.lastSample = now
+				} else if wt.speedBps == 0 {
+					wt.speedBps = instBps
+				}
+				c.workersMu.Unlock()
 			}
 			if err != nil {
 				if errors.Is(err, io.EOF) && readOff == bLen {
@@ -1028,6 +1152,26 @@ func (c *coordinator) emitProgress() {
 		eta = float64(snap.TotalSize-snap.CompletedBytes) / speedBps
 	}
 
+	c.workersMu.Lock()
+	workerList := make([]WorkerProgress, 0, len(c.workers))
+	for _, w := range c.workers {
+		workerList = append(workerList, WorkerProgress{
+			WorkerID:          w.workerID,
+			InterfaceID:       w.ifaceID,
+			InterfaceName:     w.ifaceName,
+			DownloadedBytes:   w.downloaded,
+			SpeedBps:          w.speedBps,
+			RangeStart:        w.rangeStart,
+			RangeEnd:          w.rangeEnd,
+			State:             w.state,
+			ActiveRegionIndex: w.activeCell,
+		})
+	}
+	c.workersMu.Unlock()
+	sort.Slice(workerList, func(i, j int) bool {
+		return workerList[i].WorkerID < workerList[j].WorkerID
+	})
+
 	c.cfg.OnProgress(ProgressSnapshot{
 		Filename:        filepath.Base(c.finalPath),
 		FinalPath:       c.finalPath,
@@ -1041,6 +1185,7 @@ func (c *coordinator) emitProgress() {
 		WindowEndOffset: snap.WindowEndOffset,
 		TotalSteals:     snap.TotalSteals,
 		Interfaces:      ifaces,
+		Workers:         workerList,
 		BlockMap:        c.sched.BlockMap(120),
 	})
 }
@@ -1101,7 +1246,7 @@ func downloadSingleStream(
 		}
 	}()
 
-	lr := scheduler.NewLimitedReader(ctx, resp.Body, primaryRT.bucket, globalBucket)
+	lr := scheduler.NewLimitedReader(ctx, resp.Body, primaryRT.bucket, globalBucket, cfg.JobBucket)
 	buf := make([]byte, 256*1024)
 	var written int64
 	lastTick := time.Now()
@@ -1141,6 +1286,17 @@ func downloadSingleStream(
 						SpeedBps:        spd,
 						DownloadedBytes: written,
 						CapBytes:        primaryRT.spec.CapBytes,
+					}},
+					Workers: []WorkerProgress{{
+						WorkerID:          1,
+						InterfaceID:       primaryRT.id,
+						InterfaceName:     primaryRT.spec.Interface.FriendlyName,
+						DownloadedBytes:   written,
+						SpeedBps:          spd,
+						RangeStart:        0,
+						RangeEnd:          pre.TotalSize - 1,
+						State:             "Receiving data...",
+						ActiveRegionIndex: 0,
 					}},
 				})
 			}

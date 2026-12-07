@@ -43,9 +43,13 @@
   - Native Go HLS (`.m3u8` master/variant/fMP4/byterange + pure-Go AES-128-CBC decryption) and DASH (`.mpd` `SegmentTemplate`/`SegmentTimeline`/`SegmentList`) multi-interface segment scheduler with SQLite WAL segment resume, Boost Budget, and Polite Mode.
   - `FFmpeg` lossless remuxer, audio extractor (`MP3 320k`, `M4A`), subtitle embedder, and real-time `-progress pipe:1` muxing telemetry (`StatusMuxing`).
   - Sidecar manager (`nexora tools status|install`), `nexora media probe|download`, Daemon REST endpoints (`/api/v1/media/probe`, `/api/v1/media/download`, `/api/v1/tools/status`), and Desktop UI **Media & Video** tab + rolling EWMA Speed Graph scale + custom Nexora SVG favicon.
-- **Milestone 3.2 (Next):**
-  - `anacrolix/torrent` bound strictly to user-selected interface with kill-switch.
-  - Wails single native `.exe` packaging, reproducible GitHub Actions CI, SHA-256 checksums, SignPath Foundation OSS signing.
+- **Milestone 3.2 (Complete):**
+  - Pure-Go `anacrolix/torrent` BitTorrent & Magnet engine (`internal/torrent/`) pinned strictly to a single unlimited interface (`IP_UNICAST_IF` + `LocalAddr`) with a hard OS-monitored **Kill-Switch** (`paused_killswitch`, zero metered data leak), selective file downloading, seed ratio caps, and `nexora torrent` CLI.
+  - Full IDM backend parity: live per-connection worker telemetry (`WorkerProgress`), live per-job speed cap & completion actions (`Open File`, `Open Folder`, `Shutdown`), multi-queue Sun–Sat day-of-week scheduler with retries & post-queue actions, custom editable category rules, batch IPC (`add_batch_downloads`), and optional `confirm_browser_downloads` confirmation flow.
+  - Chrome Web Store compliant MV3 Extension v0.6.0 (`chrome`/`edge`/`firefox`) with Shadow DOM in-page overlays (Floating Video Pill, Batch Link Selection Pill, Top-Right Mini Progress Card) & 3 context menus.
+  - Redesigned Desktop UI: expandable IDM-style Categories Tree, 3-tab `JobInspector` (Live Per-Connection Breakdown Table + pulsing X-Ray + live Speed Limiter + On Completion), `DownloadInfoModal`, `TorrentsView` (with Kill-Switch shield), `SchedulerView` (with Sun–Sat day pills), and compact/detailed multi-select bulk actions.
+- **Milestone 3.3 (Next):**
+  - Native Windows GUI window packaging (Wails / WebView2 + custom `.ico`), Inno Setup installer, reproducible GitHub Actions CI/CD release builds, SHA-256 checksums, SignPath Foundation OSS signing.
 
 ## Phase 4 — Pro Ecosystem (V2)
 - Per-download HTTP/SOCKS5 proxy routing.

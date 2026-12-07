@@ -7,10 +7,20 @@ import {
   shouldInterceptDownload,
 } from '../shared/interception';
 import { parseMediaCandidate } from '../shared/media';
-import { sendAddDownload, sendMediaDetected, sendOpenUI, sendPing } from '../shared/native';
-import { DetectedMediaItem } from '../shared/protocol';
+import {
+  sendAddDownload,
+  sendAddTorrent,
+  sendBatchDownloads,
+  sendGetProgress,
+  sendMediaDetected,
+  sendOpenUI,
+  sendPing,
+} from '../shared/native';
+import { AddDownloadPayload, DetectedMediaItem } from '../shared/protocol';
 
-const CONTEXT_MENU_ID = 'nexora-download-with';
+const CONTEXT_MENU_SINGLE = 'nexora-download-with';
+const CONTEXT_MENU_BATCH = 'nexora-download-selected-links';
+const CONTEXT_MENU_MAGNET = 'nexora-add-magnet';
 const MAX_MEDIA_PER_TAB = 25;
 
 // In-memory cache of detected media candidates per tabId (cleared when tab closes).
@@ -30,11 +40,37 @@ function updateBadge(tabId: number): void {
 function registerContextMenu(): void {
   chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create({
-      id: CONTEXT_MENU_ID,
+      id: CONTEXT_MENU_SINGLE,
       title: 'Download with Nexora',
-      contexts: ['link', 'video', 'audio'],
+      contexts: ['link', 'video', 'audio', 'image'],
+    });
+    chrome.contextMenus.create({
+      id: CONTEXT_MENU_BATCH,
+      title: 'Download All Selected Links with Nexora',
+      contexts: ['selection'],
+    });
+    chrome.contextMenus.create({
+      id: CONTEXT_MENU_MAGNET,
+      title: 'Add Magnet Link to Nexora',
+      contexts: ['link'],
+      targetUrlPatterns: ['magnet:*'],
     });
   });
+}
+
+function notifyMiniProgress(tabId?: number): void {
+  if (tabId !== undefined && tabId >= 0) {
+    chrome.tabs.sendMessage(tabId, { action: 'showMiniProgress' }).catch(() => {});
+    return;
+  }
+  chrome.tabs
+    .query({ active: true, currentWindow: true })
+    .then((tabs) => {
+      if (tabs[0]?.id !== undefined) {
+        chrome.tabs.sendMessage(tabs[0].id, { action: 'showMiniProgress' }).catch(() => {});
+      }
+    })
+    .catch(() => {});
 }
 
 chrome.runtime.onInstalled.addListener(() => {
@@ -90,17 +126,43 @@ chrome.webRequest.onHeadersReceived.addListener(
 
 // Right-click context menu handoff
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
-  if (info.menuItemId !== CONTEXT_MENU_ID) return;
-  const targetUrl = info.linkUrl || info.srcUrl || '';
-  if (!isSupportedHttpUrl(targetUrl)) return;
+  const linkUrl = info.linkUrl || info.srcUrl || '';
 
-  const headers = await collectRequestHeaders(targetUrl, info.pageUrl || tab?.url);
-  await sendAddDownload({
-    url: targetUrl,
-    filename: extractFilenameFromUrl(targetUrl) || undefined,
+  if (info.menuItemId === CONTEXT_MENU_MAGNET && /^magnet:\?/i.test(linkUrl)) {
+    await sendAddTorrent(linkUrl);
+    return;
+  }
+
+  if (info.menuItemId === CONTEXT_MENU_BATCH && info.selectionText) {
+    const matches = info.selectionText.match(/https?:\/\/[^\s"'<>]+/gi) || [];
+    const unique = Array.from(new Set(matches));
+    if (unique.length > 0) {
+      const items: AddDownloadPayload[] = unique.map((u) => ({
+        url: u,
+        filename: extractFilenameFromUrl(u) || undefined,
+        source_page_url: info.pageUrl || tab?.url,
+      }));
+      await sendBatchDownloads(items);
+      notifyMiniProgress(tab?.id);
+    }
+    return;
+  }
+
+  if (info.menuItemId !== CONTEXT_MENU_SINGLE) return;
+  if (/^magnet:\?/i.test(linkUrl)) {
+    await sendAddTorrent(linkUrl);
+    return;
+  }
+  if (!isSupportedHttpUrl(linkUrl)) return;
+
+  const headers = await collectRequestHeaders(linkUrl, info.pageUrl || tab?.url);
+  const resp = await sendAddDownload({
+    url: linkUrl,
+    filename: extractFilenameFromUrl(linkUrl) || undefined,
     source_page_url: info.pageUrl || tab?.url,
     headers,
   });
+  if (resp.ok) notifyMiniProgress(tab?.id);
 });
 
 // Automatic browser download interception
@@ -143,6 +205,7 @@ chrome.downloads.onCreated.addListener((item) => {
         } catch {
           // ignore if browser already removed item
         }
+        notifyMiniProgress();
       } else {
         try {
           await chrome.downloads.resume(item.id);
@@ -156,8 +219,8 @@ chrome.downloads.onCreated.addListener((item) => {
   })();
 });
 
-// Popup RPC router
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+// Popup & Content Script RPC router
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   (async () => {
     switch (message?.action) {
       case 'getPopupState': {
@@ -176,11 +239,55 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         return;
       }
 
+      case 'getTabMedia': {
+        const tabId = sender.tab?.id ?? -1;
+        const media = tabId >= 0 ? Array.from(tabMedia.get(tabId)?.values() || []) : [];
+        sendResponse({ media: media.sort((a, b) => b.detected_at - a.detected_at) });
+        return;
+      }
+
+      case 'updateSettings': {
+        const current = await loadInterceptionSettings();
+        const next = { ...current, ...(message.patch || {}) };
+        await saveInterceptionSettings(next);
+        sendResponse({ ok: true, settings: next });
+        return;
+      }
+
       case 'toggleInterception': {
         const current = await loadInterceptionSettings();
         const next = { ...current, enabled: Boolean(message.enabled) };
         await saveInterceptionSettings(next);
         sendResponse({ ok: true, settings: next });
+        return;
+      }
+
+      case 'dismissSiteOverlay': {
+        const host = String(message.host || '').trim().toLowerCase();
+        const current = await loadInterceptionSettings();
+        const set = new Set(current.dismissedOverlayHosts || []);
+        if (host) set.add(host);
+        const next = { ...current, dismissedOverlayHosts: Array.from(set) };
+        await saveInterceptionSettings(next);
+        sendResponse({ ok: true, settings: next });
+        return;
+      }
+
+      case 'downloadBatch': {
+        const urls = Array.isArray(message.urls) ? (message.urls as string[]) : [];
+        const items: AddDownloadPayload[] = [];
+        for (const u of urls) {
+          if (!isSupportedHttpUrl(u)) continue;
+          const headers = await collectRequestHeaders(u, message.sourcePageUrl);
+          items.push({
+            url: u,
+            filename: extractFilenameFromUrl(u) || undefined,
+            source_page_url: message.sourcePageUrl,
+            headers,
+          });
+        }
+        const resp = await sendBatchDownloads(items);
+        sendResponse(resp);
         return;
       }
 
@@ -208,6 +315,13 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           mime_type: item.mime_type,
           headers,
         });
+        if (resp.ok) notifyMiniProgress(sender.tab?.id);
+        sendResponse(resp);
+        return;
+      }
+
+      case 'getProgress': {
+        const resp = await sendGetProgress();
         sendResponse(resp);
         return;
       }

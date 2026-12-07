@@ -38,17 +38,18 @@ type InterfacePref struct {
 // Settings stores persistent global daemon, scheduler, Polite Mode, and Boost
 // Budget settings.
 type Settings struct {
-	DownloadDir         string                   `json:"download_dir"`
-	MaxConcurrentJobs   int                      `json:"max_concurrent_jobs"`
-	AutoCategorize      bool                     `json:"auto_categorize"`
-	GlobalLimitBps      int64                    `json:"global_limit_bps"`
-	MaxConnsPerIface    int                      `json:"max_conns_per_iface"`
-	Polite              netif.PoliteConfig       `json:"polite"`
-	Budget              scheduler.BoostBudgetPolicy `json:"budget"`
-	Schedule            TimeWindow               `json:"schedule"`
-	PostQueueAction     PostQueueAction          `json:"post_queue_action"`
-	AllowPowerActions   bool                     `json:"allow_power_actions"`
-	InterfacePrefs      map[string]InterfacePref `json:"interface_prefs"`
+	DownloadDir             string                      `json:"download_dir"`
+	MaxConcurrentJobs       int                         `json:"max_concurrent_jobs"`
+	AutoCategorize          bool                        `json:"auto_categorize"`
+	ConfirmBrowserDownloads bool                        `json:"confirm_browser_downloads"`
+	GlobalLimitBps          int64                       `json:"global_limit_bps"`
+	MaxConnsPerIface        int                         `json:"max_conns_per_iface"`
+	Polite                  netif.PoliteConfig          `json:"polite"`
+	Budget                  scheduler.BoostBudgetPolicy `json:"budget"`
+	Schedule                TimeWindow                  `json:"schedule"`
+	PostQueueAction         PostQueueAction             `json:"post_queue_action"`
+	AllowPowerActions       bool                        `json:"allow_power_actions"`
+	InterfacePrefs          map[string]InterfacePref    `json:"interface_prefs"`
 }
 
 // DefaultSettings returns safe production defaults.
@@ -95,13 +96,19 @@ type Job struct {
 	Filename         string                     `json:"filename"`
 	FinalPath        string                     `json:"final_path"`
 	Category         string                     `json:"category"`
+	QueueID          string                     `json:"queue_id,omitempty"`
 	RecipeID         string                     `json:"recipe_id,omitempty"`
+	Description      string                     `json:"description,omitempty"`
 	Status           JobStatus                  `json:"status"`
 	Priority         int                        `json:"priority"`
 	TotalSize        int64                      `json:"total_size"`
 	DownloadedBytes  int64                      `json:"downloaded_bytes"`
 	ResumedBytes     int64                      `json:"resumed_bytes"`
 	SpeedBps         float64                    `json:"speed_bps"`
+	SpeedLimitBps    int64                      `json:"speed_limit_bps,omitempty"`
+	CompletionAction string                     `json:"completion_action,omitempty"`
+	RetryCount       int                        `json:"retry_count,omitempty"`
+	MaxRetries       int                        `json:"max_retries,omitempty"`
 	ETASeconds       float64                    `json:"eta_seconds"`
 	TotalSteals      int64                      `json:"total_steals"`
 	SingleStream     bool                       `json:"single_stream_fallback"`
@@ -127,6 +134,7 @@ type Job struct {
 	UpdatedAt        int64                      `json:"updated_at"`
 	CompletedAt      int64                      `json:"completed_at,omitempty"`
 	Interfaces       []engine.InterfaceProgress `json:"interfaces,omitempty"`
+	Workers          []engine.WorkerProgress    `json:"workers,omitempty"`
 	BlockMap         []scheduler.XRayCell       `json:"block_map,omitempty"`
 }
 
@@ -208,6 +216,20 @@ CREATE TABLE IF NOT EXISTS recipes (
 	data    TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS categories (
+	id      TEXT PRIMARY KEY,
+	name    TEXT NOT NULL,
+	builtin INTEGER NOT NULL DEFAULT 0,
+	data    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS queues (
+	id      TEXT PRIMARY KEY,
+	name    TEXT NOT NULL,
+	builtin INTEGER NOT NULL DEFAULT 0,
+	data    TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS settings (
 	key   TEXT PRIMARY KEY,
 	value TEXT NOT NULL
@@ -224,6 +246,14 @@ CREATE TABLE IF NOT EXISTS settings (
 		return nil, err
 	}
 	if err := s.seedBuiltinRecipes(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := s.seedBuiltinCategories(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := s.seedBuiltinQueues(); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -261,6 +291,12 @@ func (s *Store) ensureJobColumns() error {
 		{"convert_preset", `ALTER TABLE jobs ADD COLUMN convert_preset TEXT NOT NULL DEFAULT '';`},
 		{"use_chrome_tls", `ALTER TABLE jobs ADD COLUMN use_chrome_tls INTEGER NOT NULL DEFAULT 0;`},
 		{"media_spec_json", `ALTER TABLE jobs ADD COLUMN media_spec_json TEXT NOT NULL DEFAULT '';`},
+		{"queue_id", `ALTER TABLE jobs ADD COLUMN queue_id TEXT NOT NULL DEFAULT 'main';`},
+		{"description", `ALTER TABLE jobs ADD COLUMN description TEXT NOT NULL DEFAULT '';`},
+		{"speed_limit_bps", `ALTER TABLE jobs ADD COLUMN speed_limit_bps INTEGER NOT NULL DEFAULT 0;`},
+		{"completion_action", `ALTER TABLE jobs ADD COLUMN completion_action TEXT NOT NULL DEFAULT '';`},
+		{"retry_count", `ALTER TABLE jobs ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0;`},
+		{"max_retries", `ALTER TABLE jobs ADD COLUMN max_retries INTEGER NOT NULL DEFAULT 0;`},
 	}
 	for _, m := range migrations {
 		if !existing[m.col] {
@@ -305,6 +341,9 @@ func (s *Store) SaveJob(j Job) error {
 	if j.Status == "" {
 		j.Status = StatusQueued
 	}
+	if j.QueueID == "" {
+		j.QueueID = "main"
+	}
 	ifacesJSON, _ := json.Marshal(j.Interfaces)
 	xrayJSON, _ := json.Marshal(j.BlockMap)
 
@@ -316,8 +355,9 @@ INSERT INTO jobs (
 	budget_mode, metered_cap_bytes, max_conns, scheduled_only,
 	source_page_url, headers_enc, has_auth_headers, sample_offset, sample_sha256,
 	mux_progress, media_kind, convert_preset, use_chrome_tls, media_spec_json,
+	queue_id, description, speed_limit_bps, completion_action, retry_count, max_retries,
 	sha256, error, created_at, updated_at, completed_at, ifaces_json, xray_json
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
 	url = excluded.url,
 	filename = excluded.filename,
@@ -349,6 +389,12 @@ ON CONFLICT(id) DO UPDATE SET
 	convert_preset = excluded.convert_preset,
 	use_chrome_tls = excluded.use_chrome_tls,
 	media_spec_json = excluded.media_spec_json,
+	queue_id = excluded.queue_id,
+	description = excluded.description,
+	speed_limit_bps = excluded.speed_limit_bps,
+	completion_action = excluded.completion_action,
+	retry_count = excluded.retry_count,
+	max_retries = excluded.max_retries,
 	sha256 = excluded.sha256,
 	error = excluded.error,
 	updated_at = excluded.updated_at,
@@ -362,6 +408,7 @@ ON CONFLICT(id) DO UPDATE SET
 		string(j.BudgetMode), j.MeteredCapBytes, j.MaxConnsPerIface, boolToInt(j.ScheduledOnly),
 		j.SourcePageURL, j.HeadersEnc, boolToInt(j.HasAuthHeaders), j.SampleOffset, j.SampleSHA256,
 		j.MuxProgress, j.MediaKind, j.ConvertPreset, boolToInt(j.UseChromeTLS), j.MediaSpecJSON,
+		j.QueueID, j.Description, j.SpeedLimitBps, j.CompletionAction, j.RetryCount, j.MaxRetries,
 		j.SHA256, j.Error, j.CreatedAt, j.UpdatedAt, j.CompletedAt, string(ifacesJSON), string(xrayJSON),
 	)
 	return err
@@ -375,6 +422,7 @@ SELECT id, url, filename, final_path, category, recipe_id, status, priority,
        budget_mode, metered_cap_bytes, max_conns, scheduled_only,
        source_page_url, headers_enc, has_auth_headers, sample_offset, sample_sha256,
        mux_progress, media_kind, convert_preset, use_chrome_tls, media_spec_json,
+       queue_id, description, speed_limit_bps, completion_action, retry_count, max_retries,
        sha256, error, created_at, updated_at, completed_at, ifaces_json, xray_json
 FROM jobs
 ORDER BY priority DESC, created_at ASC;`)
@@ -395,6 +443,7 @@ ORDER BY priority DESC, created_at ASC;`)
 			&budgetStr, &j.MeteredCapBytes, &j.MaxConnsPerIface, &schedOnly,
 			&j.SourcePageURL, &j.HeadersEnc, &hasAuth, &j.SampleOffset, &j.SampleSHA256,
 			&j.MuxProgress, &j.MediaKind, &j.ConvertPreset, &useChromeTLS, &j.MediaSpecJSON,
+			&j.QueueID, &j.Description, &j.SpeedLimitBps, &j.CompletionAction, &j.RetryCount, &j.MaxRetries,
 			&j.SHA256, &j.Error, &j.CreatedAt, &j.UpdatedAt, &j.CompletedAt, &ifacesJSON, &xrayJSON,
 		); err != nil {
 			return nil, err
@@ -512,4 +561,120 @@ func boolToInt(v bool) int {
 		return 1
 	}
 	return 0
+}
+
+func (s *Store) seedBuiltinCategories() error {
+	for _, c := range BuiltinCategories() {
+		var exists int
+		if err := s.db.QueryRow(`SELECT COUNT(1) FROM categories WHERE id = ?;`, c.ID).Scan(&exists); err != nil {
+			return err
+		}
+		if exists == 0 {
+			if err := s.SaveCategory(c); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Store) SaveCategory(c CategoryRule) error {
+	raw, err := json.Marshal(c)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`
+INSERT INTO categories (id, name, builtin, data) VALUES (?, ?, ?, ?)
+ON CONFLICT(id) DO UPDATE SET name = excluded.name, builtin = excluded.builtin, data = excluded.data;`,
+		c.ID, c.Name, boolToInt(c.Builtin), string(raw))
+	return err
+}
+
+func (s *Store) LoadCategories() ([]CategoryRule, error) {
+	rows, err := s.db.Query(`SELECT data FROM categories ORDER BY builtin DESC, name ASC;`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []CategoryRule
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		var c CategoryRule
+		if err := json.Unmarshal([]byte(raw), &c); err == nil {
+			out = append(out, c)
+		}
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteCategory(id string) error {
+	res, err := s.db.Exec(`DELETE FROM categories WHERE id = ? AND builtin = 0;`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("category %q not found or is built-in", id)
+	}
+	return nil
+}
+
+func (s *Store) seedBuiltinQueues() error {
+	for _, q := range BuiltinQueues() {
+		var exists int
+		if err := s.db.QueryRow(`SELECT COUNT(1) FROM queues WHERE id = ?;`, q.ID).Scan(&exists); err != nil {
+			return err
+		}
+		if exists == 0 {
+			if err := s.SaveQueue(q); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Store) SaveQueue(q DownloadQueue) error {
+	raw, err := json.Marshal(q)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`
+INSERT INTO queues (id, name, builtin, data) VALUES (?, ?, ?, ?)
+ON CONFLICT(id) DO UPDATE SET name = excluded.name, builtin = excluded.builtin, data = excluded.data;`,
+		q.ID, q.Name, boolToInt(q.Builtin), string(raw))
+	return err
+}
+
+func (s *Store) LoadQueues() ([]DownloadQueue, error) {
+	rows, err := s.db.Query(`SELECT data FROM queues ORDER BY builtin DESC, name ASC;`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []DownloadQueue
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		var q DownloadQueue
+		if err := json.Unmarshal([]byte(raw), &q); err == nil {
+			out = append(out, q)
+		}
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteQueue(id string) error {
+	res, err := s.db.Exec(`DELETE FROM queues WHERE id = ? AND builtin = 0;`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("queue %q not found or is built-in", id)
+	}
+	return nil
 }

@@ -5,6 +5,7 @@ package daemon
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +21,7 @@ import (
 	"github.com/nexora-dl/nexora/internal/ipc"
 	"github.com/nexora-dl/nexora/internal/media"
 	"github.com/nexora-dl/nexora/internal/queue"
+	"github.com/nexora-dl/nexora/internal/torrent"
 )
 
 // Config configures the Nexora background daemon server.
@@ -28,6 +30,7 @@ type Config struct {
 	DataDir     string
 	Version     string
 	Manager     *queue.Manager
+	Torrents    *torrent.Manager
 	Token       string // optional; auto-generated if empty
 	PipeName    string // optional; defaults to ipc.DefaultPipeName()
 	DisablePipe bool
@@ -126,6 +129,14 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("/api/v1/jobs", s.handleJobs)
 	mux.HandleFunc("/api/v1/recipes/", s.handleRecipeDelete)
 	mux.HandleFunc("/api/v1/recipes", s.handleRecipes)
+	mux.HandleFunc("/api/v1/categories/", s.handleCategoryDelete)
+	mux.HandleFunc("/api/v1/categories", s.handleCategories)
+	mux.HandleFunc("/api/v1/queues/", s.handleQueueAction)
+	mux.HandleFunc("/api/v1/queues", s.handleQueues)
+	mux.HandleFunc("/api/v1/torrents/probe", s.handleTorrentProbe)
+	mux.HandleFunc("/api/v1/torrents/", s.handleTorrentAction)
+	mux.HandleFunc("/api/v1/torrents", s.handleTorrents)
+	mux.HandleFunc("/api/v1/pending/", s.handlePendingAction)
 	mux.HandleFunc("/api/v1/media/probe", s.handleMediaProbe)
 	mux.HandleFunc("/api/v1/media/download", s.handleMediaDownload)
 	mux.HandleFunc("/api/v1/media", s.handleMedia)
@@ -420,6 +431,26 @@ func (s *Server) handleJobAction(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, err)
 			return
 		}
+	case action == "options" && r.Method == http.MethodPut:
+		var patch queue.JobOptionsPatch
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&patch); err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		updated, err := s.cfg.Manager.UpdateJobOptions(id, patch)
+		if err != nil {
+			writeError(w, http.StatusNotFound, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, updated)
+		return
+	case action == "open-folder" && r.Method == http.MethodPost:
+		if err := s.cfg.Manager.OpenJobFolder(id); err != nil {
+			writeError(w, http.StatusNotFound, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -466,6 +497,253 @@ func (s *Server) handleRecipeDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleCategories(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		cats, err := s.cfg.Manager.ListCategories()
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"categories": cats})
+	case http.MethodPut, http.MethodPost:
+		var cat queue.CategoryRule
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32*1024)).Decode(&cat); err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		saved, err := s.cfg.Manager.SaveCategory(cat)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, saved)
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (s *Server) handleCategoryDelete(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodDelete {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	id := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/v1/categories/"), "/")
+	if err := s.cfg.Manager.DeleteCategory(id); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleQueues(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		qs, err := s.cfg.Manager.ListQueues()
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"queues": qs})
+	case http.MethodPut, http.MethodPost:
+		var q queue.DownloadQueue
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32*1024)).Decode(&q); err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		saved, err := s.cfg.Manager.SaveQueue(q)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, saved)
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (s *Server) handleQueueAction(w http.ResponseWriter, r *http.Request) {
+	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/v1/queues/"), "/")
+	parts := strings.Split(rest, "/")
+	if rest == "" {
+		http.NotFound(w, r)
+		return
+	}
+	id := parts[0]
+	if len(parts) == 1 && r.Method == http.MethodDelete {
+		if err := s.cfg.Manager.DeleteQueue(id); err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
+	}
+	if len(parts) == 2 && parts[1] == "reorder" && r.Method == http.MethodPost {
+		var body struct {
+			JobIDs []string `json:"job_ids"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32*1024)).Decode(&body); err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		if err := s.cfg.Manager.ReorderQueueJobs(id, body.JobIDs); err != nil {
+			writeError(w, http.StatusInternalServerError, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
+	}
+	http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+}
+
+func (s *Server) handlePendingAction(w http.ResponseWriter, r *http.Request) {
+	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/v1/pending/"), "/")
+	parts := strings.Split(rest, "/")
+	if rest == "" {
+		http.NotFound(w, r)
+		return
+	}
+	id := parts[0]
+	if len(parts) == 1 && r.Method == http.MethodDelete {
+		if !s.cfg.Manager.DismissPendingDownload(id) {
+			http.NotFound(w, r)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
+	}
+	if len(parts) == 2 && parts[1] == "confirm" && r.Method == http.MethodPost {
+		var overrides queue.AddJobRequest
+		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&overrides)
+		job, err := s.cfg.Manager.ConfirmPendingDownload(id, &overrides)
+		if err != nil {
+			writeError(w, http.StatusNotFound, err)
+			return
+		}
+		writeJSON(w, http.StatusCreated, job)
+		return
+	}
+	http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+}
+
+func (s *Server) handleTorrents(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Torrents == nil {
+		if r.Method == http.MethodGet {
+			writeJSON(w, http.StatusOK, map[string]any{"torrents": []any{}})
+			return
+		}
+		writeError(w, http.StatusServiceUnavailable, fmt.Errorf("torrent engine not initialized"))
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, map[string]any{"torrents": s.cfg.Torrents.List()})
+	case http.MethodPost:
+		var req torrent.AddRequest
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2*1024*1024)).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		snap, err := s.cfg.Torrents.Add(req)
+		if err != nil {
+			if errors.Is(err, torrent.ErrMeteredInterfaceBlocked) {
+				writeError(w, http.StatusUnprocessableEntity, err)
+				return
+			}
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusCreated, snap)
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (s *Server) handleTorrentProbe(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.cfg.Torrents == nil {
+		writeError(w, http.StatusServiceUnavailable, fmt.Errorf("torrent engine not initialized"))
+		return
+	}
+	var req torrent.AddRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2*1024*1024)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	info, err := s.cfg.Torrents.Probe(req.MagnetOrPath, nil)
+	if err != nil && req.TorrentBase64 != "" {
+		raw, dErr := decodeBase64Flexible(req.TorrentBase64)
+		if dErr == nil {
+			info, err = s.cfg.Torrents.Probe("", raw)
+		}
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, info)
+}
+
+func (s *Server) handleTorrentAction(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Torrents == nil {
+		writeError(w, http.StatusServiceUnavailable, fmt.Errorf("torrent engine not initialized"))
+		return
+	}
+	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/v1/torrents/"), "/")
+	parts := strings.Split(rest, "/")
+	if rest == "" {
+		http.NotFound(w, r)
+		return
+	}
+	id := parts[0]
+	if len(parts) == 1 && r.Method == http.MethodDelete {
+		delFiles := r.URL.Query().Get("delete_files") == "true"
+		if err := s.cfg.Torrents.Delete(id, delFiles); err != nil {
+			writeError(w, http.StatusNotFound, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
+	}
+	if len(parts) != 2 || r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var (
+		snap torrent.Snapshot
+		err  error
+	)
+	switch parts[1] {
+	case "files":
+		var body struct {
+			SelectedFiles []int `json:"selected_files"`
+		}
+		if err = json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&body); err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		snap, err = s.cfg.Torrents.UpdateFiles(id, body.SelectedFiles)
+	case "pause":
+		snap, err = s.cfg.Torrents.Pause(id)
+	case "resume":
+		snap, err = s.cfg.Torrents.Resume(id)
+	case "stop-seeding":
+		snap, err = s.cfg.Torrents.StopSeeding(id)
+	default:
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, snap)
 }
 
 func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
@@ -571,13 +849,26 @@ func (s *Server) handlePipeMessage(ctx context.Context, msg ipc.Message) ipc.Res
 		if err := json.Unmarshal(msg.Payload, &p); err != nil {
 			return ipc.Response{Version: ipc.ProtocolVersion, RequestID: msg.RequestID, OK: false, Error: err.Error()}
 		}
-		job, err := s.cfg.Manager.AddJob(queue.AddJobRequest{
+		req := queue.AddJobRequest{
 			URL:           p.URL,
 			Filename:      p.Filename,
 			SourcePageURL: p.SourcePageURL,
 			TotalSize:     p.ContentLength,
 			Headers:       p.Headers,
-		})
+		}
+		if s.cfg.Manager.GetSettings().ConfirmBrowserDownloads {
+			pc := s.cfg.Manager.QueuePendingConfirmation(req)
+			if s.cfg.OnOpenUI != nil {
+				go s.cfg.OnOpenUI()
+			}
+			return ipc.Response{
+				Version:   ipc.ProtocolVersion,
+				RequestID: msg.RequestID,
+				OK:        true,
+				Payload:   ipc.MarshalPayload(map[string]any{"pending_id": pc.ID, "confirm": true, "filename": pc.SuggestedName}),
+			}
+		}
+		job, err := s.cfg.Manager.AddJob(req)
 		if err != nil {
 			return ipc.Response{Version: ipc.ProtocolVersion, RequestID: msg.RequestID, OK: false, Error: err.Error()}
 		}
@@ -586,6 +877,81 @@ func (s *Server) handlePipeMessage(ctx context.Context, msg ipc.Message) ipc.Res
 			RequestID: msg.RequestID,
 			OK:        true,
 			Payload:   ipc.MarshalPayload(map[string]any{"job_id": job.ID, "filename": job.Filename}),
+		}
+
+	case ipc.MsgAddBatchDownloads:
+		var p ipc.AddBatchDownloadsPayload
+		if err := json.Unmarshal(msg.Payload, &p); err != nil {
+			return ipc.Response{Version: ipc.ProtocolVersion, RequestID: msg.RequestID, OK: false, Error: err.Error()}
+		}
+		var ids []string
+		for _, item := range p.Items {
+			if strings.TrimSpace(item.URL) == "" {
+				continue
+			}
+			j, err := s.cfg.Manager.AddJob(queue.AddJobRequest{
+				URL:           item.URL,
+				Filename:      item.Filename,
+				SourcePageURL: item.SourcePageURL,
+				TotalSize:     item.ContentLength,
+				Headers:       item.Headers,
+			})
+			if err == nil {
+				ids = append(ids, j.ID)
+			}
+		}
+		return ipc.Response{
+			Version:   ipc.ProtocolVersion,
+			RequestID: msg.RequestID,
+			OK:        true,
+			Payload:   ipc.MarshalPayload(map[string]any{"queued": len(ids), "job_ids": ids}),
+		}
+
+	case ipc.MsgAddTorrent:
+		if s.cfg.Torrents == nil {
+			return ipc.Response{Version: ipc.ProtocolVersion, RequestID: msg.RequestID, OK: false, Error: "torrent engine unavailable"}
+		}
+		var p ipc.AddTorrentPayload
+		if err := json.Unmarshal(msg.Payload, &p); err != nil {
+			return ipc.Response{Version: ipc.ProtocolVersion, RequestID: msg.RequestID, OK: false, Error: err.Error()}
+		}
+		snap, err := s.cfg.Torrents.Add(torrent.AddRequest{
+			MagnetOrPath:  p.MagnetOrPath,
+			TorrentBase64: p.TorrentBase64,
+		})
+		if err != nil {
+			return ipc.Response{Version: ipc.ProtocolVersion, RequestID: msg.RequestID, OK: false, Error: err.Error()}
+		}
+		return ipc.Response{
+			Version:   ipc.ProtocolVersion,
+			RequestID: msg.RequestID,
+			OK:        true,
+			Payload:   ipc.MarshalPayload(map[string]any{"torrent_id": snap.ID, "name": snap.Name}),
+		}
+
+	case ipc.MsgGetProgress:
+		jobs := s.cfg.Manager.ListJobs()
+		items := make([]ipc.ProgressSummaryItem, 0, len(jobs))
+		for _, j := range jobs {
+			if j.Status == queue.StatusActive || j.Status == queue.StatusQueued || j.Status == queue.StatusMuxing {
+				items = append(items, ipc.ProgressSummaryItem{
+					ID:              j.ID,
+					Filename:        j.Filename,
+					Status:          string(j.Status),
+					TotalSize:       j.TotalSize,
+					DownloadedBytes: j.DownloadedBytes,
+					SpeedBps:        j.SpeedBps,
+				})
+				if len(items) >= 5 {
+					break
+				}
+			}
+		}
+		return ipc.Response{
+			Version:   ipc.ProtocolVersion,
+			RequestID: msg.RequestID,
+			OK:        true,
+			Payload:   ipc.MarshalPayload(map[string]any{"items": items}),
 		}
 
 	case ipc.MsgRefreshJob:
@@ -751,17 +1117,28 @@ func (s *Server) buildTelemetryFrame(ctx context.Context) ([]byte, error) {
 		}
 	}
 
+	var torrents []torrent.Snapshot
+	if s.cfg.Torrents != nil {
+		torrents = s.cfg.Torrents.List()
+	}
+	queues, _ := s.cfg.Manager.ListQueues()
+	categories, _ := s.cfg.Manager.ListCategories()
+
 	return json.Marshal(map[string]any{
-		"type":                "telemetry",
-		"timestamp":           time.Now().UnixMilli(),
-		"jobs":                jobs,
-		"interfaces":          ifaces,
-		"polite":              polite,
-		"settings":            settings,
-		"total_speed_bps":     totalSpeed,
-		"interface_speeds":    ifaceSpeeds,
-		"needs_refresh_count": needsRefreshCount,
-		"media":               s.cfg.Manager.ListDetectedMedia(),
+		"type":                  "telemetry",
+		"timestamp":             time.Now().UnixMilli(),
+		"jobs":                  jobs,
+		"interfaces":            ifaces,
+		"polite":                polite,
+		"settings":              settings,
+		"total_speed_bps":       totalSpeed,
+		"interface_speeds":      ifaceSpeeds,
+		"needs_refresh_count":   needsRefreshCount,
+		"media":                 s.cfg.Manager.ListDetectedMedia(),
+		"torrents":              torrents,
+		"queues":                queues,
+		"categories":            categories,
+		"pending_confirmations": s.cfg.Manager.ListPendingConfirmations(),
 	})
 }
 
@@ -773,4 +1150,8 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 
 func writeError(w http.ResponseWriter, code int, err error) {
 	writeJSON(w, code, map[string]string{"error": err.Error()})
+}
+
+func decodeBase64Flexible(s string) ([]byte, error) {
+	return base64.StdEncoding.DecodeString(strings.TrimSpace(s))
 }

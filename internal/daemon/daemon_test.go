@@ -25,6 +25,7 @@ import (
 	"github.com/nexora-dl/nexora/internal/netif"
 	"github.com/nexora-dl/nexora/internal/queue"
 	"github.com/nexora-dl/nexora/internal/testserver"
+	"github.com/nexora-dl/nexora/internal/torrent"
 )
 
 type staticProber struct{}
@@ -660,5 +661,186 @@ func TestDaemonMediaProbeDownloadAndToolsStatus(t *testing.T) {
 	}
 	if done.SHA256 != wantSHA {
 		t.Fatalf("media job SHA-256 mismatch: got %s want %s", done.SHA256, wantSHA)
+	}
+}
+
+func TestDaemonIDMParityBatchTorrentsCategoriesQueues(t *testing.T) {
+	testSrv := testserver.New(testserver.ChaosConfig{
+		Size:     1 * 1024 * 1024,
+		Filename: "batch-item.zip",
+	})
+	defer testSrv.Close()
+
+	dir := t.TempDir()
+	store, err := queue.OpenStore(filepath.Join(dir, "queue.db"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer store.Close()
+
+	torStore, err := torrent.OpenStore(filepath.Join(dir, "torrents.db"))
+	if err != nil {
+		t.Fatalf("torrent.OpenStore: %v", err)
+	}
+	defer torStore.Close()
+
+	fakeIface := netif.Interface{
+		GUID:         "{DAEMON-IDM-IF}",
+		IfIndex:      14,
+		FriendlyName: "IDMNIC",
+		Kind:         netif.KindEthernet,
+		LocalIPv4:    net.IPv4(127, 0, 0, 1),
+	}
+
+	mgr, err := queue.NewManager(queue.ManagerOptions{
+		Store:       store,
+		FallbackDir: filepath.Join(dir, "downloads"),
+		ClientFactory: func(_ netif.Interface, _ time.Duration) (*http.Client, error) {
+			return testSrv.HTTP.Client(), nil
+		},
+		DiscoverFunc: func() ([]netif.Interface, error) {
+			return []netif.Interface{fakeIface}, nil
+		},
+		ProbeFunc: func(_ context.Context, ifaces []netif.Interface, _ time.Duration) []dialer.ProbeResult {
+			return []dialer.ProbeResult{{Interface: ifaces[0], PublicIP: "203.0.113.44", RTTMs: 5}}
+		},
+		RTTProber: staticProber{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	torMgr, err := torrent.NewManager(torrent.ManagerOptions{
+		Store:          torStore,
+		DefaultSaveDir: filepath.Join(dir, "torrents"),
+		DiscoverFunc:   func() ([]netif.Interface, error) { return []netif.Interface{fakeIface}, nil },
+	})
+	if err != nil {
+		t.Fatalf("torrent.NewManager: %v", err)
+	}
+	defer torMgr.Close()
+
+	pipeName := fmt.Sprintf("\\\\.\\pipe\\nexora-daemon-idm-%d", time.Now().UnixNano())
+	srv, err := NewServer(Config{
+		Port:     0,
+		PipeName: pipeName,
+		DataDir:  filepath.Join(dir, "data"),
+		Version:  "test-idm",
+		Manager:  mgr,
+		Torrents: torMgr,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	srv.Start()
+	defer srv.Close()
+
+	ctx := context.Background()
+	httpClient := &http.Client{Timeout: 6 * time.Second}
+	doReq := func(method, path string, body any) *http.Response {
+		t.Helper()
+		var rdr io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rdr = bytes.NewReader(b)
+		}
+		req, _ := http.NewRequest(method, srv.BaseURL()+path, rdr)
+		req.Header.Set("Authorization", "Bearer "+srv.Token())
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		return resp
+	}
+
+	// 1. Categories & Queues endpoints.
+	rCats := doReq(http.MethodGet, "/api/v1/categories", nil)
+	rCats.Body.Close()
+	if rCats.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/categories status=%d", rCats.StatusCode)
+	}
+	rSaveCat := doReq(http.MethodPut, "/api/v1/categories", queue.CategoryRule{
+		ID:         "isos",
+		Name:       "Disk Images",
+		Extensions: []string{".iso"},
+	})
+	rSaveCat.Body.Close()
+	if rSaveCat.StatusCode != http.StatusOK {
+		t.Fatalf("PUT /api/v1/categories status=%d", rSaveCat.StatusCode)
+	}
+
+	rQs := doReq(http.MethodGet, "/api/v1/queues", nil)
+	rQs.Body.Close()
+	if rQs.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/queues status=%d", rQs.StatusCode)
+	}
+	rSaveQ := doReq(http.MethodPut, "/api/v1/queues", queue.DownloadQueue{
+		ID:            "custom-q",
+		Name:          "Workday Queue",
+		Enabled:       true,
+		WindowEnabled: true,
+		Days:          []int{1, 2, 3, 4, 5},
+		StartHHMM:     "09:00",
+		StopHHMM:      "17:00",
+		MaxConcurrent: 2,
+	})
+	rSaveQ.Body.Close()
+	if rSaveQ.StatusCode != http.StatusOK {
+		t.Fatalf("PUT /api/v1/queues status=%d", rSaveQ.StatusCode)
+	}
+
+	// 2. IPC add_batch_downloads + get_progress.
+	batchPayload, _ := json.Marshal(ipc.AddBatchDownloadsPayload{
+		Items: []ipc.AddDownloadPayload{
+			{URL: testSrv.FileURL(), Filename: "b1.zip"},
+			{URL: testSrv.FileURL(), Filename: "b2.zip"},
+		},
+	})
+	bResp, err := ipc.SendPipeRequest(ctx, pipeName, ipc.Message{
+		Version:   ipc.ProtocolVersion,
+		RequestID: "batch-1",
+		Type:      ipc.MsgAddBatchDownloads,
+		Payload:   batchPayload,
+	}, 5*time.Second)
+	if err != nil || !bResp.OK {
+		t.Fatalf("MsgAddBatchDownloads failed: %+v err=%v", bResp, err)
+	}
+	var batchResult struct {
+		Queued int      `json:"queued"`
+		JobIDs []string `json:"job_ids"`
+	}
+	_ = json.Unmarshal(bResp.Payload, &batchResult)
+	if batchResult.Queued != 2 || len(batchResult.JobIDs) != 2 {
+		t.Fatalf("expected 2 batch jobs queued, got %+v", batchResult)
+	}
+
+	// 3. Live job options update + get_progress IPC.
+	newCap := int64(2 * 1024 * 1024)
+	rOpt := doReq(http.MethodPut, "/api/v1/jobs/"+batchResult.JobIDs[0]+"/options", queue.JobOptionsPatch{
+		SpeedLimitBps: &newCap,
+	})
+	rOpt.Body.Close()
+	if rOpt.StatusCode != http.StatusOK {
+		t.Fatalf("PUT job options status=%d", rOpt.StatusCode)
+	}
+
+	progResp, err := ipc.SendPipeRequest(ctx, pipeName, ipc.Message{
+		Version:   ipc.ProtocolVersion,
+		RequestID: "prog-1",
+		Type:      ipc.MsgGetProgress,
+	}, 5*time.Second)
+	if err != nil || !progResp.OK {
+		t.Fatalf("MsgGetProgress failed: %+v err=%v", progResp, err)
+	}
+
+	// 4. Confirm torrent endpoints exist & magnet probe works cleanly.
+	rMag := doReq(http.MethodPost, "/api/v1/torrents/probe", torrent.AddRequest{
+		MagnetOrPath: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=UbuntuTest",
+	})
+	rMag.Body.Close()
+	if rMag.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/v1/torrents/probe status=%d", rMag.StatusCode)
 	}
 }

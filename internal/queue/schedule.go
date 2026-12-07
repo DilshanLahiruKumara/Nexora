@@ -49,14 +49,93 @@ func parseHHMM(s string) (int, bool) {
 	return h*60 + m, true
 }
 
-// PostQueueAction defines an optional OS power action after the queue drains.
+// PostQueueAction defines an optional OS or daemon action after a queue drains.
 type PostQueueAction string
 
 const (
-	ActionNone     PostQueueAction = "none"
-	ActionSleep    PostQueueAction = "sleep"
-	ActionShutdown PostQueueAction = "shutdown"
+	ActionNone       PostQueueAction = "none"
+	ActionExitDaemon PostQueueAction = "exit_daemon"
+	ActionSleep      PostQueueAction = "sleep"
+	ActionShutdown   PostQueueAction = "shutdown"
 )
+
+// DownloadQueue configures a named IDM-style queue with Sun–Sat day-of-week
+// scheduling, time windows, concurrency, retries, and post-queue actions.
+type DownloadQueue struct {
+	ID               string          `json:"id"`
+	Name             string          `json:"name"`
+	Builtin          bool            `json:"builtin"`
+	Enabled          bool            `json:"enabled"`
+	WindowEnabled    bool            `json:"window_enabled"`
+	Days             []int           `json:"days,omitempty"` // 0=Sun..6=Sat; empty=every day
+	StartHHMM        string          `json:"start_hhmm"`
+	StopHHMM         string          `json:"stop_hhmm"`
+	MaxConcurrent    int             `json:"max_concurrent"`
+	MaxRetries       int             `json:"max_retries"`
+	PeriodicCheckMin int             `json:"periodic_check_min"`
+	PostAction       PostQueueAction `json:"post_action"`
+}
+
+// BuiltinQueues returns Nexora's default Main and Night queues.
+func BuiltinQueues() []DownloadQueue {
+	return []DownloadQueue{
+		{
+			ID:            "main",
+			Name:          "Main Queue",
+			Builtin:       true,
+			Enabled:       true,
+			WindowEnabled: false,
+			Days:          []int{0, 1, 2, 3, 4, 5, 6},
+			StartHHMM:     "00:00",
+			StopHHMM:      "23:59",
+			MaxConcurrent: 3,
+			MaxRetries:    2,
+			PostAction:    ActionNone,
+		},
+		{
+			ID:               "night",
+			Name:             "Night Queue",
+			Builtin:          true,
+			Enabled:          true,
+			WindowEnabled:    true,
+			Days:             []int{0, 1, 2, 3, 4, 5, 6},
+			StartHHMM:        "00:00",
+			StopHHMM:         "08:00",
+			MaxConcurrent:    2,
+			MaxRetries:       3,
+			PeriodicCheckMin: 5,
+			PostAction:       ActionNone,
+		},
+	}
+}
+
+// IsActiveAt reports whether q permits starting queued jobs at now.
+func (q DownloadQueue) IsActiveAt(now time.Time) bool {
+	if !q.Enabled {
+		return false
+	}
+	if !q.WindowEnabled {
+		return true
+	}
+	if len(q.Days) > 0 {
+		today := int(now.Weekday())
+		dayAllowed := false
+		for _, d := range q.Days {
+			if d == today {
+				dayAllowed = true
+				break
+			}
+		}
+		if !dayAllowed {
+			return false
+		}
+	}
+	return (TimeWindow{
+		Enabled:   true,
+		StartHHMM: q.StartHHMM,
+		EndHHMM:   q.StopHHMM,
+	}).IsWithinWindow(now)
+}
 
 // PowerActionExecutor runs post-queue sleep/shutdown commands only when OptIn
 // is explicitly true, with an injectable runner for dry-run unit tests.
@@ -67,7 +146,7 @@ type PowerActionExecutor struct {
 
 // Execute triggers action if OptIn is true and action is sleep or shutdown.
 func (p PowerActionExecutor) Execute(action PostQueueAction) error {
-	if !p.OptIn || action == "" || action == ActionNone {
+	if !p.OptIn || action == "" || action == ActionNone || action == ActionExitDaemon {
 		return nil
 	}
 	run := p.Runner

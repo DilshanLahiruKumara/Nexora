@@ -18,6 +18,7 @@ import (
 	"github.com/nexora-dl/nexora/internal/ipc"
 	"github.com/nexora-dl/nexora/internal/netif"
 	"github.com/nexora-dl/nexora/internal/queue"
+	"github.com/nexora-dl/nexora/internal/torrent"
 )
 
 func runDaemon(args []string, stdout, stderr io.Writer) int {
@@ -73,14 +74,28 @@ func runDaemon(args []string, stdout, stderr io.Writer) int {
 	}
 
 	mgr, err := queue.NewManager(queue.ManagerOptions{
-		Store:   store,
-		Monitor: mon,
+		Store:        store,
+		Monitor:      mon,
+		OnExitDaemon: sigCancel,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "error starting queue manager: %v\n", err)
 		return 1
 	}
 	defer mgr.Close()
+
+	var torMgr *torrent.Manager
+	if torStore, tErr := torrent.OpenStore(filepath.Join(dataDir, "torrents.db")); tErr == nil {
+		defer torStore.Close()
+		if tm, tmErr := torrent.NewManager(torrent.ManagerOptions{
+			Store:          torStore,
+			DefaultSaveDir: filepath.Join(mgr.GetSettings().DownloadDir, queue.CategoryTorrents),
+			Monitor:        mon,
+		}); tmErr == nil {
+			torMgr = tm
+			defer torMgr.Close()
+		}
+	}
 
 	var srv *daemon.Server
 	srv, err = daemon.NewServer(daemon.Config{
@@ -89,6 +104,7 @@ func runDaemon(args []string, stdout, stderr io.Writer) int {
 		DataDir:  dataDir,
 		Version:  version,
 		Manager:  mgr,
+		Torrents: torMgr,
 		OnOpenUI: func() {
 			if srv != nil {
 				_ = daemon.LaunchAppWindow(srv.UIURL())

@@ -32,19 +32,37 @@ export interface InterfaceProgress {
   steals: number;
 }
 
+export interface WorkerProgress {
+  worker_id: number;
+  interface_id: string;
+  interface_name: string;
+  downloaded_bytes: number;
+  speed_bps: number;
+  range_start: number;
+  range_end: number;
+  state: string;
+  active_region_index: number;
+}
+
 export interface Job {
   id: string;
   url: string;
   filename: string;
   final_path: string;
   category: string;
+  queue_id?: string;
   recipe_id?: string;
+  description?: string;
   status: JobStatus;
   priority: number;
   total_size: number;
   downloaded_bytes: number;
   resumed_bytes: number;
   speed_bps: number;
+  speed_limit_bps?: number;
+  completion_action?: string;
+  retry_count?: number;
+  max_retries?: number;
   eta_seconds: number;
   total_steals: number;
   single_stream_fallback: boolean;
@@ -66,7 +84,95 @@ export interface Job {
   updated_at: number;
   completed_at?: number;
   interfaces?: InterfaceProgress[];
+  workers?: WorkerProgress[];
   block_map?: XRayCell[];
+}
+
+export interface CategoryRule {
+  id: string;
+  name: string;
+  builtin: boolean;
+  extensions: string[];
+  domains?: string[];
+  save_dir?: string;
+  remember_path?: boolean;
+}
+
+export interface DownloadQueue {
+  id: string;
+  name: string;
+  builtin: boolean;
+  enabled: boolean;
+  window_enabled: boolean;
+  days?: number[];
+  start_hhmm: string;
+  stop_hhmm: string;
+  max_concurrent: number;
+  max_retries: number;
+  periodic_check_min: number;
+  post_action: 'none' | 'exit_daemon' | 'sleep' | 'shutdown';
+}
+
+export interface TorrentFileInfo {
+  index: number;
+  path: string;
+  length: number;
+  bytes_completed: number;
+  selected: boolean;
+}
+
+export interface TorrentProbeInfo {
+  info_hash: string;
+  name: string;
+  source_type: string;
+  total_bytes: number;
+  files?: TorrentFileInfo[];
+}
+
+export interface TorrentSnapshot {
+  id: string;
+  info_hash: string;
+  name: string;
+  status: 'downloading' | 'seeding' | 'paused' | 'paused_killswitch' | 'completed' | 'error';
+  save_dir: string;
+  bound_iface_id: string;
+  bound_iface_name: string;
+  kill_switch_armed: boolean;
+  kill_switch_tripped: boolean;
+  kill_switch_reason?: string;
+  total_bytes: number;
+  downloaded_bytes: number;
+  uploaded_bytes: number;
+  download_bps: number;
+  upload_bps: number;
+  share_ratio: number;
+  seed_ratio_limit: number;
+  auto_stop_seeding: boolean;
+  peers_connected: number;
+  seeders: number;
+  leechers: number;
+  total_pieces: number;
+  completed_pieces: number;
+  files?: TorrentFileInfo[];
+  error?: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface PendingConfirmation {
+  id: string;
+  request: {
+    url: string;
+    filename?: string;
+    source_page_url?: string;
+    total_size?: number;
+  };
+  suggested_name: string;
+  suggested_category: string;
+  estimated_size: number;
+  reliability_score?: number;
+  reliability_grade?: string;
+  created_at: number;
 }
 
 export interface NetInterface {
@@ -135,6 +241,7 @@ export interface Settings {
   download_dir: string;
   max_concurrent_jobs: number;
   auto_categorize: boolean;
+  confirm_browser_downloads?: boolean;
   global_limit_bps: number;
   max_conns_per_iface: number;
   polite: {
@@ -155,7 +262,7 @@ export interface Settings {
     start_hhmm: string;
     end_hhmm: string;
   };
-  post_queue_action: 'none' | 'sleep' | 'shutdown';
+  post_queue_action: 'none' | 'exit_daemon' | 'sleep' | 'shutdown';
   allow_power_actions: boolean;
   interface_prefs: Record<string, InterfacePref>;
 }
@@ -271,4 +378,8 @@ export interface TelemetryFrame {
   total_speed_bps: number;
   interface_speeds: Record<string, number>;
   media?: DetectedMedia[];
+  torrents?: TorrentSnapshot[];
+  queues?: DownloadQueue[];
+  categories?: CategoryRule[];
+  pending_confirmations?: PendingConfirmation[];
 }

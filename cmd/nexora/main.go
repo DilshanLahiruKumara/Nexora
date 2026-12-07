@@ -17,7 +17,7 @@ import (
 	"github.com/nexora-dl/nexora/internal/netif"
 )
 
-const version = "0.6.0-milestone3.1"
+const version = "0.7.0-milestone3.2"
 
 type probeReport struct {
 	Version  string              `json:"version"`
@@ -43,6 +43,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runDownload(args[1:], stdout, stderr)
 	case "media":
 		return runMedia(args[1:], stdout, stderr)
+	case "torrent":
+		return runTorrent(args[1:], stdout, stderr)
 	case "tools":
 		return runTools(args[1:], stdout, stderr)
 	case "bench":
@@ -87,6 +89,7 @@ Commands:
   probe                  Discover active physical IPv4 interfaces and verify bound egress
   download               Download a URL across active interfaces with crash-safe resume
   media                  Inspect or multi-interface download webpage/HLS/DASH media (probe|download)
+  torrent                Manage BitTorrent/Magnet transfers pinned to an unlimited NIC + Kill-Switch
   tools                  Check or install yt-dlp / FFmpeg media sidecars (status|install)
   bench                  Benchmark single/multi-interface throughput & aggregation efficiency
   testserver             Run a local zero-disk synthetic HTTP Range & Chaos test server

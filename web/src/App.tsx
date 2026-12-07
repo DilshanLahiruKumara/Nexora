@@ -13,42 +13,70 @@ import {
   Search,
   ChevronDown,
   ChevronUp,
+  ChevronRight,
   Zap,
   ShieldCheck,
   RefreshCw,
   Film,
+  Magnet,
+  CalendarClock,
+  Folder,
+  LayoutList,
+  LayoutGrid,
+  CheckSquare,
+  Square,
 } from 'lucide-react';
 import { api, bootstrapSessionToken, connectTelemetryWS } from './api';
 import { formatBytes, formatETA, formatSpeed } from './format';
 import {
+  CategoryRule,
   DetectedMedia,
+  DownloadQueue,
   InterfaceOverview,
   Job,
   JobStatus,
+  PendingConfirmation,
   PoliteTelemetry,
   Recipe,
   Settings,
+  TorrentSnapshot,
 } from './types';
 import { SpeedGraph, SpeedPoint } from './components/SpeedGraph';
-import { XRayBlockMap } from './components/XRayBlockMap';
-import { AddDownloadModal } from './components/AddDownloadModal';
+import { JobInspector } from './components/JobInspector';
+import { DownloadInfoModal } from './components/DownloadInfoModal';
 import { RefreshAddressModal } from './components/RefreshAddressModal';
 import { InterfacesView } from './components/InterfacesView';
 import { MediaView } from './components/MediaView';
+import { TorrentsView } from './components/TorrentsView';
+import { SchedulerView } from './components/SchedulerView';
 import { SettingsRecipesView } from './components/SettingsRecipesView';
 
-type NavTab = 'downloads' | 'media' | 'interfaces' | 'settings';
+type NavTab = 'downloads' | 'media' | 'torrents' | 'interfaces' | 'scheduler' | 'settings';
 type StatusFilter = 'all' | 'active' | 'queued' | 'completed' | 'failed';
+type CategoryFilter = 'all' | 'unfinished' | 'finished' | string;
 
 export const App: React.FC = () => {
   const [dark, setDark] = useState(true);
   const [tab, setTab] = useState<NavTab>('downloads');
   const [filter, setFilter] = useState<StatusFilter>('all');
+  const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>('all');
+  const [catTreeOpen, setCatTreeOpen] = useState(true);
+  const [newCatOpen, setNewCatOpen] = useState(false);
+  const [newCatName, setNewCatName] = useState('');
+  const [newCatExts, setNewCatExts] = useState('');
+
+  const [compactView, setCompactView] = useState(false);
+  const [selectedJobIds, setSelectedJobIds] = useState<string[]>([]);
+
   const [search, setSearch] = useState('');
   const [wsConnected, setWsConnected] = useState(false);
 
   const [jobs, setJobs] = useState<Job[]>([]);
   const [detectedMedia, setDetectedMedia] = useState<DetectedMedia[]>([]);
+  const [torrents, setTorrents] = useState<TorrentSnapshot[]>([]);
+  const [queues, setQueues] = useState<DownloadQueue[]>([]);
+  const [categories, setCategories] = useState<CategoryRule[]>([]);
+  const [pendingConfs, setPendingConfs] = useState<PendingConfirmation[]>([]);
   const [interfaces, setInterfaces] = useState<InterfaceOverview[]>([]);
   const [recipes, setRecipes] = useState<Recipe[]>([]);
   const [settings, setSettings] = useState<Settings | null>(null);
@@ -66,18 +94,24 @@ export const App: React.FC = () => {
   const loadInitial = useCallback(async () => {
     bootstrapSessionToken();
     try {
-      const [jRes, iRes, rRes, sRes, mRes] = await Promise.all([
+      const [jRes, iRes, rRes, sRes, mRes, cRes, qRes, tRes] = await Promise.all([
         api.getJobs(),
         api.getInterfaces(),
         api.getRecipes(),
         api.getSettings(),
         api.getDetectedMedia(),
+        api.getCategories(),
+        api.getQueues(),
+        api.getTorrents(),
       ]);
       setJobs(jRes.jobs || []);
       setInterfaces(iRes.interfaces || []);
       setRecipes(rRes.recipes || []);
       setSettings(sRes);
       setDetectedMedia(mRes.media || []);
+      setCategories(cRes.categories || []);
+      setQueues(qRes.queues || []);
+      setTorrents(tRes.torrents || []);
     } catch {
       // handled gracefully via reconnect
     }
@@ -91,9 +125,11 @@ export const App: React.FC = () => {
         setInterfaces(frame.interfaces || []);
         setPolite(frame.polite || null);
         setSettings(frame.settings || null);
-        if (frame.media) {
-          setDetectedMedia(frame.media);
-        }
+        if (frame.media) setDetectedMedia(frame.media);
+        if (frame.torrents) setTorrents(frame.torrents);
+        if (frame.queues) setQueues(frame.queues);
+        if (frame.categories) setCategories(frame.categories);
+        if (frame.pending_confirmations) setPendingConfs(frame.pending_confirmations);
 
         setSpeedHistory((prev) => {
           const next: SpeedPoint = {
@@ -106,7 +142,6 @@ export const App: React.FC = () => {
           return merged.length > 60 ? merged.slice(merged.length - 60) : merged;
         });
 
-        // Auto-expand X-Ray for the first active download if none selected.
         setExpandedJobId((cur) => {
           if (cur) return cur;
           const active = (frame.jobs || []).find((j) => j.status === 'active');
@@ -118,7 +153,6 @@ export const App: React.FC = () => {
     return disconnect;
   }, [loadInitial]);
 
-  // Keyboard shortcuts: Ctrl+N (Add), Escape (Close modal), Space (Pause/Resume active)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') {
@@ -149,6 +183,14 @@ export const App: React.FC = () => {
   const filteredJobs = useMemo(() => {
     const q = search.trim().toLowerCase();
     return jobs.filter((j) => {
+      if (categoryFilter === 'unfinished') {
+        if (j.status === 'completed') return false;
+      } else if (categoryFilter === 'finished') {
+        if (j.status !== 'completed') return false;
+      } else if (categoryFilter !== 'all') {
+        if (j.category.toLowerCase() !== categoryFilter.toLowerCase()) return false;
+      }
+
       if (filter !== 'all') {
         if (filter === 'failed') {
           if (j.status !== 'failed' && j.status !== 'canceled' && j.status !== 'needs_refresh') return false;
@@ -163,12 +205,46 @@ export const App: React.FC = () => {
         j.category.toLowerCase().includes(q)
       );
     });
-  }, [jobs, filter, search]);
+  }, [jobs, filter, categoryFilter, search]);
 
   const ifaceNames = useMemo(
     () => interfaces.map((i) => i.interface.friendly_name),
     [interfaces]
   );
+
+  const toggleSelectJob = (id: string) => {
+    setSelectedJobIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
+  const handleBulkAction = async (act: 'pause' | 'resume' | 'delete') => {
+    await Promise.all(
+      selectedJobIds.map((id) =>
+        act === 'delete' ? api.deleteJob(id, false) : api.jobAction(id, act)
+      )
+    );
+    setSelectedJobIds([]);
+    loadInitial();
+  };
+
+  const handleAddCategory = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = newCatName.trim();
+    if (!clean) return;
+    const exts = newCatExts
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    await api.saveCategory({
+      id: clean.toLowerCase().replace(/\s+/g, '-'),
+      name: clean,
+      builtin: false,
+      extensions: exts,
+    });
+    setNewCatName('');
+    setNewCatExts('');
+    setNewCatOpen(false);
+    loadInitial();
+  };
 
   const statusBadge = (st: JobStatus) => {
     const map: Record<JobStatus, string> = {
@@ -184,11 +260,15 @@ export const App: React.FC = () => {
     return map[st] || map.queued;
   };
 
+  const activePending = pendingConfs[0] || null;
+  const unfinishedCount = jobs.filter((j) => j.status !== 'completed').length;
+  const finishedCount = jobs.filter((j) => j.status === 'completed').length;
+
   return (
     <div className="min-h-screen bg-slate-100 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex">
       {/* Sidebar */}
-      <aside className="w-60 shrink-0 border-r border-slate-200 dark:border-slate-800/80 bg-white/80 dark:bg-slate-900/60 backdrop-blur flex flex-col justify-between p-4">
-        <div className="space-y-6">
+      <aside className="w-64 shrink-0 border-r border-slate-200 dark:border-slate-800/80 bg-white/80 dark:bg-slate-900/60 backdrop-blur flex flex-col justify-between p-4">
+        <div className="space-y-5 overflow-y-auto pr-1">
           <div className="flex items-center justify-between px-2">
             <div className="flex items-center gap-2.5">
               <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-cyan-400 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20">
@@ -220,20 +300,114 @@ export const App: React.FC = () => {
           </button>
 
           <nav className="space-y-1 text-sm">
+            {/* Downloads + Expandable IDM-Style Categories Tree */}
+            <div>
+              <div className="flex items-center">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTab('downloads');
+                    setCategoryFilter('all');
+                  }}
+                  className={`flex-1 flex items-center justify-between px-3 py-2 rounded-xl font-medium transition ${
+                    tab === 'downloads'
+                      ? 'bg-cyan-500/15 text-cyan-500 dark:text-cyan-400 border border-cyan-500/25'
+                      : 'text-slate-600 dark:text-slate-400 hover:bg-slate-200/70 dark:hover:bg-slate-800/60'
+                  }`}
+                >
+                  <span className="inline-flex items-center gap-2.5">
+                    <Download className="w-4 h-4" />
+                    Downloads
+                  </span>
+                  <span className="text-xs px-1.5 py-0.5 rounded-md bg-slate-200 dark:bg-slate-800 font-mono">
+                    {jobs.length}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCatTreeOpen((v) => !v)}
+                  className="p-1.5 ml-1 rounded-lg text-slate-400 hover:bg-slate-800"
+                  title="Expand Categories"
+                >
+                  {catTreeOpen ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+                </button>
+              </div>
+
+              {catTreeOpen && (
+                <div className="mt-1 ml-3 pl-2.5 border-l border-slate-200 dark:border-slate-800 space-y-0.5 text-xs">
+                  {[
+                    { id: 'all', label: 'All Downloads', count: jobs.length },
+                    { id: 'unfinished', label: 'Unfinished', count: unfinishedCount },
+                    { id: 'finished', label: 'Finished', count: finishedCount },
+                    ...categories.map((c) => ({
+                      id: c.name,
+                      label: c.name,
+                      count: jobs.filter((j) => j.category.toLowerCase() === c.name.toLowerCase()).length,
+                    })),
+                  ].map((item) => {
+                    const selected = tab === 'downloads' && categoryFilter.toLowerCase() === item.id.toLowerCase();
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => {
+                          setTab('downloads');
+                          setCategoryFilter(item.id);
+                        }}
+                        className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg transition ${
+                          selected
+                            ? 'bg-cyan-500/10 text-cyan-400 font-semibold'
+                            : 'text-slate-500 dark:text-slate-400 hover:bg-slate-200/50 dark:hover:bg-slate-800/50'
+                        }`}
+                      >
+                        <span className="inline-flex items-center gap-1.5 truncate">
+                          <Folder className="w-3 h-3 shrink-0" />
+                          <span className="truncate">{item.label}</span>
+                        </span>
+                        <span className="text-[10px] font-mono opacity-80">{item.count}</span>
+                      </button>
+                    );
+                  })}
+
+                  <button
+                    type="button"
+                    onClick={() => setNewCatOpen((v) => !v)}
+                    className="w-full flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-cyan-400 hover:bg-slate-800/50"
+                  >
+                    <Plus className="w-3 h-3" /> New Category
+                  </button>
+
+                  {newCatOpen && (
+                    <form onSubmit={handleAddCategory} className="p-2 rounded-lg bg-slate-950/70 border border-slate-800 space-y-1.5">
+                      <input
+                        type="text"
+                        required
+                        value={newCatName}
+                        onChange={(e) => setNewCatName(e.target.value)}
+                        placeholder="Name (e.g. ISOs)"
+                        className="w-full px-2 py-1 rounded border border-slate-700 bg-slate-900 text-[11px]"
+                      />
+                      <input
+                        type="text"
+                        value={newCatExts}
+                        onChange={(e) => setNewCatExts(e.target.value)}
+                        placeholder=".iso, .img"
+                        className="w-full px-2 py-1 rounded border border-slate-700 bg-slate-900 text-[11px]"
+                      />
+                      <button type="submit" className="w-full py-1 rounded bg-cyan-500 text-slate-950 font-semibold">
+                        Create
+                      </button>
+                    </form>
+                  )}
+                </div>
+              )}
+            </div>
+
             {[
-              { id: 'downloads' as NavTab, label: 'Downloads', icon: Download, count: jobs.length },
-              {
-                id: 'media' as NavTab,
-                label: 'Media & Video',
-                icon: Film,
-                count: detectedMedia.length,
-              },
-              {
-                id: 'interfaces' as NavTab,
-                label: 'Interfaces & Budgets',
-                icon: Network,
-                count: interfaces.length,
-              },
+              { id: 'media' as NavTab, label: 'Media & Video', icon: Film, count: detectedMedia.length },
+              { id: 'torrents' as NavTab, label: 'Torrents', icon: Magnet, count: torrents.length },
+              { id: 'interfaces' as NavTab, label: 'Interfaces & Budgets', icon: Network, count: interfaces.length },
+              { id: 'scheduler' as NavTab, label: 'Scheduler & Queues', icon: CalendarClock, count: queues.length },
               { id: 'settings' as NavTab, label: 'Recipes & Settings', icon: Sliders },
             ].map((item) => {
               const Icon = item.icon;
@@ -243,15 +417,15 @@ export const App: React.FC = () => {
                   key={item.id}
                   type="button"
                   onClick={() => setTab(item.id)}
-                  className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl font-medium transition ${
+                  className={`w-full flex items-center justify-between px-3 py-2 rounded-xl font-medium transition ${
                     active
                       ? 'bg-cyan-500/15 text-cyan-500 dark:text-cyan-400 border border-cyan-500/25'
                       : 'text-slate-600 dark:text-slate-400 hover:bg-slate-200/70 dark:hover:bg-slate-800/60'
                   }`}
                 >
-                  <span className="inline-flex items-center gap-2.5">
-                    <Icon className="w-4 h-4" />
-                    {item.label}
+                  <span className="inline-flex items-center gap-2.5 truncate">
+                    <Icon className="w-4 h-4 shrink-0" />
+                    <span className="truncate">{item.label}</span>
                   </span>
                   {item.count !== undefined && (
                     <span className="text-xs px-1.5 py-0.5 rounded-md bg-slate-200 dark:bg-slate-800 font-mono">
@@ -268,11 +442,7 @@ export const App: React.FC = () => {
           <div className="flex items-center justify-between text-slate-500">
             <span>Daemon Link</span>
             <span className="inline-flex items-center gap-1.5">
-              <span
-                className={`w-2 h-2 rounded-full ${
-                  wsConnected ? 'bg-emerald-400 animate-pulse' : 'bg-rose-400'
-                }`}
-              />
+              <span className={`w-2 h-2 rounded-full ${wsConnected ? 'bg-emerald-400 animate-pulse' : 'bg-rose-400'}`} />
               {wsConnected ? 'Live' : 'Reconnecting'}
             </span>
           </div>
@@ -308,9 +478,14 @@ export const App: React.FC = () => {
                       {f}
                     </button>
                   ))}
+                  {categoryFilter !== 'all' && (
+                    <span className="text-xs px-2.5 py-1 rounded-xl bg-cyan-500/15 text-cyan-400 border border-cyan-500/30">
+                      Category: {categoryFilter}
+                    </span>
+                  )}
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <div className="relative">
                     <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2" />
                     <input
@@ -323,6 +498,14 @@ export const App: React.FC = () => {
                   </div>
                   <button
                     type="button"
+                    onClick={() => setCompactView((v) => !v)}
+                    title={compactView ? 'Detailed Card View' : 'Compact List View'}
+                    className="p-1.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-800"
+                  >
+                    {compactView ? <LayoutGrid className="w-4 h-4" /> : <LayoutList className="w-4 h-4" />}
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => api.pauseAll()}
                     className="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
                   >
@@ -330,6 +513,18 @@ export const App: React.FC = () => {
                   </button>
                 </div>
               </div>
+
+              {selectedJobIds.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 rounded-xl border border-cyan-500/30 bg-cyan-500/10 text-xs">
+                  <span className="font-semibold text-cyan-300">{selectedJobIds.length} download(s) selected</span>
+                  <div className="flex items-center gap-2">
+                    <button type="button" onClick={() => handleBulkAction('pause')} className="px-2.5 py-1 rounded-lg bg-slate-900 text-amber-400">Pause Selected</button>
+                    <button type="button" onClick={() => handleBulkAction('resume')} className="px-2.5 py-1 rounded-lg bg-slate-900 text-emerald-400">Resume Selected</button>
+                    <button type="button" onClick={() => handleBulkAction('delete')} className="px-2.5 py-1 rounded-lg bg-slate-900 text-rose-400">Delete Selected</button>
+                    <button type="button" onClick={() => setSelectedJobIds([])} className="px-2 py-1 text-slate-400">Clear</button>
+                  </div>
+                </div>
+              )}
 
               {filteredJobs.length === 0 ? (
                 <div className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-800 p-12 text-center space-y-3">
@@ -340,7 +535,7 @@ export const App: React.FC = () => {
                   </p>
                 </div>
               ) : (
-                <div className="space-y-3">
+                <div className={compactView ? 'space-y-1.5' : 'space-y-3'}>
                   {filteredJobs.map((job) => {
                     const pct =
                       job.total_size > 0
@@ -349,58 +544,60 @@ export const App: React.FC = () => {
                         ? 100
                         : 0;
                     const expanded = expandedJobId === job.id;
+                    const checked = selectedJobIds.includes(job.id);
 
                     return (
                       <div
                         key={job.id}
-                        className="rounded-2xl border border-slate-200 dark:border-slate-800/80 bg-white/80 dark:bg-slate-900/70 p-4 shadow-sm"
+                        className={`rounded-2xl border border-slate-200 dark:border-slate-800/80 bg-white/80 dark:bg-slate-900/70 shadow-sm ${
+                          compactView ? 'p-2.5' : 'p-4'
+                        }`}
                       >
                         <div className="flex flex-wrap items-center justify-between gap-3">
-                          <div className="min-w-0 flex-1">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span className="font-semibold text-sm truncate">{job.filename}</span>
-                              <span className={`text-[11px] px-2 py-0.5 rounded-full border ${job.status === 'needs_refresh' ? '' : 'capitalize'} ${statusBadge(job.status)}`}>
-                                {job.status === 'needs_refresh'
-                                  ? 'Link Expired — Refresh Address'
-                                  : job.status === 'muxing'
-                                  ? 'Muxing / Converting'
-                                  : job.status}
-                              </span>
-                              <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-300">
-                                {job.category}
-                              </span>
-                              {job.reliability_score > 0 && (
-                                <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
-                                  <ShieldCheck className="w-3 h-3" /> {job.reliability_score}/100
+                          <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                            <button
+                              type="button"
+                              onClick={() => toggleSelectJob(job.id)}
+                              className="text-slate-400 hover:text-cyan-400 shrink-0"
+                            >
+                              {checked ? <CheckSquare className="w-4 h-4 text-cyan-400" /> : <Square className="w-4 h-4" />}
+                            </button>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-semibold text-sm truncate">{job.filename}</span>
+                                <span className={`text-[11px] px-2 py-0.5 rounded-full border ${job.status === 'needs_refresh' || job.status === 'muxing' ? '' : 'capitalize'} ${statusBadge(job.status)}`}>
+                                  {job.status === 'needs_refresh'
+                                    ? 'Link Expired — Refresh Address'
+                                    : job.status === 'muxing'
+                                    ? 'Muxing / Converting'
+                                    : job.status}
                                 </span>
-                              )}
-                              {job.recipe_id && (
-                                <span className="text-[11px] text-cyan-400 font-mono">
-                                  #{job.recipe_id}
+                                <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-300">
+                                  {job.category}
                                 </span>
-                              )}
+                                {job.reliability_score > 0 && !compactView && (
+                                  <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                                    <ShieldCheck className="w-3 h-3" /> {job.reliability_score}/100
+                                  </span>
+                                )}
+                                {compactView && (
+                                  <span className="text-xs font-mono text-slate-400">
+                                    {pct.toFixed(0)}% &bull; {job.status === 'active' ? formatSpeed(job.speed_bps) : formatBytes(job.total_size)}
+                                  </span>
+                                )}
+                              </div>
+                              {!compactView && <div className="text-xs text-slate-500 truncate mt-0.5">{job.url}</div>}
                             </div>
-                            <div className="text-xs text-slate-500 truncate mt-0.5">{job.url}</div>
                           </div>
 
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex items-center gap-1">
                             {(job.status === 'active' || job.status === 'queued') && (
-                              <button
-                                type="button"
-                                onClick={() => api.jobAction(job.id, 'pause')}
-                                title="Pause"
-                                className="p-2 rounded-xl hover:bg-slate-200 dark:hover:bg-slate-800 text-amber-400"
-                              >
+                              <button type="button" onClick={() => api.jobAction(job.id, 'pause')} title="Pause" className="p-2 rounded-xl hover:bg-slate-200 dark:hover:bg-slate-800 text-amber-400">
                                 <Pause className="w-4 h-4" />
                               </button>
                             )}
                             {(job.status === 'paused' || job.status === 'canceled') && (
-                              <button
-                                type="button"
-                                onClick={() => api.jobAction(job.id, 'resume')}
-                                title="Resume"
-                                className="p-2 rounded-xl hover:bg-slate-200 dark:hover:bg-slate-800 text-emerald-400"
-                              >
+                              <button type="button" onClick={() => api.jobAction(job.id, 'resume')} title="Resume" className="p-2 rounded-xl hover:bg-slate-200 dark:hover:bg-slate-800 text-emerald-400">
                                 <Play className="w-4 h-4" />
                               </button>
                             )}
@@ -416,78 +613,60 @@ export const App: React.FC = () => {
                               </button>
                             )}
                             {job.status === 'failed' && (
-                              <button
-                                type="button"
-                                onClick={() => api.jobAction(job.id, 'retry')}
-                                title="Retry"
-                                className="p-2 rounded-xl hover:bg-slate-200 dark:hover:bg-slate-800 text-cyan-400"
-                              >
+                              <button type="button" onClick={() => api.jobAction(job.id, 'retry')} title="Retry" className="p-2 rounded-xl hover:bg-slate-200 dark:hover:bg-slate-800 text-cyan-400">
                                 <RotateCcw className="w-4 h-4" />
                               </button>
                             )}
-                            <button
-                              type="button"
-                              onClick={() => api.deleteJob(job.id, false)}
-                              title="Remove from queue"
-                              className="p-2 rounded-xl hover:bg-slate-200 dark:hover:bg-slate-800 text-rose-400"
-                            >
+                            <button type="button" onClick={() => api.deleteJob(job.id, false)} title="Remove from queue" className="p-2 rounded-xl hover:bg-slate-200 dark:hover:bg-slate-800 text-rose-400">
                               <Trash2 className="w-4 h-4" />
                             </button>
                             <button
                               type="button"
                               onClick={() => setExpandedJobId(expanded ? null : job.id)}
-                              title="Toggle X-Ray Block Map"
+                              title="Show Details >>"
                               className="p-2 rounded-xl hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-400"
                             >
-                              {expanded ? (
-                                <ChevronUp className="w-4 h-4" />
-                              ) : (
-                                <ChevronDown className="w-4 h-4" />
-                              )}
+                              {expanded ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
                             </button>
                           </div>
                         </div>
 
-                        <div className="mt-3 space-y-1.5">
-                          <div className="h-2 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
-                            <div
-                              className={`h-full transition-all duration-300 ${
-                                job.status === 'completed'
-                                  ? 'bg-emerald-500'
+                        {!compactView && (
+                          <div className="mt-3 space-y-1.5">
+                            <div className="h-2 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                              <div
+                                className={`h-full transition-all duration-300 ${
+                                  job.status === 'completed'
+                                    ? 'bg-emerald-500'
+                                    : job.status === 'muxing'
+                                    ? 'bg-violet-500'
+                                    : job.status === 'needs_refresh'
+                                    ? 'bg-amber-500'
+                                    : job.status === 'failed'
+                                    ? 'bg-rose-500'
+                                    : 'bg-gradient-to-r from-cyan-500 to-blue-500'
+                                }`}
+                                style={{ width: `${job.status === 'muxing' ? Math.max(15, job.mux_progress ?? 0) : pct}%` }}
+                              />
+                            </div>
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400 font-mono">
+                              <span>
+                                {pct.toFixed(1)}% &bull; {formatBytes(job.downloaded_bytes)} / {formatBytes(job.total_size)}
+                              </span>
+                              <span>
+                                {job.status === 'active'
+                                  ? `${formatSpeed(job.speed_bps)} • ETA ${formatETA(job.eta_seconds)} • Steals: ${job.total_steals}`
                                   : job.status === 'muxing'
-                                  ? 'bg-violet-500'
-                                  : job.status === 'needs_refresh'
-                                  ? 'bg-amber-500'
-                                  : job.status === 'failed'
-                                  ? 'bg-rose-500'
-                                  : 'bg-gradient-to-r from-cyan-500 to-blue-500'
-                              }`}
-                              style={{ width: `${job.status === 'muxing' ? Math.max(15, job.mux_progress ?? 0) : pct}%` }}
-                            />
+                                  ? `Muxing / Converting... ${(job.mux_progress ?? 0).toFixed(0)}%`
+                                  : job.sha256
+                                  ? `SHA-256: ${job.sha256.slice(0, 16)}...`
+                                  : job.error || job.final_path}
+                              </span>
+                            </div>
                           </div>
-                          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400 font-mono">
-                            <span>
-                              {pct.toFixed(1)}% &bull; {formatBytes(job.downloaded_bytes)} /{' '}
-                              {formatBytes(job.total_size)}
-                            </span>
-                            <span>
-                              {job.status === 'active'
-                                ? `${formatSpeed(job.speed_bps)} • ETA ${formatETA(job.eta_seconds)} • Steals: ${job.total_steals}`
-                                : job.status === 'muxing'
-                                ? `Muxing / Converting... ${(job.mux_progress ?? 0).toFixed(0)}%`
-                                : job.sha256
-                                ? `SHA-256: ${job.sha256.slice(0, 16)}...`
-                                : job.error || job.final_path}
-                            </span>
-                          </div>
-                        </div>
-
-                        {expanded && (
-                          <XRayBlockMap
-                            cells={job.block_map || []}
-                            interfaces={job.interfaces || []}
-                          />
                         )}
+
+                        {expanded && <JobInspector job={job} onUpdated={loadInitial} />}
                       </div>
                     );
                   })}
@@ -508,6 +687,15 @@ export const App: React.FC = () => {
             />
           )}
 
+          {tab === 'torrents' && (
+            <TorrentsView
+              torrents={torrents}
+              interfaces={interfaces}
+              defaultDir={settings?.download_dir || ''}
+              onChanged={loadInitial}
+            />
+          )}
+
           {tab === 'interfaces' && (
             <InterfacesView
               interfaces={interfaces}
@@ -515,6 +703,10 @@ export const App: React.FC = () => {
               onRefresh={loadInitial}
               onSettingsSaved={setSettings}
             />
+          )}
+
+          {tab === 'scheduler' && (
+            <SchedulerView queues={queues} jobs={jobs} onChanged={loadInitial} />
           )}
 
           {tab === 'settings' && settings && (
@@ -529,12 +721,16 @@ export const App: React.FC = () => {
         </div>
       </main>
 
-      <AddDownloadModal
-        open={addOpen}
+      <DownloadInfoModal
+        open={addOpen || Boolean(activePending)}
+        pending={addOpen ? null : activePending}
         recipes={recipes}
+        categories={categories}
+        queues={queues}
         defaultDir={settings?.download_dir || ''}
         onClose={() => setAddOpen(false)}
         onAdded={loadInitial}
+        onCategoriesChanged={loadInitial}
       />
 
       <RefreshAddressModal

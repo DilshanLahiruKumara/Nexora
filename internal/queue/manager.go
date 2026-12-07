@@ -11,7 +11,9 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -57,8 +59,37 @@ type AddJobRequest struct {
 	Headers          map[string]string    `json:"headers,omitempty"`
 	ReliabilityScore int                  `json:"reliability_score,omitempty"`
 	ReliabilityGrade string               `json:"reliability_grade,omitempty"`
-	TotalSize        int64                `json:"total_size,omitempty"`
-	UseChromeTLS     bool                 `json:"use_chrome_tls,omitempty"`
+	TotalSize            int64                `json:"total_size,omitempty"`
+	UseChromeTLS         bool                 `json:"use_chrome_tls,omitempty"`
+	QueueID              string               `json:"queue_id,omitempty"`
+	Description          string               `json:"description,omitempty"`
+	SpeedLimitBps        int64                `json:"speed_limit_bps,omitempty"`
+	CompletionAction     string               `json:"completion_action,omitempty"`
+	MaxRetries           int                  `json:"max_retries,omitempty"`
+	RememberCategoryPath bool                 `json:"remember_category_path,omitempty"`
+}
+
+// JobOptionsPatch supports live per-job updates while downloading or paused.
+type JobOptionsPatch struct {
+	SpeedLimitBps    *int64  `json:"speed_limit_bps,omitempty"`
+	CompletionAction *string `json:"completion_action,omitempty"`
+	QueueID          *string `json:"queue_id,omitempty"`
+	Description      *string `json:"description,omitempty"`
+	Category         *string `json:"category,omitempty"`
+	MaxRetries       *int    `json:"max_retries,omitempty"`
+}
+
+// PendingConfirmation represents a browser-intercepted download awaiting user
+// confirmation in the IDM-style Download File Info modal.
+type PendingConfirmation struct {
+	ID               string            `json:"id"`
+	Request          AddJobRequest     `json:"request"`
+	SuggestedName    string            `json:"suggested_name"`
+	SuggestedCat     string            `json:"suggested_category"`
+	EstimatedSize    int64             `json:"estimated_size"`
+	ReliabilityScore int               `json:"reliability_score,omitempty"`
+	ReliabilityGrade string            `json:"reliability_grade,omitempty"`
+	CreatedAt        int64             `json:"created_at"`
 }
 
 // MediaJobSpec stores resolved video/audio/subtitle track plans for persistent
@@ -117,16 +148,19 @@ type ManagerOptions struct {
 	ProbeFunc     func(context.Context, []netif.Interface, time.Duration) []dialer.ProbeResult
 	RTTProber     netif.RTTProber
 	PowerExecutor PowerActionExecutor
+	OpenPathFunc  func(mode, targetPath string) error
+	OnExitDaemon  func()
 	Monitor       netif.Monitor
 	NowFunc       func() time.Time
 	FallbackDir   string
 }
 
 type activeRun struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	done   chan struct{}
-	reason string // "pause" or "cancel"
+	ctx       context.Context
+	cancel    context.CancelFunc
+	done      chan struct{}
+	reason    string // "pause" or "cancel"
+	jobBucket *scheduler.TokenBucket
 }
 
 // Manager orchestrates persistent download jobs, recipes, schedules, Polite
@@ -137,6 +171,8 @@ type Manager struct {
 	discoverFunc  func() ([]netif.Interface, error)
 	probeFunc     func(context.Context, []netif.Interface, time.Duration) []dialer.ProbeResult
 	powerExec     PowerActionExecutor
+	openPathFunc  func(mode, targetPath string) error
+	onExitDaemon  func()
 	monitor       netif.Monitor
 	nowFunc       func() time.Time
 
@@ -148,6 +184,9 @@ type Manager struct {
 	jobs         map[string]*Job
 	runs         map[string]*activeRun
 	media        []DetectedMedia
+	pendingConfMu sync.Mutex
+	pendingConfs  map[string]PendingConfirmation
+
 	ifaceCache   []InterfaceOverview
 	lastProbeAt  time.Time
 	hadActiveRun bool
@@ -198,6 +237,8 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		discoverFunc:  opts.DiscoverFunc,
 		probeFunc:     opts.ProbeFunc,
 		powerExec:     opts.PowerExecutor,
+		openPathFunc:  opts.OpenPathFunc,
+		onExitDaemon:  opts.OnExitDaemon,
 		monitor:       opts.Monitor,
 		nowFunc:       opts.NowFunc,
 		globalBucket:  globalBucket,
@@ -205,6 +246,7 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		settings:      st,
 		jobs:          make(map[string]*Job, len(loadedJobs)),
 		runs:          make(map[string]*activeRun),
+		pendingConfs:  make(map[string]PendingConfirmation),
 		ctx:           ctx,
 		cancel:        cancel,
 	}
@@ -250,19 +292,38 @@ func (m *Manager) schedulerLoop() {
 }
 
 func (m *Manager) tickSchedule() {
+	queues, _ := m.store.LoadQueues()
+	qMap := make(map[string]DownloadQueue, len(queues))
+	for _, q := range queues {
+		qMap[q.ID] = q
+	}
+
 	m.mu.Lock()
 	now := m.nowFunc()
 	st := m.settings
 	withinWindow := st.Schedule.IsWithinWindow(now)
 
-	// If schedule window is enabled and we exited the window, pause scheduled_only active runs.
-	if st.Schedule.Enabled && !withinWindow {
-		for id, job := range m.jobs {
-			if job.Status == StatusActive && job.ScheduledOnly {
-				if ar, ok := m.runs[id]; ok {
-					ar.reason = "pause"
-					ar.cancel()
-				}
+	// Pause active jobs whose named queue exited its window or became disabled,
+	// as well as legacy scheduled_only jobs outside global schedule.
+	for id, job := range m.jobs {
+		if job.Status != StatusActive {
+			continue
+		}
+		qID := job.QueueID
+		if qID == "" {
+			qID = "main"
+		}
+		if q, ok := qMap[qID]; ok && !q.IsActiveAt(now) {
+			if ar, running := m.runs[id]; running {
+				ar.reason = "pause"
+				ar.cancel()
+			}
+			continue
+		}
+		if job.ScheduledOnly && st.Schedule.Enabled && !withinWindow {
+			if ar, ok := m.runs[id]; ok {
+				ar.reason = "pause"
+				ar.cancel()
 			}
 		}
 	}
@@ -273,12 +334,36 @@ func (m *Manager) tickSchedule() {
 	}
 	var toStart []pendingStart
 
+	activeByQueue := make(map[string]int)
+	for id := range m.runs {
+		if j, ok := m.jobs[id]; ok {
+			qID := j.QueueID
+			if qID == "" {
+				qID = "main"
+			}
+			activeByQueue[qID]++
+		}
+	}
+
 	activeCount := len(m.runs)
 	if activeCount < st.MaxConcurrentJobs {
 		var candidates []*Job
 		for _, job := range m.jobs {
 			if job.Status != StatusQueued {
 				continue
+			}
+			qID := job.QueueID
+			if qID == "" {
+				qID = "main"
+			}
+			if q, ok := qMap[qID]; ok {
+				if !q.IsActiveAt(now) {
+					continue
+				}
+				maxQ := q.MaxConcurrent
+				if maxQ > 0 && activeByQueue[qID] >= maxQ {
+					continue
+				}
 			}
 			if job.ScheduledOnly && st.Schedule.Enabled && !withinWindow {
 				continue
@@ -296,6 +381,14 @@ func (m *Manager) tickSchedule() {
 			if activeCount >= st.MaxConcurrentJobs {
 				break
 			}
+			qID := cand.QueueID
+			if qID == "" {
+				qID = "main"
+			}
+			if q, ok := qMap[qID]; ok && q.MaxConcurrent > 0 && activeByQueue[qID] >= q.MaxConcurrent {
+				continue
+			}
+
 			cand.Status = StatusActive
 			cand.Error = ""
 			cand.UpdatedAt = now.Unix()
@@ -304,13 +397,15 @@ func (m *Manager) tickSchedule() {
 
 			runCtx, runCancel := context.WithCancel(m.ctx)
 			ar := &activeRun{
-				ctx:    runCtx,
-				cancel: runCancel,
-				done:   make(chan struct{}),
+				ctx:       runCtx,
+				cancel:    runCancel,
+				done:      make(chan struct{}),
+				jobBucket: scheduler.NewTokenBucket(cand.SpeedLimitBps),
 			}
 			m.runs[cand.ID] = ar
 			m.hadActiveRun = true
 			activeCount++
+			activeByQueue[qID]++
 			toStart = append(toStart, pendingStart{job: &jobCopy, run: ar})
 		}
 	}
@@ -329,6 +424,10 @@ func (m *Manager) tickSchedule() {
 	}
 
 	if shouldTriggerPostAction {
+		if postAction == ActionExitDaemon && m.onExitDaemon != nil {
+			m.onExitDaemon()
+			return
+		}
 		exec := m.powerExec
 		exec.OptIn = exec.OptIn || allowPower
 		_ = exec.Execute(postAction)
@@ -402,6 +501,7 @@ func (m *Manager) executeJob(job *Job, ar *activeRun) {
 		OutputPath:           job.FinalPath,
 		Interfaces:           specs,
 		ExternalGlobalBucket: m.globalBucket,
+		JobBucket:            ar.jobBucket,
 		Budget:               budget,
 		MaxConnsPerIface:     maxConns,
 		ComputeSHA256:        true,
@@ -422,6 +522,7 @@ func (m *Manager) executeJob(job *Job, ar *activeRun) {
 				j.TotalSteals = snap.TotalSteals
 				j.SingleStream = snap.SingleStreamFallback
 				j.Interfaces = snap.Interfaces
+				j.Workers = snap.Workers
 				j.BlockMap = snap.BlockMap
 				j.UpdatedAt = time.Now().Unix()
 				if time.Since(lastPersist) >= 2*time.Second {
@@ -449,8 +550,10 @@ func (m *Manager) finishJobRun(jobID string, ar *activeRun, res *engine.Result, 
 	now := time.Now().Unix()
 	j.SpeedBps = 0
 	j.ETASeconds = 0
+	j.Workers = nil
 	j.UpdatedAt = now
 
+	var completionAction, completedFinalPath string
 	switch {
 	case runErr == nil && res != nil:
 		j.Status = StatusCompleted
@@ -464,6 +567,8 @@ func (m *Manager) finishJobRun(jobID string, ar *activeRun, res *engine.Result, 
 		j.SHA256 = res.SHA256
 		j.Error = ""
 		j.CompletedAt = now
+		completionAction = j.CompletionAction
+		completedFinalPath = j.FinalPath
 		// Mark all XRay cells done on final completion.
 		for idx := range j.BlockMap {
 			if j.BlockMap[idx].State == "pending" || j.BlockMap[idx].State == "active" {
@@ -496,12 +601,22 @@ func (m *Manager) finishJobRun(jobID string, ar *activeRun, res *engine.Result, 
 		j.Error = ""
 
 	default:
-		j.Status = StatusFailed
-		j.Error = runErr.Error()
+		if j.MaxRetries > 0 && j.RetryCount < j.MaxRetries {
+			j.RetryCount++
+			j.Status = StatusQueued
+			j.Error = fmt.Sprintf("retrying (%d/%d): %v", j.RetryCount, j.MaxRetries, runErr)
+		} else {
+			j.Status = StatusFailed
+			j.Error = runErr.Error()
+		}
 	}
 
 	_ = m.store.SaveJob(*j)
 	m.mu.Unlock()
+
+	if completionAction != "" && completionAction != "none" && completedFinalPath != "" {
+		m.runCompletionAction(completionAction, completedFinalPath)
+	}
 }
 
 func captureJobSampleHash(dlID, finalPath string, totalSize int64) (int64, string, int64, int64, bool) {
@@ -629,12 +744,24 @@ func (m *Manager) AddJob(req AddJobRequest) (Job, error) {
 	if req.Filename == "" {
 		filename = storage.ResolveFilename(req.URL, "")
 	}
+	catRules, _ := m.store.LoadCategories()
 	cat := req.Category
+	var rememberedDir string
 	if cat == "" {
-		cat = Categorize(filename, "")
+		cat, rememberedDir = CategorizeWithRules(filename, req.URL, "", catRules)
+	} else {
+		for _, cr := range catRules {
+			if strings.EqualFold(cr.Name, cat) && cr.RememberPath && strings.TrimSpace(cr.SaveDir) != "" {
+				rememberedDir = strings.TrimSpace(cr.SaveDir)
+				break
+			}
+		}
 	}
 
 	saveDir := strings.TrimSpace(req.SaveDir)
+	if saveDir == "" && rememberedDir != "" {
+		saveDir = rememberedDir
+	}
 	if saveDir == "" {
 		saveDir = st.DownloadDir
 		autoCat := st.AutoCategorize
@@ -643,6 +770,16 @@ func (m *Manager) AddJob(req AddJobRequest) (Job, error) {
 		}
 		if autoCat && cat != "" {
 			saveDir = filepath.Join(saveDir, cat)
+		}
+	}
+	if req.RememberCategoryPath && saveDir != "" && cat != "" {
+		for _, cr := range catRules {
+			if strings.EqualFold(cr.Name, cat) {
+				cr.SaveDir = saveDir
+				cr.RememberPath = true
+				_ = m.store.SaveCategory(cr)
+				break
+			}
 		}
 	}
 	finalPath, err := filepath.Abs(filepath.Join(saveDir, filename))
@@ -692,6 +829,22 @@ func (m *Manager) AddJob(req AddJobRequest) (Job, error) {
 		headersEnc = enc
 	}
 
+	queueID := strings.TrimSpace(req.QueueID)
+	if queueID == "" {
+		queueID = "main"
+	}
+	maxRetries := req.MaxRetries
+	if maxRetries == 0 {
+		if qs, qErr := m.store.LoadQueues(); qErr == nil {
+			for _, q := range qs {
+				if q.ID == queueID {
+					maxRetries = q.MaxRetries
+					break
+				}
+			}
+		}
+	}
+
 	now := time.Now().Unix()
 	job := Job{
 		ID:               newJobID(),
@@ -699,10 +852,15 @@ func (m *Manager) AddJob(req AddJobRequest) (Job, error) {
 		Filename:         filename,
 		FinalPath:        finalPath,
 		Category:         cat,
+		QueueID:          queueID,
 		RecipeID:         req.RecipeID,
+		Description:      strings.TrimSpace(req.Description),
 		Status:           status,
 		Priority:         req.Priority,
 		TotalSize:        req.TotalSize,
+		SpeedLimitBps:    req.SpeedLimitBps,
+		CompletionAction: strings.TrimSpace(req.CompletionAction),
+		MaxRetries:       maxRetries,
 		ReliabilityScore: req.ReliabilityScore,
 		ReliabilityGrade: req.ReliabilityGrade,
 		BudgetMode:       budgetMode,
@@ -1693,4 +1851,245 @@ func sha256File(path string) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// UpdateJobOptions updates live per-job speed caps, queue membership, description,
+// category, or completion action without pausing active downloads.
+func (m *Manager) UpdateJobOptions(id string, patch JobOptionsPatch) (Job, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	j, ok := m.jobs[id]
+	if !ok {
+		return Job{}, fmt.Errorf("job %q not found", id)
+	}
+	if patch.SpeedLimitBps != nil {
+		bps := *patch.SpeedLimitBps
+		if bps < 0 {
+			bps = 0
+		}
+		j.SpeedLimitBps = bps
+		if ar, running := m.runs[id]; running && ar.jobBucket != nil {
+			ar.jobBucket.SetRate(bps)
+		}
+	}
+	if patch.CompletionAction != nil {
+		j.CompletionAction = strings.TrimSpace(*patch.CompletionAction)
+	}
+	if patch.QueueID != nil && strings.TrimSpace(*patch.QueueID) != "" {
+		j.QueueID = strings.TrimSpace(*patch.QueueID)
+	}
+	if patch.Description != nil {
+		j.Description = strings.TrimSpace(*patch.Description)
+	}
+	if patch.Category != nil && strings.TrimSpace(*patch.Category) != "" {
+		j.Category = strings.TrimSpace(*patch.Category)
+	}
+	if patch.MaxRetries != nil && *patch.MaxRetries >= 0 {
+		j.MaxRetries = *patch.MaxRetries
+	}
+	j.UpdatedAt = time.Now().Unix()
+	if err := m.store.SaveJob(*j); err != nil {
+		return Job{}, err
+	}
+	return *j, nil
+}
+
+func (m *Manager) runCompletionAction(action, finalPath string) {
+	switch strings.ToLower(strings.TrimSpace(action)) {
+	case "", "none", "notify":
+		return
+	case "open_file":
+		m.invokeOpenPath("file", finalPath)
+	case "open_folder":
+		m.invokeOpenPath("folder", finalPath)
+	case "shutdown":
+		st := m.GetSettings()
+		exec := m.powerExec
+		exec.OptIn = exec.OptIn || st.AllowPowerActions
+		_ = exec.Execute(ActionShutdown)
+	}
+}
+
+func (m *Manager) invokeOpenPath(mode, targetPath string) {
+	if m.openPathFunc != nil {
+		_ = m.openPathFunc(mode, targetPath)
+		return
+	}
+	if runtime.GOOS != "windows" {
+		return
+	}
+	if mode == "folder" {
+		_ = exec.Command("explorer.exe", "/select,"+targetPath).Start()
+	} else {
+		_ = exec.Command("cmd.exe", "/C", "start", "", targetPath).Start()
+	}
+}
+
+// OpenJobFolder opens the containing folder (highlighting final_path on Windows).
+func (m *Manager) OpenJobFolder(id string) error {
+	j, ok := m.GetJob(id)
+	if !ok {
+		return fmt.Errorf("job %q not found", id)
+	}
+	if j.FinalPath == "" {
+		return fmt.Errorf("job %q has no file path", id)
+	}
+	m.invokeOpenPath("folder", j.FinalPath)
+	return nil
+}
+
+func (m *Manager) ListCategories() ([]CategoryRule, error) {
+	return m.store.LoadCategories()
+}
+
+func (m *Manager) SaveCategory(c CategoryRule) (CategoryRule, error) {
+	if strings.TrimSpace(c.Name) == "" {
+		return CategoryRule{}, fmt.Errorf("category name is required")
+	}
+	if strings.TrimSpace(c.ID) == "" {
+		c.ID = strings.ToLower(strings.ReplaceAll(strings.TrimSpace(c.Name), " ", "-"))
+	}
+	if err := m.store.SaveCategory(c); err != nil {
+		return CategoryRule{}, err
+	}
+	return c, nil
+}
+
+func (m *Manager) DeleteCategory(id string) error {
+	return m.store.DeleteCategory(id)
+}
+
+func (m *Manager) ListQueues() ([]DownloadQueue, error) {
+	return m.store.LoadQueues()
+}
+
+func (m *Manager) SaveQueue(q DownloadQueue) (DownloadQueue, error) {
+	if strings.TrimSpace(q.Name) == "" {
+		return DownloadQueue{}, fmt.Errorf("queue name is required")
+	}
+	if strings.TrimSpace(q.ID) == "" {
+		q.ID = strings.ToLower(strings.ReplaceAll(strings.TrimSpace(q.Name), " ", "-"))
+	}
+	if q.MaxConcurrent <= 0 {
+		q.MaxConcurrent = 2
+	}
+	if err := m.store.SaveQueue(q); err != nil {
+		return DownloadQueue{}, err
+	}
+	return q, nil
+}
+
+func (m *Manager) DeleteQueue(id string) error {
+	return m.store.DeleteQueue(id)
+}
+
+// ReorderQueueJobs assigns descending priorities to jobIDs within queueID.
+func (m *Manager) ReorderQueueJobs(queueID string, jobIDs []string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	base := len(jobIDs) * 10
+	for idx, id := range jobIDs {
+		j, ok := m.jobs[id]
+		if !ok {
+			continue
+		}
+		if queueID != "" {
+			j.QueueID = queueID
+		}
+		j.Priority = base - idx*10
+		j.UpdatedAt = time.Now().Unix()
+		if err := m.store.SaveJob(*j); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// QueuePendingConfirmation parks a browser-intercepted download until the user
+// confirms it in the IDM-style Download File Info modal.
+func (m *Manager) QueuePendingConfirmation(req AddJobRequest) PendingConfirmation {
+	filename := storage.SanitizeFilename(req.Filename)
+	if req.Filename == "" {
+		filename = storage.ResolveFilename(req.URL, "")
+	}
+	rules, _ := m.store.LoadCategories()
+	cat, _ := CategorizeWithRules(filename, req.URL, "", rules)
+
+	pc := PendingConfirmation{
+		ID:               "pend-" + newJobID(),
+		Request:          req,
+		SuggestedName:    filename,
+		SuggestedCat:     cat,
+		EstimatedSize:    req.TotalSize,
+		ReliabilityScore: req.ReliabilityScore,
+		ReliabilityGrade: req.ReliabilityGrade,
+		CreatedAt:        time.Now().Unix(),
+	}
+	m.pendingConfMu.Lock()
+	m.pendingConfs[pc.ID] = pc
+	m.pendingConfMu.Unlock()
+	return pc
+}
+
+func (m *Manager) ListPendingConfirmations() []PendingConfirmation {
+	m.pendingConfMu.Lock()
+	defer m.pendingConfMu.Unlock()
+	out := make([]PendingConfirmation, 0, len(m.pendingConfs))
+	for _, p := range m.pendingConfs {
+		out = append(out, p)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].CreatedAt > out[j].CreatedAt
+	})
+	return out
+}
+
+func (m *Manager) ConfirmPendingDownload(id string, overrides *AddJobRequest) (Job, error) {
+	m.pendingConfMu.Lock()
+	pc, ok := m.pendingConfs[id]
+	if ok {
+		delete(m.pendingConfs, id)
+	}
+	m.pendingConfMu.Unlock()
+	if !ok {
+		return Job{}, fmt.Errorf("pending confirmation %q not found", id)
+	}
+
+	req := pc.Request
+	if overrides != nil {
+		if overrides.Filename != "" {
+			req.Filename = overrides.Filename
+		}
+		if overrides.SaveDir != "" {
+			req.SaveDir = overrides.SaveDir
+		}
+		if overrides.Category != "" {
+			req.Category = overrides.Category
+		}
+		if overrides.QueueID != "" {
+			req.QueueID = overrides.QueueID
+		}
+		if overrides.RecipeID != "" {
+			req.RecipeID = overrides.RecipeID
+		}
+		if overrides.BudgetMode != "" {
+			req.BudgetMode = overrides.BudgetMode
+		}
+		if overrides.Description != "" {
+			req.Description = overrides.Description
+		}
+		req.StartPaused = overrides.StartPaused
+		req.RememberCategoryPath = overrides.RememberCategoryPath
+	}
+	return m.AddJob(req)
+}
+
+func (m *Manager) DismissPendingDownload(id string) bool {
+	m.pendingConfMu.Lock()
+	defer m.pendingConfMu.Unlock()
+	_, ok := m.pendingConfs[id]
+	if ok {
+		delete(m.pendingConfs, id)
+	}
+	return ok
 }

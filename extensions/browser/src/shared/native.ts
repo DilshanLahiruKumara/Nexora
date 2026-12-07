@@ -1,9 +1,12 @@
 import {
+  AddBatchDownloadsPayload,
   AddDownloadPayload,
+  AddTorrentPayload,
   IpcMessage,
   IpcResponse,
   MediaDetectedPayload,
   NATIVE_HOST_NAME,
+  ProgressSummaryItem,
   PROTOCOL_VERSION,
   StatusPayload,
 } from './protocol';
@@ -58,11 +61,33 @@ export function sendPing(): Promise<IpcResponse<StatusPayload>> {
 
 export function sendAddDownload(
   payload: AddDownloadPayload
-): Promise<IpcResponse<{ job_id: string; filename: string }>> {
-  return sendNative<AddDownloadPayload, { job_id: string; filename: string }>(
-    'add_download',
-    payload
+): Promise<IpcResponse<{ job_id?: string; pending_id?: string; confirm?: boolean; filename: string }>> {
+  return sendNative<
+    AddDownloadPayload,
+    { job_id?: string; pending_id?: string; confirm?: boolean; filename: string }
+  >('add_download', payload);
+}
+
+export function sendBatchDownloads(
+  items: AddDownloadPayload[]
+): Promise<IpcResponse<{ queued: number; job_ids: string[] }>> {
+  return sendNative<AddBatchDownloadsPayload, { queued: number; job_ids: string[] }>(
+    'add_batch_downloads',
+    { items }
   );
+}
+
+export function sendAddTorrent(
+  magnetOrPath: string
+): Promise<IpcResponse<{ torrent_id: string; name: string }>> {
+  return sendNative<AddTorrentPayload, { torrent_id: string; name: string }>(
+    'add_torrent',
+    { magnet_or_path: magnetOrPath }
+  );
+}
+
+export function sendGetProgress(): Promise<IpcResponse<{ items: ProgressSummaryItem[] }>> {
+  return sendNative<undefined, { items: ProgressSummaryItem[] }>('get_progress');
 }
 
 export function sendMediaDetected(payload: MediaDetectedPayload): Promise<IpcResponse> {

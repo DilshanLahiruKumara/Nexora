@@ -5,6 +5,9 @@ export type MessageType =
   | 'ping'
   | 'status'
   | 'add_download'
+  | 'add_batch_downloads'
+  | 'add_torrent'
+  | 'get_progress'
   | 'refresh_job'
   | 'open_ui'
   | 'media_detected';
@@ -39,6 +42,24 @@ export interface AddDownloadPayload {
   content_length?: number;
   mime_type?: string;
   headers?: Record<string, string>;
+}
+
+export interface AddBatchDownloadsPayload {
+  items: AddDownloadPayload[];
+}
+
+export interface AddTorrentPayload {
+  magnet_or_path: string;
+  torrent_base64?: string;
+}
+
+export interface ProgressSummaryItem {
+  id: string;
+  filename: string;
+  status: string;
+  total_size: number;
+  downloaded_bytes: number;
+  speed_bps: number;
 }
 
 export interface MediaDetectedPayload {

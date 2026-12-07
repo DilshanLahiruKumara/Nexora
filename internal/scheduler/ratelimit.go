@@ -120,15 +120,18 @@ type LimitedReader struct {
 	ctx    context.Context
 	iface  *TokenBucket
 	global *TokenBucket
+	extra  []*TokenBucket
 }
 
-// NewLimitedReader wraps r with context-aware per-interface and global limits.
-func NewLimitedReader(ctx context.Context, r io.Reader, ifaceLimit, globalLimit *TokenBucket) *LimitedReader {
+// NewLimitedReader wraps r with context-aware per-interface, global, and
+// optional extra (e.g. per-job) TokenBucket limits.
+func NewLimitedReader(ctx context.Context, r io.Reader, ifaceLimit, globalLimit *TokenBucket, extra ...*TokenBucket) *LimitedReader {
 	return &LimitedReader{
 		r:      r,
 		ctx:    ctx,
 		iface:  ifaceLimit,
 		global: globalLimit,
+		extra:  extra,
 	}
 }
 
@@ -138,7 +141,16 @@ func (lr *LimitedReader) Read(p []byte) (int, error) {
 	}
 	// Cap single reads to keep token pacing smooth at low speeds.
 	maxChunk := len(p)
-	if (lr.iface != nil && lr.iface.Rate() > 0) || (lr.global != nil && lr.global.Rate() > 0) {
+	limited := (lr.iface != nil && lr.iface.Rate() > 0) || (lr.global != nil && lr.global.Rate() > 0)
+	if !limited {
+		for _, eb := range lr.extra {
+			if eb != nil && eb.Rate() > 0 {
+				limited = true
+				break
+			}
+		}
+	}
+	if limited {
 		if maxChunk > 64*1024 {
 			maxChunk = 64 * 1024
 		}
@@ -153,6 +165,13 @@ func (lr *LimitedReader) Read(p []byte) (int, error) {
 		if lr.global != nil {
 			if wErr := lr.global.Wait(lr.ctx, n); wErr != nil {
 				return n, wErr
+			}
+		}
+		for _, eb := range lr.extra {
+			if eb != nil {
+				if wErr := eb.Wait(lr.ctx, n); wErr != nil {
+					return n, wErr
+				}
 			}
 		}
 	}

@@ -290,7 +290,7 @@ export const SettingsRecipesView: React.FC<Props> = ({
                 className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 font-mono"
               />
             </div>
-            <div className="flex items-center justify-between pt-1">
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
               <label className="inline-flex items-center gap-2 cursor-pointer">
                 <input
                   type="checkbox"
@@ -299,6 +299,17 @@ export const SettingsRecipesView: React.FC<Props> = ({
                   className="w-4 h-4 accent-cyan-500"
                 />
                 Auto-Categorize into Subfolders
+              </label>
+              <label className="inline-flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(draft.confirm_browser_downloads)}
+                  onChange={(e) =>
+                    setDraft({ ...draft, confirm_browser_downloads: e.target.checked })
+                  }
+                  className="w-4 h-4 accent-cyan-500"
+                />
+                Confirm Browser Downloads (Download Info Dialog)
               </label>
               <select
                 value={draft.post_queue_action}
