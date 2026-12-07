@@ -43,6 +43,7 @@ type Settings struct {
 	MaxConcurrentJobs       int                         `json:"max_concurrent_jobs"`
 	AutoCategorize          bool                        `json:"auto_categorize"`
 	ConfirmBrowserDownloads bool                        `json:"confirm_browser_downloads"`
+	AutoCheckUpdates        bool                        `json:"auto_check_updates"`
 	GlobalLimitBps          int64                       `json:"global_limit_bps"`
 	MaxConnsPerIface        int                         `json:"max_conns_per_iface"`
 	Polite                  netif.PoliteConfig          `json:"polite"`
@@ -83,6 +84,7 @@ func DefaultSettings(downloadDir string) Settings {
 		DownloadDir:       downloadDir,
 		MaxConcurrentJobs: 3,
 		AutoCategorize:    true,
+		AutoCheckUpdates:  true,
 		MaxConnsPerIface:  16,
 		Polite: netif.PoliteConfig{
 			Enabled:          false,
@@ -538,7 +540,7 @@ func (s *Store) LoadSettings(fallbackDownloadDir string) (Settings, error) {
 	if err != nil {
 		return def, err
 	}
-	var loaded Settings
+	loaded := Settings{AutoCheckUpdates: true}
 	if err := json.Unmarshal([]byte(raw), &loaded); err != nil {
 		return def, err
 	}

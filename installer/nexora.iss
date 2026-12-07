@@ -1,5 +1,11 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.0"
+  #define MyAppVersion "1.1.0"
+#endif
+#ifndef ChromeStoreExtID
+  #define ChromeStoreExtID ""
+#endif
+#ifndef EdgeStoreExtID
+  #define EdgeStoreExtID ""
 #endif
 
 [Setup]
@@ -8,9 +14,9 @@ AppName=Nexora Download Manager
 AppVersion={#MyAppVersion}
 AppVerName=Nexora Download Manager {#MyAppVersion}
 AppPublisher=Nexora Open Source
-AppPublisherURL=https://github.com/nexora-dl/nexora
-AppSupportURL=https://github.com/nexora-dl/nexora/issues
-AppUpdatesURL=https://github.com/nexora-dl/nexora/releases
+AppPublisherURL=https://github.com/DilshanLahiruKumara/Nexora
+AppSupportURL=https://github.com/DilshanLahiruKumara/Nexora/issues
+AppUpdatesURL=https://github.com/DilshanLahiruKumara/Nexora/releases
 DefaultDirName={localappdata}\Programs\Nexora
 DefaultGroupName=Nexora Download Manager
 PrivilegesRequired=lowest
@@ -26,6 +32,8 @@ WizardStyle=modern
 OutputDir=..\release
 OutputBaseFilename=Nexora-Setup-v{#MyAppVersion}-windows-amd64
 ChangesEnvironment=yes
+CloseApplications=force
+RestartApplications=yes
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -48,9 +56,16 @@ Name: "{autodesktop}\Nexora Download Manager"; Filename: "{app}\nexora-gui.exe";
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Nexora"; ValueData: """{app}\nexora.exe"" daemon"; Flags: uninsdeletevalue; Tasks: runonstartup
+#if ChromeStoreExtID != ""
+Root: HKCU; Subkey: "Software\Google\Chrome\Extensions\{#ChromeStoreExtID}"; ValueType: string; ValueName: "update_url"; ValueData: "https://clients2.google.com/service/update2/crx"; Flags: uninsdeletekey
+#endif
+#if EdgeStoreExtID != ""
+Root: HKCU; Subkey: "Software\Microsoft\Edge\Extensions\{#EdgeStoreExtID}"; ValueType: string; ValueName: "update_url"; ValueData: "https://edge.microsoft.com/extensionwebstorebase/v1/crx"; Flags: uninsdeletekey
+#endif
 
 [Run]
-Filename: "{app}\nexora-gui.exe"; Description: "Launch Nexora Download Manager"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\nexora.exe"; Parameters: "install-native-host --auto"; Flags: runhidden waituntilterminated
+Filename: "{app}\nexora-gui.exe"; Description: "Launch Nexora Download Manager"; Flags: nowait postinstall
 
 [UninstallRun]
 Filename: "{app}\nexora.exe"; Parameters: "uninstall-native-host"; Flags: runhidden skipifdoesntexist; RunOnceId: "UninstallNexoraNativeHost"

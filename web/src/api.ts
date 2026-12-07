@@ -15,6 +15,8 @@ import {
   ToolsStatusReport,
   TorrentProbeInfo,
   TorrentSnapshot,
+  UpdateStatus,
+  NativeHostStatus,
 } from './types';
 
 const TOKEN_STORAGE_KEY = 'nexora_session_token';
@@ -172,6 +174,16 @@ export const api = {
   dismissPending: (id: string) =>
     apiFetch<{ ok: boolean }>(`/api/v1/pending/${encodeURIComponent(id)}`, {
       method: 'DELETE',
+    }),
+  getUpdateStatus: () => apiFetch<UpdateStatus>('/api/v1/update/status'),
+  checkUpdate: () => apiFetch<UpdateStatus>('/api/v1/update/check', { method: 'POST' }),
+  downloadUpdate: () => apiFetch<UpdateStatus>('/api/v1/update/download', { method: 'POST' }),
+  installUpdate: () => apiFetch<UpdateStatus>('/api/v1/update/install', { method: 'POST' }),
+  getNativeHostStatus: () => apiFetch<NativeHostStatus>('/api/v1/native-host/status'),
+  registerNativeHost: (payload: Record<string, unknown>) =>
+    apiFetch<NativeHostStatus>('/api/v1/native-host/register', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
 };
 

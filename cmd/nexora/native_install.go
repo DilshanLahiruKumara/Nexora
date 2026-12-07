@@ -1,215 +1,125 @@
-//go:build windows
-
 package main
 
 import (
 	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 
-	"golang.org/x/sys/windows/registry"
+	"github.com/nexora-dl/nexora/internal/ipc"
 )
-
-const nativeHostName = "com.nexora.downloadmanager"
-
-var hkcuNativeHostKeys = map[string]string{
-	"chrome":  `Software\Google\Chrome\NativeMessagingHosts\` + nativeHostName,
-	"edge":    `Software\Microsoft\Edge\NativeMessagingHosts\` + nativeHostName,
-	"firefox": `Software\Mozilla\NativeMessagingHosts\` + nativeHostName,
-}
-
-type nativeMessagingManifest struct {
-	Name              string   `json:"name"`
-	Description       string   `json:"description"`
-	Path              string   `json:"path"`
-	Type              string   `json:"type"`
-	AllowedOrigins    []string `json:"allowed_origins,omitempty"`
-	AllowedExtensions []string `json:"allowed_extensions,omitempty"`
-}
-
-func nativeHostInstallDir() (string, error) {
-	base := strings.TrimSpace(os.Getenv("LOCALAPPDATA"))
-	if base == "" {
-		var err error
-		base, err = os.UserConfigDir()
-		if err != nil {
-			return "", fmt.Errorf("resolve LOCALAPPDATA: %w", err)
-		}
-	}
-	return filepath.Join(base, "Nexora", "native-host"), nil
-}
 
 func runInstallNativeHost(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("install-native-host", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
 	var (
-		chromeID    string
-		edgeID      string
-		firefoxID   string
-		allBrowsers bool
-		exeOverride string
+		chromeID     = fs.String("chrome-id", "", "Chrome unpacked or store extension ID / origin")
+		edgeID       = fs.String("edge-id", "", "Edge unpacked or store extension ID / origin")
+		braveID      = fs.String("brave-id", "", "Brave extension ID / origin")
+		vivaldiID    = fs.String("vivaldi-id", "", "Vivaldi extension ID / origin")
+		operaID      = fs.String("opera-id", "", "Opera extension ID / origin")
+		firefoxID    = fs.String("firefox-id", "", "Additional Firefox add-on ID")
+		extraOrigins = fs.String("extra-origins", "", "Comma-separated extra extension IDs or origins")
+		exePath      = fs.String("exe", "", "Path to nexora.exe (defaults to current executable)")
+		auto         = fs.Bool("auto", false, "Register all 7 supported browsers while preserving existing extension IDs")
+		allBrowsers  = fs.Bool("all-browsers", true, "Register all 7 supported Windows browsers in HKCU")
+		statusOnly   = fs.Bool("status", false, "Print native messaging registration status without modifying registry")
+		asJSON       = fs.Bool("json", false, "Emit JSON output")
 	)
 
-	fs.StringVar(&chromeID, "chrome-id", "", "Chrome unpacked/Web Store extension ID (32-char lowercase ID)")
-	fs.StringVar(&edgeID, "edge-id", "", "Microsoft Edge extension ID")
-	fs.StringVar(&firefoxID, "firefox-id", "nexora@nexora-dl.org", "Firefox Gecko add-on ID")
-	fs.BoolVar(&allBrowsers, "all-browsers", false, "Install manifests for Chrome, Edge (using provided IDs), and Firefox")
-	fs.StringVar(&exeOverride, "exe", "", "Path to nexora.exe (defaults to current executable)")
-
-	var firefoxFlagExplicit bool
-	for _, a := range args {
-		if a == "--firefox-id" || a == "-firefox-id" || strings.HasPrefix(a, "--firefox-id=") || strings.HasPrefix(a, "-firefox-id=") {
-			firefoxFlagExplicit = true
-		}
-	}
-
 	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return 0
-		}
 		return 2
 	}
 
-	chromeID = strings.TrimSpace(chromeID)
-	edgeID = strings.TrimSpace(edgeID)
-	firefoxID = strings.TrimSpace(firefoxID)
-
-	if chromeID == "" && edgeID == "" && !firefoxFlagExplicit && !allBrowsers {
-		fmt.Fprintln(stderr, "error: specify at least one browser target (--chrome-id <id>, --edge-id <id>, --firefox-id <id>, or --all-browsers)")
-		return 2
-	}
-
-	exePath := strings.TrimSpace(exeOverride)
-	if exePath == "" {
-		var err error
-		exePath, err = os.Executable()
+	if *statusOnly {
+		status, err := ipc.GetNativeHostStatus(ipc.InstallOptions{})
 		if err != nil {
-			fmt.Fprintf(stderr, "error locating executable: %v\n", err)
+			fmt.Fprintf(stderr, "error reading native host status: %v\n", err)
 			return 1
 		}
+		return printNativeHostStatus(stdout, status, *asJSON)
 	}
-	absExe, err := filepath.Abs(exePath)
+
+	opts := ipc.InstallOptions{
+		ExePath:   strings.TrimSpace(*exePath),
+		ChromeID:  strings.TrimSpace(*chromeID),
+		EdgeID:    strings.TrimSpace(*edgeID),
+		BraveID:   strings.TrimSpace(*braveID),
+		VivaldiID: strings.TrimSpace(*vivaldiID),
+		OperaID:   strings.TrimSpace(*operaID),
+		Auto:      *auto || *allBrowsers,
+	}
+	if strings.TrimSpace(*firefoxID) != "" {
+		opts.FirefoxIDs = splitCSV(*firefoxID)
+	}
+	if strings.TrimSpace(*extraOrigins) != "" {
+		opts.ExtraOrigins = splitCSV(*extraOrigins)
+	}
+
+	if opts.ExePath == "" {
+		if exe, err := os.Executable(); err == nil {
+			opts.ExePath = exe
+		}
+	}
+
+	status, err := ipc.InstallNativeHost(opts)
 	if err != nil {
-		fmt.Fprintf(stderr, "error resolving executable path: %v\n", err)
+		fmt.Fprintf(stderr, "error installing native host: %v\n", err)
 		return 1
 	}
+	return printNativeHostStatus(stdout, status, *asJSON)
+}
 
-	installDir, err := nativeHostInstallDir()
-	if err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
+func runUninstallNativeHost(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("uninstall-native-host", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	if err := ipc.UninstallNativeHost(ipc.InstallOptions{}); err != nil {
+		fmt.Fprintf(stderr, "error uninstalling native host: %v\n", err)
 		return 1
 	}
-	if err := os.MkdirAll(installDir, 0o755); err != nil {
-		fmt.Fprintf(stderr, "error creating directory %s: %v\n", installDir, err)
-		return 1
-	}
-
-	// Wrapper script launches nexora.exe --native reliably regardless of spaces in path.
-	wrapperPath := filepath.Join(installDir, "nexora-native-host.cmd")
-	wrapperBody := fmt.Sprintf("@echo off\r\n\"%s\" --native %%*\r\n", absExe)
-	if err := os.WriteFile(wrapperPath, []byte(wrapperBody), 0o755); err != nil {
-		fmt.Fprintf(stderr, "error writing wrapper script: %v\n", err)
-		return 1
-	}
-
-	var allowedOrigins []string
-	if chromeID != "" {
-		allowedOrigins = append(allowedOrigins, fmt.Sprintf("chrome-extension://%s/", chromeID))
-	}
-	if edgeID != "" {
-		allowedOrigins = append(allowedOrigins, fmt.Sprintf("chrome-extension://%s/", edgeID))
-	}
-
-	if len(allowedOrigins) > 0 {
-		chromiumManifest := nativeMessagingManifest{
-			Name:           nativeHostName,
-			Description:    "Nexora Download Manager Native Messaging Host",
-			Path:           wrapperPath,
-			Type:           "stdio",
-			AllowedOrigins: allowedOrigins,
-		}
-		chromiumPath := filepath.Join(installDir, nativeHostName+".chromium.json")
-		raw, _ := json.MarshalIndent(chromiumManifest, "", "  ")
-		if err := os.WriteFile(chromiumPath, append(raw, '\n'), 0o644); err != nil {
-			fmt.Fprintf(stderr, "error writing Chromium manifest: %v\n", err)
-			return 1
-		}
-
-		if chromeID != "" || allBrowsers {
-			if err := setHKCUNativeHostKey(hkcuNativeHostKeys["chrome"], chromiumPath); err != nil {
-				fmt.Fprintf(stderr, "error writing HKCU Chrome registry key: %v\n", err)
-				return 1
-			}
-			fmt.Fprintf(stdout, "Registered HKCU\\%s -> %s\n", hkcuNativeHostKeys["chrome"], chromiumPath)
-		}
-		if edgeID != "" || allBrowsers {
-			if err := setHKCUNativeHostKey(hkcuNativeHostKeys["edge"], chromiumPath); err != nil {
-				fmt.Fprintf(stderr, "error writing HKCU Edge registry key: %v\n", err)
-				return 1
-			}
-			fmt.Fprintf(stdout, "Registered HKCU\\%s -> %s\n", hkcuNativeHostKeys["edge"], chromiumPath)
-		}
-	}
-
-	if (firefoxFlagExplicit || allBrowsers) && firefoxID != "" {
-		firefoxManifest := nativeMessagingManifest{
-			Name:              nativeHostName,
-			Description:       "Nexora Download Manager Native Messaging Host",
-			Path:              wrapperPath,
-			Type:              "stdio",
-			AllowedExtensions: []string{firefoxID},
-		}
-		firefoxPath := filepath.Join(installDir, nativeHostName+".firefox.json")
-		raw, _ := json.MarshalIndent(firefoxManifest, "", "  ")
-		if err := os.WriteFile(firefoxPath, append(raw, '\n'), 0o644); err != nil {
-			fmt.Fprintf(stderr, "error writing Firefox manifest: %v\n", err)
-			return 1
-		}
-		if err := setHKCUNativeHostKey(hkcuNativeHostKeys["firefox"], firefoxPath); err != nil {
-			fmt.Fprintf(stderr, "error writing HKCU Firefox registry key: %v\n", err)
-			return 1
-		}
-		fmt.Fprintf(stdout, "Registered HKCU\\%s -> %s\n", hkcuNativeHostKeys["firefox"], firefoxPath)
-	}
-
-	fmt.Fprintf(stdout, "Native Messaging Host wrapper installed at %s (HKCU only, zero Admin privileges required).\n", wrapperPath)
+	fmt.Fprintln(stdout, "Removed Nexora Native Messaging host registration for all 7 supported browsers (HKCU).")
 	return 0
 }
 
-func runUninstallNativeHost(_ []string, stdout, stderr io.Writer) int {
-	for browser, subKey := range hkcuNativeHostKeys {
-		err := registry.DeleteKey(registry.CURRENT_USER, subKey)
-		if err != nil && !errors.Is(err, registry.ErrNotExist) {
-			fmt.Fprintf(stderr, "warning: could not remove HKCU\\%s (%s): %v\n", subKey, browser, err)
-			continue
-		}
-		if err == nil {
-			fmt.Fprintf(stdout, "Removed HKCU\\%s\n", subKey)
-		}
+func printNativeHostStatus(stdout io.Writer, status ipc.NativeHostStatus, asJSON bool) int {
+	if asJSON {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(status)
+		return 0
 	}
-
-	if installDir, err := nativeHostInstallDir(); err == nil {
-		if rmErr := os.RemoveAll(installDir); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-			fmt.Fprintf(stderr, "warning: could not remove %s: %v\n", installDir, rmErr)
-		} else {
-			fmt.Fprintf(stdout, "Removed %s\n", installDir)
+	fmt.Fprintf(stdout, "Native Host Dir : %s\n", status.HostDir)
+	fmt.Fprintf(stdout, "Wrapper Script  : %s\n", status.WrapperPath)
+	fmt.Fprintf(stdout, "Chromium Origins: %v\n", status.RegisteredOrigins.ChromiumOrigins)
+	fmt.Fprintf(stdout, "Edge Origins    : %v\n", status.RegisteredOrigins.EdgeOrigins)
+	fmt.Fprintf(stdout, "Firefox IDs     : %v\n", status.RegisteredOrigins.FirefoxIDs)
+	fmt.Fprintln(stdout, "Browsers (HKCU):")
+	for _, b := range status.Browsers {
+		state := "NOT REGISTERED"
+		if b.Registered && b.PointsToHost && b.ManifestExists {
+			state = "OK"
+		} else if b.Registered {
+			state = "STALE"
 		}
+		fmt.Fprintf(stdout, "  %-16s [%-14s] %s\n", b.Name, state, b.RegistryKey)
 	}
-	fmt.Fprintln(stdout, "Nexora Native Messaging Host uninstalled.")
 	return 0
 }
 
-func setHKCUNativeHostKey(subKey, manifestPath string) error {
-	k, _, err := registry.CreateKey(registry.CURRENT_USER, subKey, registry.SET_VALUE)
-	if err != nil {
-		return err
+func splitCSV(raw string) []string {
+	parts := strings.Split(raw, ",")
+	var out []string
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
 	}
-	defer k.Close()
-	return k.SetStringValue("", manifestPath)
+	return out
 }

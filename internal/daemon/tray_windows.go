@@ -34,10 +34,11 @@ const (
 	tpmNonotify = 0x0080
 	tpmReturn   = 0x0100
 
-	cmdOpenUI = 1001
-	cmdPause  = 1002
-	cmdPolite = 1003
-	cmdQuit   = 1004
+	cmdOpenUI       = 1001
+	cmdPause        = 1002
+	cmdPolite       = 1003
+	cmdQuit         = 1004
+	cmdCheckUpdates = 1005
 )
 
 var (
@@ -116,6 +117,7 @@ type TrayCallbacks struct {
 	OnOpenUI       func()
 	OnPauseAll     func()
 	OnTogglePolite func()
+	OnCheckUpdates func()
 	OnQuit         func()
 }
 
@@ -196,6 +198,10 @@ func (t *TrayController) dispatchCommand(hwnd uintptr, id int) {
 		if t.cb.OnTogglePolite != nil {
 			go t.cb.OnTogglePolite()
 		}
+	case cmdCheckUpdates:
+		if t.cb.OnCheckUpdates != nil {
+			go t.cb.OnCheckUpdates()
+		}
 	case cmdQuit:
 		t.RemoveIconOnly()
 		if hwnd != 0 {
@@ -268,6 +274,7 @@ func (t *TrayController) showContextMenu(hwnd uintptr) {
 	appendMenuText(menu, cmdOpenUI, "Open Nexora")
 	appendMenuText(menu, cmdPause, "Pause All Downloads")
 	appendMenuText(menu, cmdPolite, "Toggle Polite Mode")
+	appendMenuText(menu, cmdCheckUpdates, "Check for Updates")
 	_, _, _ = procAppendMenuW.Call(menu, mfSeparator, 0, 0)
 	appendMenuText(menu, cmdQuit, "Quit Nexora Daemon")
 

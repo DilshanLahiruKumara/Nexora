@@ -17,7 +17,7 @@ import (
 	"github.com/nexora-dl/nexora/internal/netif"
 )
 
-var version = "1.0.1"
+var version = "1.1.0"
 
 type probeReport struct {
 	Version  string              `json:"version"`
@@ -61,6 +61,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runInstallNativeHost(args[1:], stdout, stderr)
 	case "uninstall-native-host":
 		return runUninstallNativeHost(args[1:], stdout, stderr)
+	case "update":
+		return runUpdate(args[1:], stdout, stderr)
 	case "version", "--version", "-v":
 		fmt.Fprintf(stdout, "nexora %s\n", version)
 		return 0
@@ -83,9 +85,10 @@ Usage:
 Commands:
   ui                     Start background daemon (if needed) and open the Nexora Desktop UI
   daemon                 Run authenticated localhost background daemon & system tray
-  install-native-host    Register HKCU Native Messaging Host for Chrome/Edge/Firefox
+  install-native-host    Register HKCU Native Messaging Host for Chrome/Edge/Brave/Vivaldi/Opera/Chromium/Firefox
   uninstall-native-host  Remove HKCU Native Messaging Host registration & wrapper
   native-host (--native) Run stdio-to-Named-Pipe Native Messaging host (used by browsers)
+  update                 Check for or install verified GitHub Release updates (check|install)
   probe                  Discover active physical IPv4 interfaces and verify bound egress
   download               Download a URL across active interfaces with crash-safe resume
   media                  Inspect or multi-interface download webpage/HLS/DASH media (probe|download)

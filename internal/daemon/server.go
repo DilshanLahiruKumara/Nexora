@@ -23,6 +23,7 @@ import (
 	"github.com/nexora-dl/nexora/internal/media"
 	"github.com/nexora-dl/nexora/internal/queue"
 	"github.com/nexora-dl/nexora/internal/torrent"
+	"github.com/nexora-dl/nexora/internal/updater"
 )
 
 // Config configures the Nexora background daemon server.
@@ -32,6 +33,7 @@ type Config struct {
 	Version     string
 	Manager     *queue.Manager
 	Torrents    *torrent.Manager
+	Updater     *updater.Manager
 	Token       string // optional; auto-generated if empty
 	PipeName    string // optional; defaults to ipc.DefaultPipeName()
 	DisablePipe bool
@@ -144,6 +146,12 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("/api/v1/media/download", s.handleMediaDownload)
 	mux.HandleFunc("/api/v1/media", s.handleMedia)
 	mux.HandleFunc("/api/v1/tools/status", s.handleToolsStatus)
+	mux.HandleFunc("/api/v1/update/status", s.handleUpdateStatus)
+	mux.HandleFunc("/api/v1/update/check", s.handleUpdateCheck)
+	mux.HandleFunc("/api/v1/update/download", s.handleUpdateDownload)
+	mux.HandleFunc("/api/v1/update/install", s.handleUpdateInstall)
+	mux.HandleFunc("/api/v1/native-host/status", s.handleNativeHostStatus)
+	mux.HandleFunc("/api/v1/native-host/register", s.handleNativeHostRegister)
 	mux.HandleFunc("/api/v1/settings", s.handleSettings)
 	mux.HandleFunc("/api/v1/events", s.handleWebSocket)
 	mux.Handle("/", s.ui)
@@ -1227,6 +1235,16 @@ func (s *Server) buildTelemetryFrame(ctx context.Context) ([]byte, error) {
 	queues, _ := s.cfg.Manager.ListQueues()
 	categories, _ := s.cfg.Manager.ListCategories()
 
+	var updateStatus updater.Status
+	if s.cfg.Updater != nil {
+		updateStatus = s.cfg.Updater.Status()
+	} else {
+		updateStatus = updater.Status{
+			CurrentVersion: s.cfg.Version,
+			State:          "idle",
+		}
+	}
+
 	return json.Marshal(map[string]any{
 		"type":                  "telemetry",
 		"timestamp":             time.Now().UnixMilli(),
@@ -1243,6 +1261,7 @@ func (s *Server) buildTelemetryFrame(ctx context.Context) ([]byte, error) {
 		"queues":                queues,
 		"categories":            categories,
 		"pending_confirmations": s.cfg.Manager.ListPendingConfirmations(),
+		"update":                updateStatus,
 	})
 }
 

@@ -108,8 +108,8 @@ func TestWinresManifestConfigV1(t *testing.T) {
 			t.Fatalf("%s invalid manifest settings: %+v", rel, m)
 		}
 		v := doc.RTVersion["#1"]["0000"].Fixed
-		if v.FileVersion == "" || v.ProductVersion == "" || (!strings.HasPrefix(v.FileVersion, "1.0.") || !strings.HasPrefix(v.ProductVersion, "1.0.")) {
-			t.Fatalf("%s expected 1.0.x.0 versions, got %+v", rel, v)
+		if v.FileVersion == "" || v.ProductVersion == "" || (!strings.HasPrefix(v.FileVersion, "1.") || !strings.HasPrefix(v.ProductVersion, "1.")) {
+			t.Fatalf("%s expected 1.x versions, got %+v", rel, v)
 		}
 	}
 }

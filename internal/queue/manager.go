@@ -744,6 +744,16 @@ func (m *Manager) resolveEffectiveRouting() (dialer.RoutingConfig, dialer.AutoRo
 	}
 }
 
+// RoutedHTTPClient constructs an HTTP client honoring the live resolved routing mode
+// (Smart Auto, Direct Multi-NIC, System VPN / OS Proxy, or Custom Proxy).
+func (m *Manager) RoutedHTTPClient(timeout time.Duration) (*http.Client, error) {
+	routing, dec := m.resolveEffectiveRouting()
+	if m.customClientFactory {
+		return m.clientFactory(dialer.VirtualRoutingInterfaceForDecision(routing, dec), timeout)
+	}
+	return dialer.NewRoutedHTTPClient(routing, timeout)
+}
+
 // RoutingStatus returns the live resolved routing mode, reason, and cached Exit IP.
 func (m *Manager) RoutingStatus(_ context.Context) dialer.AutoRoutingDecision {
 	_, dec := m.resolveEffectiveRouting()

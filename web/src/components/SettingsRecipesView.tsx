@@ -1,17 +1,21 @@
 import React, { useEffect, useState } from 'react';
-import { Gauge, Clock, Sliders, Sparkles, Save } from 'lucide-react';
+import { Gauge, Clock, Sliders, Sparkles, Save, RefreshCw, ShieldCheck } from 'lucide-react';
 import { api } from '../api';
 import { formatSpeed } from '../format';
-import { BudgetMode, PoliteTelemetry, Recipe, RoutingStatus, Settings } from '../types';
+import { BudgetMode, PoliteTelemetry, Recipe, RoutingStatus, Settings, UpdateStatus } from '../types';
 import { RoutingModeCard } from './RoutingModeCard';
+import { BrowserIntegrationCard } from './BrowserIntegrationCard';
 
 interface Props {
   settings: Settings;
   recipes: Recipe[];
   polite: PoliteTelemetry | null;
   routingStatus?: RoutingStatus | null;
+  updateStatus?: UpdateStatus | null;
   onSettingsSaved: (s: Settings) => void;
   onRecipesChanged: () => void;
+  onUpdateChanged?: (u: UpdateStatus) => void;
+  onOpenUpdateModal?: () => void;
 }
 
 export const SettingsRecipesView: React.FC<Props> = ({
@@ -19,12 +23,16 @@ export const SettingsRecipesView: React.FC<Props> = ({
   recipes,
   polite,
   routingStatus,
+  updateStatus,
   onSettingsSaved,
   onRecipesChanged,
+  onUpdateChanged,
+  onOpenUpdateModal,
 }) => {
   const [draft, setDraft] = useState<Settings>(settings);
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
 
   useEffect(() => {
     setDraft((prev) => ({
@@ -360,6 +368,74 @@ export const SettingsRecipesView: React.FC<Props> = ({
           </div>
         </div>
       </div>
+
+      {/* App Updates & Version Card */}
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-semibold flex items-center gap-2">
+              <ShieldCheck className="w-4 h-4 text-cyan-400" />
+              App Updates & Version
+            </h3>
+            <p className="text-xs text-slate-500 mt-0.5">
+              GitHub Releases auto-updater with strict SHA256SUMS.txt verification via your active routing mode.
+            </p>
+          </div>
+          <div className="flex items-center gap-2 text-xs">
+            <span className="font-mono px-2.5 py-1 rounded-full bg-cyan-500/15 text-cyan-600 dark:text-cyan-300 font-semibold">
+              v{updateStatus?.current_version || '1.1.0'} ({updateStatus?.install_kind || 'portable'})
+            </span>
+            {updateStatus?.update_available && onOpenUpdateModal && (
+              <button
+                type="button"
+                onClick={onOpenUpdateModal}
+                className="px-3 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold"
+              >
+                Update v{updateStatus.latest_version} Ready
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={checkingUpdate}
+              onClick={async () => {
+                setCheckingUpdate(true);
+                try {
+                  const res = await api.checkUpdate();
+                  onUpdateChanged?.(res);
+                  if (res.update_available) onOpenUpdateModal?.();
+                } catch {
+                  onOpenUpdateModal?.();
+                } finally {
+                  setCheckingUpdate(false);
+                }
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 font-semibold disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${checkingUpdate ? 'animate-spin' : ''}`} />
+              Check for Updates
+            </button>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-200 dark:border-slate-800 text-xs">
+          <label className="inline-flex items-center gap-2 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={draft.auto_check_updates !== false}
+              onChange={(e) => setDraft({ ...draft, auto_check_updates: e.target.checked })}
+              className="w-4 h-4 accent-cyan-500"
+            />
+            Automatically check GitHub Releases for verified updates every 12h
+          </label>
+          <span className="text-slate-500 font-mono text-[11px]">
+            {updateStatus?.last_checked_at
+              ? `Last checked: ${new Date(updateStatus.last_checked_at).toLocaleString()}`
+              : 'Not checked yet this session'}
+          </span>
+        </div>
+      </div>
+
+      {/* Universal 7-Browser Integration Card */}
+      <BrowserIntegrationCard />
     </div>
   );
 };

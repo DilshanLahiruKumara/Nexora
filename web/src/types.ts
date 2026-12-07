@@ -242,6 +242,7 @@ export interface Settings {
   max_concurrent_jobs: number;
   auto_categorize: boolean;
   confirm_browser_downloads?: boolean;
+  auto_check_updates?: boolean;
   global_limit_bps: number;
   max_conns_per_iface: number;
   polite: {
@@ -400,6 +401,56 @@ export interface ToolsStatusReport {
   ready: boolean;
 }
 
+export interface UpdateStatus {
+  current_version: string;
+  latest_version?: string;
+  update_available: boolean;
+  state: 'idle' | 'checking' | 'available' | 'up_to_date' | 'downloading' | 'verified' | 'installing' | 'error' | string;
+  install_kind: 'installer' | 'portable' | string;
+  asset_name?: string;
+  asset_url?: string;
+  asset_size?: number;
+  checksum_url?: string;
+  expected_sha256?: string;
+  verified_sha256?: string;
+  downloaded_path?: string;
+  downloaded_bytes: number;
+  total_bytes: number;
+  progress_percent: number;
+  release_notes?: string;
+  release_url?: string;
+  published_at?: string;
+  last_checked_at?: string;
+  error?: string;
+}
+
+export interface BrowserHostStatus {
+  id: string;
+  name: string;
+  kind: 'chromium' | 'edge' | 'firefox' | string;
+  registry_key: string;
+  registered: boolean;
+  manifest_path?: string;
+  manifest_exists: boolean;
+  points_to_host: boolean;
+}
+
+export interface NativeHostStatus {
+  host_dir: string;
+  wrapper_path: string;
+  wrapper_exists: boolean;
+  exe_path?: string;
+  chromium_manifest: string;
+  edge_manifest: string;
+  firefox_manifest: string;
+  registered_origins: {
+    chromium_origins?: string[];
+    edge_origins?: string[];
+    firefox_ids?: string[];
+  };
+  browsers: BrowserHostStatus[];
+}
+
 export interface TelemetryFrame {
   type: string;
   timestamp: number;
@@ -415,4 +466,5 @@ export interface TelemetryFrame {
   queues?: DownloadQueue[];
   categories?: CategoryRule[];
   pending_confirmations?: PendingConfirmation[];
+  update?: UpdateStatus;
 }

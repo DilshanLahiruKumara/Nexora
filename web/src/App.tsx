@@ -41,11 +41,13 @@ import {
   RoutingStatus,
   Settings,
   TorrentSnapshot,
+  UpdateStatus,
 } from './types';
 import { SpeedGraph, SpeedPoint } from './components/SpeedGraph';
 import { JobInspector } from './components/JobInspector';
 import { DownloadInfoModal } from './components/DownloadInfoModal';
 import { RefreshAddressModal } from './components/RefreshAddressModal';
+import { UpdateBanner, UpdateModal } from './components/UpdateBanner';
 import { InterfacesView } from './components/InterfacesView';
 import { MediaView } from './components/MediaView';
 import { TorrentsView } from './components/TorrentsView';
@@ -88,6 +90,9 @@ export const App: React.FC = () => {
   const [expandedJobId, setExpandedJobId] = useState<string | null>(null);
   const [addOpen, setAddOpen] = useState(false);
   const [refreshJob, setRefreshJob] = useState<Job | null>(null);
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark);
@@ -96,7 +101,7 @@ export const App: React.FC = () => {
   const loadInitial = useCallback(async () => {
     bootstrapSessionToken();
     try {
-      const [jRes, iRes, rRes, sRes, mRes, cRes, qRes, tRes] = await Promise.all([
+      const [jRes, iRes, rRes, sRes, mRes, cRes, qRes, tRes, uRes] = await Promise.all([
         api.getJobs(),
         api.getInterfaces(),
         api.getRecipes(),
@@ -105,6 +110,7 @@ export const App: React.FC = () => {
         api.getCategories(),
         api.getQueues(),
         api.getTorrents(),
+        api.getUpdateStatus().catch(() => null),
       ]);
       setJobs(jRes.jobs || []);
       setInterfaces(iRes.interfaces || []);
@@ -115,6 +121,7 @@ export const App: React.FC = () => {
       setCategories(cRes.categories || []);
       setQueues(qRes.queues || []);
       setTorrents(tRes.torrents || []);
+      if (uRes) setUpdateStatus(uRes);
     } catch {
       // handled gracefully via reconnect
     }
@@ -134,6 +141,7 @@ export const App: React.FC = () => {
         if (frame.queues) setQueues(frame.queues);
         if (frame.categories) setCategories(frame.categories);
         if (frame.pending_confirmations) setPendingConfs(frame.pending_confirmations);
+        if (frame.update) setUpdateStatus(frame.update);
 
         setSpeedHistory((prev) => {
           const next: SpeedPoint = {
@@ -443,6 +451,16 @@ export const App: React.FC = () => {
         </div>
 
         <div className="space-y-2 pt-4 border-t border-slate-200 dark:border-slate-800 text-xs">
+          {updateStatus?.update_available && (
+            <button
+              type="button"
+              onClick={() => setUpdateModalOpen(true)}
+              className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-gradient-to-r from-cyan-500/20 to-emerald-500/20 border border-cyan-500/35 text-cyan-600 dark:text-cyan-300 font-semibold hover:brightness-110 transition"
+            >
+              <span className="truncate">Update v{updateStatus.latest_version} available</span>
+              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" />
+            </button>
+          )}
           <div className="flex items-center justify-between text-slate-500">
             <span>Daemon Link</span>
             <span className="inline-flex items-center gap-1.5">
@@ -509,6 +527,12 @@ export const App: React.FC = () => {
       {/* Main Content */}
       <main className="flex-1 min-w-0 p-6 overflow-y-auto">
         <div className="max-w-6xl mx-auto space-y-5">
+          <UpdateBanner
+            status={updateStatus}
+            dismissed={updateBannerDismissed}
+            onDismiss={() => setUpdateBannerDismissed(true)}
+            onOpenModal={() => setUpdateModalOpen(true)}
+          />
           {tab === 'downloads' && (
             <>
               <SpeedGraph points={speedHistory} ifaceNames={ifaceNames} polite={polite} />
@@ -767,12 +791,22 @@ export const App: React.FC = () => {
               recipes={recipes}
               polite={polite}
               routingStatus={routingStatus}
+              updateStatus={updateStatus}
               onSettingsSaved={setSettings}
               onRecipesChanged={loadInitial}
+              onUpdateChanged={setUpdateStatus}
+              onOpenUpdateModal={() => setUpdateModalOpen(true)}
             />
           )}
         </div>
       </main>
+
+      <UpdateModal
+        open={updateModalOpen}
+        status={updateStatus}
+        onClose={() => setUpdateModalOpen(false)}
+        onStatusUpdated={setUpdateStatus}
+      />
 
       <DownloadInfoModal
         open={addOpen || Boolean(activePending)}

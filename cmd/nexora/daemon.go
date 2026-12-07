@@ -19,6 +19,7 @@ import (
 	"github.com/nexora-dl/nexora/internal/netif"
 	"github.com/nexora-dl/nexora/internal/queue"
 	"github.com/nexora-dl/nexora/internal/torrent"
+	"github.com/nexora-dl/nexora/internal/updater"
 )
 
 func runDaemon(args []string, stdout, stderr io.Writer) int {
@@ -97,6 +98,16 @@ func runDaemon(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
+	upd := updater.NewManager(updater.Config{
+		CurrentVersion: version,
+		ClientFactory:  mgr.RoutedHTTPClient,
+		PauseAll:       mgr.PauseAll,
+		Shutdown:       sigCancel,
+	})
+	upd.StartAutoCheckLoop(sigCtx, func() bool {
+		return mgr.GetSettings().AutoCheckUpdates
+	}, 15*time.Second, 12*time.Hour)
+
 	var srv *daemon.Server
 	srv, err = daemon.NewServer(daemon.Config{
 		Port:     port,
@@ -105,6 +116,7 @@ func runDaemon(args []string, stdout, stderr io.Writer) int {
 		Version:  version,
 		Manager:  mgr,
 		Torrents: torMgr,
+		Updater:  upd,
 		OnOpenUI: func() {
 			if srv != nil {
 				_ = daemon.LaunchAppWindow(srv.UIURL())
@@ -122,9 +134,17 @@ func runDaemon(args []string, stdout, stderr io.Writer) int {
 	var tray *daemon.TrayController
 	if !noTray {
 		tray = daemon.StartTray(daemon.TrayCallbacks{
-			OnOpenUI: func() { _ = daemon.LaunchAppWindow(srv.UIURL()) },
-			OnPauseAll: func() { mgr.PauseAll() },
+			OnOpenUI:       func() { _ = daemon.LaunchAppWindow(srv.UIURL()) },
+			OnPauseAll:     func() { mgr.PauseAll() },
 			OnTogglePolite: func() { _, _ = mgr.TogglePoliteMode() },
+			OnCheckUpdates: func() {
+				go func() {
+					_, _ = upd.CheckForUpdate(sigCtx)
+				}()
+				if srv != nil {
+					_ = daemon.LaunchAppWindow(srv.UIURL())
+				}
+			},
 			OnQuit: func() { sigCancel() },
 		})
 		defer tray.Close()
