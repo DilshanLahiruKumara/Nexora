@@ -242,6 +242,10 @@ export interface Settings {
   max_concurrent_jobs: number;
   auto_categorize: boolean;
   confirm_browser_downloads?: boolean;
+  show_transfer_popup?: boolean;
+  show_complete_popup?: boolean;
+  capture_file_types?: string[];
+  excluded_sites?: string[];
   auto_check_updates?: boolean;
   global_limit_bps: number;
   max_conns_per_iface: number;

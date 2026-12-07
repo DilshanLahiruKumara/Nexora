@@ -28,6 +28,7 @@ const (
 	MsgRefreshJob        MessageType = "refresh_job"
 	MsgOpenUI            MessageType = "open_ui"
 	MsgMediaDetected     MessageType = "media_detected"
+	MsgGetCaptureRules   MessageType = "get_capture_rules"
 )
 
 // Message is the versioned request envelope sent over Native Messaging and Named Pipes.
@@ -101,8 +102,18 @@ type StatusPayload struct {
 	Status            string `json:"status"`
 	Version           string `json:"version"`
 	ActiveJobs        int    `json:"active_jobs"`
+	CompletedJobs     int    `json:"completed_jobs"`
 	TotalJobs         int    `json:"total_jobs"`
 	NeedsRefreshCount int    `json:"needs_refresh_count"`
+	RoutingLabel      string `json:"routing_label,omitempty"`
+}
+
+// CaptureRulesPayload syncs Nexora desktop interception preferences to browser extensions.
+type CaptureRulesPayload struct {
+	CaptureFileTypes        []string `json:"capture_file_types"`
+	ExcludedSites           []string `json:"excluded_sites"`
+	ShowTransferPopup       bool     `json:"show_transfer_popup"`
+	ConfirmBrowserDownloads bool     `json:"confirm_browser_downloads"`
 }
 
 // ReadFramed reads one 4-byte little-endian length-prefixed JSON frame.

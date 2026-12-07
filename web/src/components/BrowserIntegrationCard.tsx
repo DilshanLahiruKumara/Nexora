@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Globe, CheckCircle2, AlertCircle, RefreshCw, Plus } from 'lucide-react';
+import { Globe, CheckCircle2, AlertCircle, RefreshCw, Plus, ShieldQuestion, X } from 'lucide-react';
 import { api } from '../api';
 import { NativeHostStatus } from '../types';
 
@@ -11,6 +11,7 @@ export const BrowserIntegrationCard: React.FC = () => {
   const [extIdDraft, setExtIdDraft] = useState('');
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
+  const [guideOpen, setGuideOpen] = useState(false);
 
   const loadStatus = useCallback(async () => {
     setLoading(true);
@@ -91,6 +92,14 @@ export const BrowserIntegrationCard: React.FC = () => {
           <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
             {registeredCount}/{status?.browsers.length ?? 7} Ready
           </span>
+          <button
+            type="button"
+            onClick={() => setGuideOpen(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-medium"
+          >
+            <ShieldQuestion className="w-3.5 h-3.5 text-cyan-400" />
+            Setup &amp; Incognito Guide
+          </button>
           <button
             type="button"
             onClick={handleSyncAll}
@@ -195,6 +204,61 @@ export const BrowserIntegrationCard: React.FC = () => {
           <Plus className="w-3.5 h-3.5" /> Register Extension ID
         </button>
       </form>
+
+      {guideOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 backdrop-blur-sm p-4">
+          <div className="w-full max-w-lg rounded-2xl border border-slate-800 bg-[#090D16] text-slate-100 shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-800">
+              <div className="flex items-center gap-2 text-sm font-bold">
+                <ShieldQuestion className="w-4 h-4 text-cyan-400" />
+                Browser Setup &amp; Private/Incognito Guide
+              </div>
+              <button
+                type="button"
+                onClick={() => setGuideOpen(false)}
+                className="p-1 rounded-lg text-slate-400 hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-3 text-xs leading-relaxed">
+              <div className="p-3 rounded-xl bg-slate-900/80 border border-slate-800 space-y-1">
+                <div className="font-semibold text-cyan-300">1. Install or Load the Extension</div>
+                <p className="text-slate-300">
+                  Open <code className="text-cyan-400">chrome://extensions</code>, <code className="text-cyan-400">edge://extensions</code>, <code className="text-cyan-400">brave://extensions</code>, or <code className="text-cyan-400">about:debugging</code> (Firefox) and load or install the Nexora MV3 extension.
+                </p>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-900/80 border border-slate-800 space-y-1">
+                <div className="font-semibold text-cyan-300">2. Register Unpacked ID (Dev Builds Only)</div>
+                <p className="text-slate-300">
+                  Copy the 32-character Extension ID from your browser extensions page, paste it into the form below, and click <strong>Register Extension ID</strong>.
+                </p>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-900/80 border border-slate-800 space-y-1">
+                <div className="font-semibold text-cyan-300">3. Enable in Incognito / InPrivate</div>
+                <p className="text-slate-300">
+                  Click <strong>Details</strong> on Nexora in Chrome/Edge/Brave and toggle <strong>Allow in Incognito</strong> / <strong>Allow in InPrivate</strong> (in Firefox Add-ons: <strong>Run in Private Windows &rarr; Allow</strong>).
+                </p>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-900/80 border border-slate-800 space-y-1">
+                <div className="font-semibold text-cyan-300">4. Pin Toolbar Companion</div>
+                <p className="text-slate-300">
+                  Click the browser puzzle icon and pin <strong>Nexora</strong> for 1-click access to detected media, route status, and interception toggles.
+                </p>
+              </div>
+            </div>
+            <div className="px-5 py-3 border-t border-slate-800 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setGuideOpen(false)}
+                className="px-4 py-1.5 rounded-xl bg-cyan-500 text-slate-950 font-semibold text-xs"
+              >
+                Got It
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

@@ -175,10 +175,11 @@ type Manager struct {
 	discoverAllFunc     func() ([]netif.Interface, error)
 	sysProxyFunc        func() string
 	probeFunc           func(context.Context, []netif.Interface, time.Duration) []dialer.ProbeResult
-	powerExec     PowerActionExecutor
-	openPathFunc  func(mode, targetPath string) error
-	onExitDaemon  func()
-	monitor       netif.Monitor
+	powerExec      PowerActionExecutor
+	openPathFunc   func(mode, targetPath string) error
+	onExitDaemon   func()
+	onJobCompleted func(Job)
+	monitor        netif.Monitor
 	nowFunc       func() time.Time
 
 	globalBucket *scheduler.TokenBucket
@@ -643,9 +644,14 @@ func (m *Manager) finishJobRun(jobID string, ar *activeRun, res *engine.Result, 
 		}
 	}
 
+	completedCopy := *j
+	shouldNotifyCompleted := j.Status == StatusCompleted
 	_ = m.store.SaveJob(*j)
 	m.mu.Unlock()
 
+	if shouldNotifyCompleted {
+		m.onJobCompletedMuNotify(completedCopy)
+	}
 	if completionAction != "" && completionAction != "none" && completedFinalPath != "" {
 		m.runCompletionAction(completionAction, completedFinalPath)
 	}
@@ -1440,6 +1446,22 @@ func (m *Manager) UpdateSettings(next Settings) (Settings, error) {
 	next.ProxyUsername = strings.TrimSpace(next.ProxyUsername)
 
 	prev := m.GetSettings()
+	if next.CaptureFileTypes == nil {
+		next.CaptureFileTypes = prev.CaptureFileTypes
+		if next.CaptureFileTypes == nil {
+			next.CaptureFileTypes = DefaultCaptureFileTypes()
+		}
+	} else {
+		next.CaptureFileTypes = NormalizeCaptureFileTypes(next.CaptureFileTypes)
+	}
+	if next.ExcludedSites == nil {
+		next.ExcludedSites = prev.ExcludedSites
+		if next.ExcludedSites == nil {
+			next.ExcludedSites = DefaultExcludedSites()
+		}
+	} else {
+		next.ExcludedSites = NormalizeExcludedSites(next.ExcludedSites)
+	}
 	if next.ProxyPassword != "" {
 		enc, err := security.ProtectString(next.ProxyPassword)
 		if err != nil {
@@ -2239,14 +2261,34 @@ func (m *Manager) UpdateJobOptions(id string, patch JobOptionsPatch) (Job, error
 	return *j, nil
 }
 
+func (m *Manager) SetOnJobCompleted(fn func(Job)) {
+	m.mu.Lock()
+	m.onJobCompleted = fn
+	m.mu.Unlock()
+}
+
+func (m *Manager) onJobCompletedMuNotify(job Job) {
+	m.mu.Lock()
+	fn := m.onJobCompleted
+	m.mu.Unlock()
+	if fn != nil {
+		go fn(job)
+	}
+}
+
 func (m *Manager) runCompletionAction(action, finalPath string) {
 	switch strings.ToLower(strings.TrimSpace(action)) {
-	case "", "none", "notify":
+	case "", "none", "notify", "show_complete":
 		return
 	case "open_file":
 		m.invokeOpenPath("file", finalPath)
 	case "open_folder":
 		m.invokeOpenPath("folder", finalPath)
+	case "sleep":
+		st := m.GetSettings()
+		exec := m.powerExec
+		exec.OptIn = exec.OptIn || st.AllowPowerActions
+		_ = exec.Execute(ActionSleep)
 	case "shutdown":
 		st := m.GetSettings()
 		exec := m.powerExec
@@ -2373,7 +2415,47 @@ func (m *Manager) QueuePendingConfirmation(req AddJobRequest) PendingConfirmatio
 	m.pendingConfMu.Lock()
 	m.pendingConfs[pc.ID] = pc
 	m.pendingConfMu.Unlock()
+
+	// Enrich size & Reliability Score quickly in background so Capture Popup updates live.
+	go func(pendingID string, origReq AddJobRequest) {
+		pCtx, cancel := context.WithTimeout(m.ctx, 2500*time.Millisecond)
+		defer cancel()
+		rep, cat, err := m.Preflight(pCtx, origReq.URL)
+		if err != nil || rep == nil {
+			return
+		}
+		m.pendingConfMu.Lock()
+		defer m.pendingConfMu.Unlock()
+		cur, exists := m.pendingConfs[pendingID]
+		if !exists {
+			return
+		}
+		if rep.TotalSize > 0 {
+			cur.EstimatedSize = rep.TotalSize
+		}
+		if cur.SuggestedName == "" && rep.Filename != "" {
+			cur.SuggestedName = rep.Filename
+		}
+		if (cur.SuggestedCat == "" || cur.SuggestedCat == CategoryOther) && cat != "" {
+			cur.SuggestedCat = cat
+		}
+		if rep.Score > 0 {
+			cur.ReliabilityScore = rep.Score
+			cur.ReliabilityGrade = rep.Grade
+		}
+		m.pendingConfs[pendingID] = cur
+	}(pc.ID, req)
 	return pc
+}
+
+func (m *Manager) GetPendingConfirmation(id string) (PendingConfirmation, bool) {
+	m.pendingConfMu.Lock()
+	defer m.pendingConfMu.Unlock()
+	pc, ok := m.pendingConfs[id]
+	if ok {
+		pc.Request.Headers = nil
+	}
+	return pc, ok
 }
 
 func (m *Manager) ListPendingConfirmations() []PendingConfirmation {
@@ -2381,6 +2463,7 @@ func (m *Manager) ListPendingConfirmations() []PendingConfirmation {
 	defer m.pendingConfMu.Unlock()
 	out := make([]PendingConfirmation, 0, len(m.pendingConfs))
 	for _, p := range m.pendingConfs {
+		p.Request.Headers = nil
 		out = append(out, p)
 	}
 	sort.Slice(out, func(i, j int) bool {

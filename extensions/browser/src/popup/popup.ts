@@ -1,9 +1,10 @@
-import { DetectedMediaItem, IpcResponse, StatusPayload } from '../shared/protocol';
+import { DetectedMediaItem, IpcResponse, ProgressSummaryItem, StatusPayload } from '../shared/protocol';
 import { InterceptionSettings } from '../shared/interception';
 
 interface PopupStateResponse {
   settings: InterceptionSettings;
   daemon: IpcResponse<StatusPayload>;
+  progress?: ProgressSummaryItem[];
   media: DetectedMediaItem[];
 }
 
@@ -26,14 +27,27 @@ async function render(): Promise<void> {
   const toggleVideoPanel = document.getElementById('toggle-video-panel') as HTMLInputElement;
   const toggleBatchBtn = document.getElementById('toggle-batch-btn') as HTMLInputElement;
   const toggleMiniProgress = document.getElementById('toggle-mini-progress') as HTMLInputElement;
-  const toggleAskConfirm = document.getElementById('toggle-ask-confirm') as HTMLInputElement;
 
   const statActive = document.getElementById('stat-active')!;
-  const statTotal = document.getElementById('stat-total')!;
-  const statRefresh = document.getElementById('stat-refresh')!;
+  const statCompleted = document.getElementById('stat-completed')!;
+  const statRoute = document.getElementById('stat-route')!;
+  const liveCard = document.getElementById('live-transfer')!;
+  const liveName = document.getElementById('live-name')!;
+  const livePct = document.getElementById('live-pct')!;
+  const liveBar = document.getElementById('live-bar') as HTMLElement;
+
   const mediaCount = document.getElementById('media-count')!;
   const mediaList = document.getElementById('media-list')!;
   const openUIBtn = document.getElementById('btn-open-ui') as HTMLButtonElement;
+
+  const drawerToggle = document.getElementById('drawer-toggle')!;
+  const drawerBody = document.getElementById('drawer-body')!;
+  const drawerArrow = document.getElementById('drawer-arrow')!;
+
+  drawerToggle.addEventListener('click', () => {
+    const hidden = drawerBody.classList.toggle('hidden');
+    drawerArrow.classList.toggle('chevron-open', !hidden);
+  });
 
   const state = (await chrome.runtime.sendMessage({ action: 'getPopupState' })) as PopupStateResponse;
   const s = state?.settings;
@@ -48,23 +62,37 @@ async function render(): Promise<void> {
   bindToggle(toggleIntercept, 'enabled', true);
   bindToggle(toggleVideoPanel, 'videoFloatingPanel', true);
   bindToggle(toggleBatchBtn, 'batchSelectionButton', true);
-  bindToggle(toggleMiniProgress, 'miniProgressOverlay', true);
-  bindToggle(toggleAskConfirm, 'askBeforeDownloading', false);
+  bindToggle(toggleMiniProgress, 'miniProgressOverlay', false);
 
   if (state?.daemon?.ok && state.daemon.payload) {
     statusPill.textContent = 'Connected';
     statusPill.className = 'pill pill-ok';
     statusError.classList.add('hidden');
     statActive.textContent = String(state.daemon.payload.active_jobs ?? 0);
-    statTotal.textContent = String(state.daemon.payload.total_jobs ?? 0);
-    statRefresh.textContent = String(state.daemon.payload.needs_refresh_count ?? 0);
+    statCompleted.textContent = String(state.daemon.payload.completed_jobs ?? 0);
+    statRoute.textContent = state.daemon.payload.routing_label || 'Smart Auto';
   } else {
-    statusPill.textContent = 'Host Offline';
+    statusPill.textContent = 'Offline';
     statusPill.className = 'pill pill-offline';
     statusError.textContent =
       state?.daemon?.error ||
-      'Native host not registered. Run: nexora install-native-host --chrome-id <extension-id>';
+      'Native host offline. Check Settings -> Browser Integration Status or run: nexora install-native-host --auto';
     statusError.classList.remove('hidden');
+  }
+
+  const activeItems = state?.progress || [];
+  if (activeItems.length > 0) {
+    const first = activeItems[0];
+    const pct =
+      first.total_size > 0
+        ? Math.min(100, (first.downloaded_bytes / first.total_size) * 100)
+        : 0;
+    liveCard.classList.remove('hidden');
+    liveName.textContent = first.filename;
+    livePct.textContent = `${pct.toFixed(0)}% • ${formatSize(first.speed_bps)}/s`;
+    liveBar.style.width = `${pct}%`;
+  } else {
+    liveCard.classList.add('hidden');
   }
 
   const items = state?.media || [];
@@ -89,12 +117,19 @@ async function render(): Promise<void> {
       name.textContent = item.filename || item.url;
       name.title = item.url;
 
-      const meta = document.createElement('div');
-      meta.className = 'media-meta';
-      meta.textContent = `${item.mime_type || 'media'} • ${formatSize(item.content_length)}`;
+      const chips = document.createElement('div');
+      chips.className = 'media-chips';
+      const fmtChip = document.createElement('span');
+      fmtChip.className = 'chip';
+      fmtChip.textContent = (item.mime_type || 'media').split('/').pop() || 'stream';
+      const szChip = document.createElement('span');
+      szChip.className = 'chip';
+      szChip.textContent = formatSize(item.content_length);
+      chips.appendChild(fmtChip);
+      chips.appendChild(szChip);
 
       info.appendChild(name);
-      info.appendChild(meta);
+      info.appendChild(chips);
 
       const btn = document.createElement('button');
       btn.className = 'btn-send';

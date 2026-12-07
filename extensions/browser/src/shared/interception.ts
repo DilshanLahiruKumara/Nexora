@@ -3,6 +3,8 @@ export interface InterceptionSettings {
   minSizeBytes: number;
   bypassHosts: string[];
   ignoredExtensions: string[];
+  captureFileTypes: string[];
+  excludedSites: string[];
   videoFloatingPanel: boolean;
   batchSelectionButton: boolean;
   miniProgressOverlay: boolean;
@@ -10,23 +12,32 @@ export interface InterceptionSettings {
   dismissedOverlayHosts: string[];
 }
 
+export const DEFAULT_CAPTURE_FILE_TYPES: string[] = [
+  '3GP', '7Z', 'AAC', 'AVI', 'BIN', 'BZ2', 'DMG', 'EXE', 'FLV', 'GZ',
+  'IMG', 'ISO', 'M4A', 'M4V', 'MKV', 'MOV', 'MP3', 'MP4', 'MPEG', 'MPG',
+  'MSI', 'OGG', 'PDF', 'PPT', 'PPTX', 'RAR', 'TAR', 'TGZ', 'WAV', 'WEBM',
+  'WMV', 'ZIP',
+];
+
+export const DEFAULT_EXCLUDED_SITES: string[] = [
+  '*.update.microsoft.com',
+  '*.windowsupdate.com',
+  'download.windowsupdate.com',
+];
+
 export const DEFAULT_INTERCEPTION_SETTINGS: InterceptionSettings = {
   enabled: true,
-  minSizeBytes: 1024 * 1024, // 1 MiB minimum unless explicit archive/binary extension matches
+  minSizeBytes: 1024 * 1024, // 1 MiB minimum unless captured file extension matches
   bypassHosts: [],
-  ignoredExtensions: ['.htm', '.html', '.txt', '.json', '.xml', '.css', '.js', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.ico', '.pdf'],
+  ignoredExtensions: ['.htm', '.html', '.txt', '.json', '.xml', '.css', '.js', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.ico'],
+  captureFileTypes: [...DEFAULT_CAPTURE_FILE_TYPES],
+  excludedSites: [...DEFAULT_EXCLUDED_SITES],
   videoFloatingPanel: true,
   batchSelectionButton: true,
-  miniProgressOverlay: true,
-  askBeforeDownloading: false,
+  miniProgressOverlay: false,
+  askBeforeDownloading: true,
   dismissedOverlayHosts: [],
 };
-
-const ALWAYS_INTERCEPT_EXTENSIONS = new Set([
-  '.exe', '.msi', '.msix', '.zip', '.7z', '.rar', '.tar', '.gz', '.xz', '.zst',
-  '.iso', '.img', '.bin', '.dmg', '.pkg', '.deb', '.rpm', '.appimage',
-  '.mp4', '.mkv', '.webm', '.mov', '.avi', '.mp3', '.flac', '.wav', '.m4a',
-]);
 
 export function extractExtension(filenameOrUrl: string): string {
   try {
@@ -58,6 +69,23 @@ export function isSupportedHttpUrl(rawUrl: string): boolean {
   return /^https?:\/\//i.test(rawUrl);
 }
 
+export function matchesWildcardHost(host: string, pattern: string): boolean {
+  const h = host.trim().toLowerCase();
+  const pat = pattern.trim().toLowerCase();
+  if (!h || !pat) return false;
+  if (h === pat) return true;
+  if (pat.startsWith('*.')) {
+    const bare = pat.slice(2);
+    const suffix = pat.slice(1);
+    return h === bare || h.endsWith(suffix);
+  }
+  if (pat.includes('*') || pat.includes('?')) {
+    const escaped = pat.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
+    return new RegExp(`^${escaped}$`, 'i').test(h);
+  }
+  return h.endsWith('.' + pat);
+}
+
 export function shouldInterceptDownload(
   url: string,
   filename: string,
@@ -79,18 +107,15 @@ export function shouldInterceptDownload(
   try {
     const host = new URL(url).hostname.toLowerCase();
     if (host === '127.0.0.1' || host === 'localhost') {
-      // Never hijack downloads triggered from the Nexora Desktop UI itself unless user clicks context menu.
       return false;
     }
-    if (settings.bypassHosts.some((h) => host === h.toLowerCase() || host.endsWith('.' + h.toLowerCase()))) {
+    if (settings.bypassHosts?.some((h) => matchesWildcardHost(host, h))) {
+      return false;
+    }
+    if (settings.excludedSites?.some((p) => matchesWildcardHost(host, p))) {
       return false;
     }
   } catch {
-    return false;
-  }
-
-  const ext = extractExtension(filename || url);
-  if (ext && settings.ignoredExtensions.includes(ext)) {
     return false;
   }
 
@@ -98,11 +123,28 @@ export function shouldInterceptDownload(
     return false;
   }
 
-  if (fileSize > 0 && fileSize < settings.minSizeBytes && !ALWAYS_INTERCEPT_EXTENSIONS.has(ext)) {
+  const ext = extractExtension(filename || url);
+  const extUpper = ext.replace(/^\./, '').toUpperCase();
+  const capturedSet = new Set(
+    (settings.captureFileTypes || DEFAULT_CAPTURE_FILE_TYPES).map((t) =>
+      t.trim().replace(/^\./, '').toUpperCase()
+    )
+  );
+  const isCapturedType = extUpper !== '' && capturedSet.has(extUpper);
+
+  if (isCapturedType) {
+    return true;
+  }
+
+  if (ext && settings.ignoredExtensions.includes(ext)) {
     return false;
   }
 
-  if (fileSize <= 0 && ext && !ALWAYS_INTERCEPT_EXTENSIONS.has(ext) && mime.startsWith('text/')) {
+  if (fileSize > 0 && fileSize < settings.minSizeBytes) {
+    return false;
+  }
+
+  if (fileSize <= 0 && ext && mime.startsWith('text/')) {
     return false;
   }
 

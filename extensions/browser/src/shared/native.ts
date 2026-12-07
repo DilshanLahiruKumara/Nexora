@@ -2,6 +2,7 @@ import {
   AddBatchDownloadsPayload,
   AddDownloadPayload,
   AddTorrentPayload,
+  CaptureRulesPayload,
   IpcMessage,
   IpcResponse,
   MediaDetectedPayload,
@@ -96,4 +97,8 @@ export function sendMediaDetected(payload: MediaDetectedPayload): Promise<IpcRes
 
 export function sendOpenUI(): Promise<IpcResponse<{ ok: boolean }>> {
   return sendNative<undefined, { ok: boolean }>('open_ui');
+}
+
+export function sendGetCaptureRules(): Promise<IpcResponse<CaptureRulesPayload>> {
+  return sendNative<undefined, CaptureRulesPayload>('get_capture_rules');
 }

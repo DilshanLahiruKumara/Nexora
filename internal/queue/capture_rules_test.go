@@ -1,0 +1,107 @@
+package queue
+
+import (
+	"path/filepath"
+	"slices"
+	"testing"
+)
+
+func TestNormalizeCaptureRulesAndWildcardExclusion(t *testing.T) {
+	types := NormalizeCaptureFileTypes([]string{".zip", "MP4", "zip", " .mkv ", "", "exe"})
+	wantTypes := []string{"EXE", "MKV", "MP4", "ZIP"}
+	if !slices.Equal(types, wantTypes) {
+		t.Fatalf("NormalizeCaptureFileTypes = %v, want %v", types, wantTypes)
+	}
+
+	sites := NormalizeExcludedSites([]string{
+		"https://download.windowsupdate.com/path",
+		"*.WindowsUpdate.com",
+		"*.windowsupdate.com",
+		"http://example.org",
+	})
+	wantSites := []string{"*.windowsupdate.com", "download.windowsupdate.com", "example.org"}
+	if !slices.Equal(sites, wantSites) {
+		t.Fatalf("NormalizeExcludedSites = %v, want %v", sites, wantSites)
+	}
+
+	patterns := DefaultExcludedSites()
+	cases := []struct {
+		url  string
+		want bool
+	}{
+		{"https://download.windowsupdate.com/c/msdownload/update.cab", true},
+		{"https://au.download.windowsupdate.com/file.exe", true},
+		{"https://fe2.update.microsoft.com/v6/ClientWebService", true},
+		{"https://windowsupdate.com/test.exe", true},
+		{"https://github.com/DilshanLahiruKumara/Nexora/releases/download/v1.1.0/nexora.zip", false},
+		{"https://releases.ubuntu.com/24.04/ubuntu.iso", false},
+	}
+	for _, tc := range cases {
+		got := MatchesExcludedSite(tc.url, patterns)
+		if got != tc.want {
+			t.Errorf("MatchesExcludedSite(%q) = %v, want %v", tc.url, got, tc.want)
+		}
+	}
+}
+
+func TestSettingsCaptureRulesPersistence(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "nexora.db")
+	st, err := OpenStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer st.Close()
+
+	// Fresh defaults
+	loaded, err := st.LoadSettings(dir)
+	if err != nil {
+		t.Fatalf("LoadSettings initial: %v", err)
+	}
+	if !loaded.ConfirmBrowserDownloads || !loaded.ShowTransferPopup || !loaded.ShowCompletePopup {
+		t.Fatalf("expected all 3 popup settings default true, got %+v", loaded)
+	}
+	if !slices.Contains(loaded.CaptureFileTypes, "ZIP") || !slices.Contains(loaded.CaptureFileTypes, "MP4") {
+		t.Fatalf("expected ZIP/MP4 in default capture types: %v", loaded.CaptureFileTypes)
+	}
+	if !slices.Contains(loaded.ExcludedSites, "*.windowsupdate.com") {
+		t.Fatalf("expected *.windowsupdate.com in default excluded sites: %v", loaded.ExcludedSites)
+	}
+
+	// Simulate legacy DB row without v1.2.0 keys
+	if _, err := st.db.Exec(`INSERT OR REPLACE INTO settings (key, value) VALUES ('global', '{"download_dir":"C:\\Downloads","max_concurrent_jobs":4}')`); err != nil {
+		t.Fatalf("insert legacy settings: %v", err)
+	}
+	migrated, err := st.LoadSettings(dir)
+	if err != nil {
+		t.Fatalf("LoadSettings migrated: %v", err)
+	}
+	if !migrated.ConfirmBrowserDownloads || !migrated.ShowTransferPopup || !migrated.ShowCompletePopup {
+		t.Fatalf("legacy migration should default popup toggles to true: %+v", migrated)
+	}
+	if len(migrated.CaptureFileTypes) == 0 || len(migrated.ExcludedSites) == 0 {
+		t.Fatalf("legacy migration should preserve default capture rules")
+	}
+
+	// Save explicit v1.2.0 settings including false popup toggle & custom types
+	migrated.ShowCompletePopup = false
+	migrated.CaptureFileTypes = NormalizeCaptureFileTypes([]string{"tar", ".zst"})
+	migrated.ExcludedSites = NormalizeExcludedSites([]string{"*.internal.corp"})
+	if err := st.SaveSettings(migrated); err != nil {
+		t.Fatalf("SaveSettings: %v", err)
+	}
+
+	reloaded, err := st.LoadSettings(dir)
+	if err != nil {
+		t.Fatalf("LoadSettings reloaded: %v", err)
+	}
+	if reloaded.ShowCompletePopup {
+		t.Fatalf("expected ShowCompletePopup=false persisted")
+	}
+	if !slices.Equal(reloaded.CaptureFileTypes, []string{"TAR", "ZST"}) {
+		t.Fatalf("unexpected persisted CaptureFileTypes: %v", reloaded.CaptureFileTypes)
+	}
+	if !slices.Equal(reloaded.ExcludedSites, []string{"*.internal.corp"}) {
+		t.Fatalf("unexpected persisted ExcludedSites: %v", reloaded.ExcludedSites)
+	}
+}

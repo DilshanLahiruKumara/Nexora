@@ -10,7 +10,8 @@ export type MessageType =
   | 'get_progress'
   | 'refresh_job'
   | 'open_ui'
-  | 'media_detected';
+  | 'media_detected'
+  | 'get_capture_rules';
 
 export interface IpcMessage<T = unknown> {
   version: number;
@@ -31,8 +32,17 @@ export interface StatusPayload {
   status: string;
   version: string;
   active_jobs: number;
+  completed_jobs?: number;
   total_jobs: number;
   needs_refresh_count: number;
+  routing_label?: string;
+}
+
+export interface CaptureRulesPayload {
+  capture_file_types: string[];
+  excluded_sites: string[];
+  show_transfer_popup: boolean;
+  confirm_browser_downloads: boolean;
 }
 
 export interface AddDownloadPayload {

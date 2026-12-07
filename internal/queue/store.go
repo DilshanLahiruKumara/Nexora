@@ -43,6 +43,10 @@ type Settings struct {
 	MaxConcurrentJobs       int                         `json:"max_concurrent_jobs"`
 	AutoCategorize          bool                        `json:"auto_categorize"`
 	ConfirmBrowserDownloads bool                        `json:"confirm_browser_downloads"`
+	ShowTransferPopup       bool                        `json:"show_transfer_popup"`
+	ShowCompletePopup       bool                        `json:"show_complete_popup"`
+	CaptureFileTypes        []string                    `json:"capture_file_types"`
+	ExcludedSites           []string                    `json:"excluded_sites"`
 	AutoCheckUpdates        bool                        `json:"auto_check_updates"`
 	GlobalLimitBps          int64                       `json:"global_limit_bps"`
 	MaxConnsPerIface        int                         `json:"max_conns_per_iface"`
@@ -81,11 +85,16 @@ func DefaultSettings(downloadDir string) Settings {
 		}
 	}
 	return Settings{
-		DownloadDir:       downloadDir,
-		MaxConcurrentJobs: 3,
-		AutoCategorize:    true,
-		AutoCheckUpdates:  true,
-		MaxConnsPerIface:  16,
+		DownloadDir:             downloadDir,
+		MaxConcurrentJobs:       3,
+		AutoCategorize:          true,
+		ConfirmBrowserDownloads: true,
+		ShowTransferPopup:       true,
+		ShowCompletePopup:       true,
+		CaptureFileTypes:        DefaultCaptureFileTypes(),
+		ExcludedSites:           DefaultExcludedSites(),
+		AutoCheckUpdates:        true,
+		MaxConnsPerIface:        16,
 		Polite: netif.PoliteConfig{
 			Enabled:          false,
 			SpikeThresholdMs: netif.DefaultPoliteSpikeThresholdMs,
@@ -540,9 +549,27 @@ func (s *Store) LoadSettings(fallbackDownloadDir string) (Settings, error) {
 	if err != nil {
 		return def, err
 	}
-	loaded := Settings{AutoCheckUpdates: true}
+	var rawKeys map[string]json.RawMessage
+	_ = json.Unmarshal([]byte(raw), &rawKeys)
+
+	loaded := Settings{
+		ConfirmBrowserDownloads: true,
+		ShowTransferPopup:       true,
+		ShowCompletePopup:       true,
+		AutoCheckUpdates:        true,
+	}
 	if err := json.Unmarshal([]byte(raw), &loaded); err != nil {
 		return def, err
+	}
+	if _, ok := rawKeys["capture_file_types"]; !ok {
+		loaded.CaptureFileTypes = DefaultCaptureFileTypes()
+	} else {
+		loaded.CaptureFileTypes = NormalizeCaptureFileTypes(loaded.CaptureFileTypes)
+	}
+	if _, ok := rawKeys["excluded_sites"]; !ok {
+		loaded.ExcludedSites = DefaultExcludedSites()
+	} else {
+		loaded.ExcludedSites = NormalizeExcludedSites(loaded.ExcludedSites)
 	}
 	if loaded.DownloadDir == "" {
 		loaded.DownloadDir = def.DownloadDir

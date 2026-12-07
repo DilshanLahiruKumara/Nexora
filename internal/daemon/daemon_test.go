@@ -350,7 +350,12 @@ func TestDaemonNamedPipeIPCAndRedactionAndRefresh(t *testing.T) {
 		t.Fatalf("NamedPipe media_detected failed: resp=%+v err=%v", mediaResp, err)
 	}
 
-	// 3. Add download with sensitive Cookie over Named Pipe.
+	// 3. Add download directly with sensitive Cookie over Named Pipe (bypass capture dialog).
+	curSettings := mgr.GetSettings()
+	curSettings.ConfirmBrowserDownloads = false
+	if _, uErr := mgr.UpdateSettings(curSettings); uErr != nil {
+		t.Fatalf("disable confirm_browser_downloads for direct test: %v", uErr)
+	}
 	addPayload, _ := json.Marshal(ipc.AddDownloadPayload{
 		URL:           synthSrv.URL + "/old/archive.bin",
 		Filename:      "archive.bin",

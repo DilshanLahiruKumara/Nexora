@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,30 +19,87 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-var version = "1.1.0"
+var version = "1.2.0"
 
 const (
-	windowTitle   = "Nexora — Multi-Network Download Manager"
-	guiMutexName  = `Local\NexoraDesktopGUI_v1`
-	wmSetIcon     = 0x0080
-	iconSmall     = 0
-	iconBig       = 1
-	imageIcon     = 1
-	lrShared      = 0x00008000
-	swRestore     = 9
-	mbOK          = 0x00000000
-	mbIconError   = 0x00000010
+	defaultTitle   = "Nexora — Multi-Network Download Manager"
+	dashboardMutex = `Local\NexoraDesktopGUI_v1`
+	wmSetIcon      = 0x0080
+	iconSmall      = 0
+	iconBig        = 1
+	imageIcon      = 1
+	lrShared       = 0x00008000
+	swRestore      = 9
+	mbOK           = 0x00000000
+	mbIconError    = 0x00000010
 )
 
 var (
-	user32DLL             = windows.NewLazySystemDLL("user32.dll")
-	procFindWindowW       = user32DLL.NewProc("FindWindowW")
-	procShowWindow        = user32DLL.NewProc("ShowWindow")
-	procSetForegroundWin  = user32DLL.NewProc("SetForegroundWindow")
-	procLoadImageW        = user32DLL.NewProc("LoadImageW")
-	procSendMessageW      = user32DLL.NewProc("SendMessageW")
-	procMessageBoxW       = user32DLL.NewProc("MessageBoxW")
+	user32DLL            = windows.NewLazySystemDLL("user32.dll")
+	procFindWindowW      = user32DLL.NewProc("FindWindowW")
+	procShowWindow       = user32DLL.NewProc("ShowWindow")
+	procSetForegroundWin = user32DLL.NewProc("SetForegroundWindow")
+	procLoadImageW       = user32DLL.NewProc("LoadImageW")
+	procSendMessageW     = user32DLL.NewProc("SendMessageW")
+	procMessageBoxW      = user32DLL.NewProc("MessageBoxW")
 )
+
+type windowSpec struct {
+	width     int
+	height    int
+	title     string
+	mutexName string
+	view      string
+	targetID  string
+}
+
+func resolveWindowSpec(mode, pendingID, jobID string) windowSpec {
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	switch mode {
+	case "capture":
+		id := strings.TrimSpace(pendingID)
+		if id == "" {
+			id = strings.TrimSpace(jobID)
+		}
+		return windowSpec{
+			width:     580,
+			height:    460,
+			title:     "Download File Info — Nexora",
+			mutexName: `Local\NexoraCapture_` + id,
+			view:      "capture",
+			targetID:  id,
+		}
+	case "transfer":
+		id := strings.TrimSpace(jobID)
+		return windowSpec{
+			width:     560,
+			height:    335,
+			title:     "Downloading — Nexora",
+			mutexName: `Local\NexoraTransfer_` + id,
+			view:      "transfer",
+			targetID:  id,
+		}
+	case "complete":
+		id := strings.TrimSpace(jobID)
+		return windowSpec{
+			width:     520,
+			height:    320,
+			title:     "Download Complete — Nexora",
+			mutexName: `Local\NexoraComplete_` + id,
+			view:      "complete",
+			targetID:  id,
+		}
+	default:
+		return windowSpec{
+			width:     1280,
+			height:    820,
+			title:     defaultTitle,
+			mutexName: dashboardMutex,
+			view:      "",
+			targetID:  "",
+		}
+	}
+}
 
 func main() {
 	os.Exit(run())
@@ -52,10 +110,16 @@ func run() int {
 	var (
 		targetURL string
 		dataDir   string
+		mode      string
+		pendingID string
+		jobID     string
 		showVer   bool
 	)
 	fs.StringVar(&targetURL, "url", "", "authenticated Nexora daemon UI URL")
 	fs.StringVar(&dataDir, "data-dir", daemon.DefaultDataDir(), "Nexora state directory")
+	fs.StringVar(&mode, "mode", "dashboard", "window mode: dashboard|capture|transfer|complete")
+	fs.StringVar(&pendingID, "pending-id", "", "pending confirmation ID for capture popup")
+	fs.StringVar(&jobID, "job-id", "", "job ID for transfer or complete popup")
 	fs.BoolVar(&showVer, "version", false, "print version and exit")
 	_ = fs.Parse(os.Args[1:])
 
@@ -64,24 +128,30 @@ func run() int {
 		return 0
 	}
 
-	// Single-instance guard: bring already-open Nexora GUI window to foreground.
-	mutexPtr, _ := windows.UTF16PtrFromString(guiMutexName)
-	hMutex, err := windows.CreateMutex(nil, false, mutexPtr)
-	if err != nil {
-		if errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
-			if hMutex != 0 {
-				_ = windows.CloseHandle(hMutex)
+	spec := resolveWindowSpec(mode, pendingID, jobID)
+
+	// Per-window single-instance guard: bring existing popup or dashboard to foreground.
+	if spec.mutexName != "" {
+		mutexPtr, _ := windows.UTF16PtrFromString(spec.mutexName)
+		hMutex, err := windows.CreateMutex(nil, false, mutexPtr)
+		if err != nil {
+			if errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
+				if hMutex != 0 {
+					_ = windows.CloseHandle(hMutex)
+				}
+				if !focusWindowByPropKey(spec.mutexName) {
+					focusExistingWindow(spec.title)
+				}
+				return 0
 			}
-			focusExistingWindow()
-			return 0
+		} else {
+			defer windows.CloseHandle(hMutex)
 		}
-	} else {
-		defer windows.CloseHandle(hMutex)
 	}
 
 	targetURL = strings.TrimSpace(targetURL)
 	if targetURL == "" {
-		resolved, err := ensureDaemonURL(dataDir)
+		resolved, err := ensureDaemonURL(dataDir, spec)
 		if err != nil {
 			showErrorBox("Unable to Start Nexora Daemon", err.Error())
 			return 1
@@ -97,9 +167,9 @@ func run() int {
 		AutoFocus: true,
 		DataPath:  webviewData,
 		WindowOptions: webview2.WindowOptions{
-			Title:  windowTitle,
-			Width:  1280,
-			Height: 820,
+			Title:  spec.title,
+			Width:  uint(spec.width),
+			Height: uint(spec.height),
 			IconId: 1,
 			Center: true,
 		},
@@ -114,14 +184,50 @@ func run() int {
 	}
 	defer w.Destroy()
 
-	applyWindowIcon(uintptr(w.Window()))
+	hwnd := uintptr(w.Window())
+	setWindowPropKey(hwnd, spec.mutexName)
+	applyDarkTheme(hwnd)
+	applyWindowIcon(hwnd)
+
+	_ = w.Bind("nexoraSetTitle", func(title string) {
+		trimmed := strings.TrimSpace(title)
+		if trimmed == "" {
+			return
+		}
+		w.Dispatch(func() {
+			w.SetTitle(trimmed)
+		})
+	})
+	_ = w.Bind("nexoraResize", func(width, height int) {
+		w.Dispatch(func() {
+			resizeWindowDIP(hwnd, width, height)
+		})
+	})
+	_ = w.Bind("nexoraSetAlwaysOnTop", func(pinned bool) {
+		w.Dispatch(func() {
+			setAlwaysOnTop(hwnd, pinned)
+		})
+	})
+	_ = w.Bind("nexoraMinimizeToTray", func() {
+		w.Terminate()
+	})
+	_ = w.Bind("nexoraCloseWindow", func() {
+		w.Terminate()
+	})
+	_ = w.Bind("nexoraPickFolder", func(initialDir string) string {
+		return pickFolderNative(initialDir)
+	})
+
 	w.Navigate(targetURL)
 	w.Run()
 	return 0
 }
 
-func focusExistingWindow() {
-	titlePtr, _ := windows.UTF16PtrFromString(windowTitle)
+func focusExistingWindow(title string) {
+	if title == "" {
+		title = defaultTitle
+	}
+	titlePtr, _ := windows.UTF16PtrFromString(title)
 	hwnd, _, _ := procFindWindowW.Call(0, uintptr(unsafe.Pointer(titlePtr)))
 	if hwnd != 0 {
 		_, _, _ = procShowWindow.Call(hwnd, swRestore)
@@ -145,9 +251,17 @@ func applyWindowIcon(hwnd uintptr) {
 	}
 }
 
-func ensureDaemonURL(dataDir string) (string, error) {
+func ensureDaemonURL(dataDir string, spec windowSpec) (string, error) {
+	formatURL := func(info *daemon.DaemonInfo) string {
+		u := fmt.Sprintf("http://127.0.0.1:%d/?token=%s", info.Port, url.QueryEscape(info.Token))
+		if spec.view != "" {
+			u += fmt.Sprintf("&view=%s&id=%s", url.QueryEscape(spec.view), url.QueryEscape(spec.targetID))
+		}
+		return u
+	}
+
 	if info, ok := checkDaemonHealth(dataDir); ok {
-		return fmt.Sprintf("http://127.0.0.1:%d/?token=%s", info.Port, info.Token), nil
+		return formatURL(info), nil
 	}
 
 	selfExe, err := os.Executable()
@@ -166,7 +280,7 @@ func ensureDaemonURL(dataDir string) (string, error) {
 	deadline := time.Now().Add(8 * time.Second)
 	for time.Now().Before(deadline) {
 		if info, ok := checkDaemonHealth(dataDir); ok {
-			return fmt.Sprintf("http://127.0.0.1:%d/?token=%s", info.Port, info.Token), nil
+			return formatURL(info), nil
 		}
 		time.Sleep(150 * time.Millisecond)
 	}

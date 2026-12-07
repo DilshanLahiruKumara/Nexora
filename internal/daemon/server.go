@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -38,6 +39,7 @@ type Config struct {
 	PipeName    string // optional; defaults to ipc.DefaultPipeName()
 	DisablePipe bool
 	OnOpenUI    func()
+	LaunchPopup func(mode, targetID, popupURL string) error
 	OnQuit      func()
 }
 
@@ -56,6 +58,9 @@ type Server struct {
 
 	wsMu      sync.Mutex
 	wsClients map[*websocket.Conn]struct{}
+
+	transferViewsMu sync.Mutex
+	transferViews   map[string]time.Time
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -92,14 +97,15 @@ func NewServer(cfg Config) (*Server, error) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
-		cfg:       cfg,
-		token:     tok,
-		port:      actualPort,
-		listener:  ln,
-		ui:        webUIHandler(),
-		wsClients: make(map[*websocket.Conn]struct{}),
-		ctx:       ctx,
-		cancel:    cancel,
+		cfg:           cfg,
+		token:         tok,
+		port:          actualPort,
+		listener:      ln,
+		ui:            webUIHandler(),
+		wsClients:     make(map[*websocket.Conn]struct{}),
+		transferViews: make(map[string]time.Time),
+		ctx:           ctx,
+		cancel:        cancel,
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  1024,
 			WriteBufferSize: 16 * 1024,
@@ -172,6 +178,8 @@ func NewServer(cfg Config) (*Server, error) {
 		s.pipeSrv = pipeSrv
 	}
 
+	cfg.Manager.SetOnJobCompleted(s.handleJobCompletedNotification)
+
 	return s, nil
 }
 
@@ -201,6 +209,59 @@ func (s *Server) BaseURL() string {
 // UIURL returns the authenticated launch URL for Edge WebView2 / browser.
 func (s *Server) UIURL() string {
 	return fmt.Sprintf("%s/?token=%s", s.BaseURL(), s.token)
+}
+
+// PopupURL returns an authenticated deep-link URL for standalone capture/transfer/complete windows.
+func (s *Server) PopupURL(view, id string) string {
+	return fmt.Sprintf("%s/?token=%s&view=%s&id=%s",
+		s.BaseURL(),
+		url.QueryEscape(s.token),
+		url.QueryEscape(view),
+		url.QueryEscape(id),
+	)
+}
+
+func (s *Server) launchPopup(mode, targetID string) {
+	u := s.PopupURL(mode, targetID)
+	if s.cfg.LaunchPopup != nil {
+		go func() { _ = s.cfg.LaunchPopup(mode, targetID, u) }()
+		return
+	}
+	if exe, err := os.Executable(); err == nil && strings.HasSuffix(strings.ToLower(exe), ".test.exe") {
+		return
+	}
+	go func() { _ = LaunchPopupWindow(mode, targetID, u) }()
+}
+
+func (s *Server) recordTransferHeartbeat(jobID string) {
+	s.transferViewsMu.Lock()
+	s.transferViews[jobID] = time.Now()
+	s.transferViewsMu.Unlock()
+}
+
+func (s *Server) isTransferPopupActive(jobID string) bool {
+	s.transferViewsMu.Lock()
+	defer s.transferViewsMu.Unlock()
+	last, ok := s.transferViews[jobID]
+	if !ok {
+		return false
+	}
+	return time.Since(last) < 5*time.Second
+}
+
+func (s *Server) handleJobCompletedNotification(job queue.Job) {
+	st := s.cfg.Manager.GetSettings()
+	if !st.ShowCompletePopup {
+		return
+	}
+	act := strings.ToLower(strings.TrimSpace(job.CompletionAction))
+	if act != "" && act != "none" && act != "notify" && act != "show_complete" {
+		return
+	}
+	if s.isTransferPopupActive(job.ID) {
+		return
+	}
+	s.launchPopup("complete", job.ID)
 }
 
 // Start begins serving HTTP/WebSocket requests and telemetry broadcasts.
@@ -540,6 +601,67 @@ func (s *Server) handleJobAction(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 		return
+	case action == "open-file" && r.Method == http.MethodPost:
+		j, ok := s.cfg.Manager.GetJob(id)
+		if !ok {
+			writeError(w, http.StatusNotFound, fmt.Errorf("job %q not found", id))
+			return
+		}
+		if err := OpenFileDefault(j.FinalPath); err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
+	case action == "open-with" && r.Method == http.MethodPost:
+		j, ok := s.cfg.Manager.GetJob(id)
+		if !ok {
+			writeError(w, http.StatusNotFound, fmt.Errorf("job %q not found", id))
+			return
+		}
+		if err := OpenFileWithDialog(j.FinalPath); err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
+	case action == "copy-file" && r.Method == http.MethodPost:
+		j, ok := s.cfg.Manager.GetJob(id)
+		if !ok {
+			writeError(w, http.StatusNotFound, fmt.Errorf("job %q not found", id))
+			return
+		}
+		if err := CopyFileToClipboard(j.FinalPath); err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
+	case action == "popout" && r.Method == http.MethodPost:
+		j, ok := s.cfg.Manager.GetJob(id)
+		if !ok {
+			writeError(w, http.StatusNotFound, fmt.Errorf("job %q not found", id))
+			return
+		}
+		mode := strings.TrimSpace(r.URL.Query().Get("mode"))
+		if mode == "" {
+			if j.Status == queue.StatusCompleted {
+				mode = "complete"
+			} else {
+				mode = "transfer"
+			}
+		}
+		s.launchPopup(mode, id)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "mode": mode})
+		return
+	case action == "transfer-heartbeat" && r.Method == http.MethodPost:
+		if _, ok := s.cfg.Manager.GetJob(id); !ok {
+			writeError(w, http.StatusNotFound, fmt.Errorf("job %q not found", id))
+			return
+		}
+		s.recordTransferHeartbeat(id)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -661,6 +783,15 @@ func (s *Server) handleQueueAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := parts[0]
+	if len(parts) == 1 && r.Method == http.MethodGet {
+		pc, ok := s.cfg.Manager.GetPendingConfirmation(id)
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		writeJSON(w, http.StatusOK, pc)
+		return
+	}
 	if len(parts) == 1 && r.Method == http.MethodDelete {
 		if err := s.cfg.Manager.DeleteQueue(id); err != nil {
 			writeError(w, http.StatusBadRequest, err)
@@ -695,6 +826,15 @@ func (s *Server) handlePendingAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := parts[0]
+	if len(parts) == 1 && r.Method == http.MethodGet {
+		pc, ok := s.cfg.Manager.GetPendingConfirmation(id)
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		writeJSON(w, http.StatusOK, pc)
+		return
+	}
 	if len(parts) == 1 && r.Method == http.MethodDelete {
 		if !s.cfg.Manager.DismissPendingDownload(id) {
 			http.NotFound(w, r)
@@ -790,6 +930,15 @@ func (s *Server) handleTorrentAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := parts[0]
+	if len(parts) == 1 && r.Method == http.MethodGet {
+		pc, ok := s.cfg.Manager.GetPendingConfirmation(id)
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		writeJSON(w, http.StatusOK, pc)
+		return
+	}
 	if len(parts) == 1 && r.Method == http.MethodDelete {
 		delFiles := r.URL.Query().Get("delete_files") == "true"
 		if err := s.cfg.Torrents.Delete(id, delFiles); err != nil {
@@ -912,12 +1061,33 @@ func (s *Server) handlePipeMessage(ctx context.Context, msg ipc.Message) ipc.Res
 	case ipc.MsgPing, ipc.MsgStatus:
 		jobs := s.cfg.Manager.ListJobs()
 		activeCnt := 0
+		completedCnt := 0
 		refreshCnt := 0
 		for _, j := range jobs {
-			if j.Status == queue.StatusActive {
+			if j.Status == queue.StatusActive || j.Status == queue.StatusQueued || j.Status == queue.StatusMuxing {
 				activeCnt++
+			} else if j.Status == queue.StatusCompleted {
+				completedCnt++
 			} else if j.Status == queue.StatusNeedsRefresh {
 				refreshCnt++
+			}
+		}
+		dec := s.cfg.Manager.RoutingStatus(ctx)
+		routeLabel := "Auto: Direct"
+		switch dec.EffectiveMode {
+		case dialer.RoutingSystemVPN:
+			if dec.Reason == "vpn_adapter" || dec.Reason == "system_proxy" || dec.ConfiguredMode == dialer.RoutingSystemVPN {
+				routeLabel = "Auto: VPN"
+			} else {
+				routeLabel = "Direct"
+			}
+		case dialer.RoutingCustomProxy:
+			routeLabel = "Custom Proxy"
+		case dialer.RoutingDirectMultiNIC:
+			if dec.ActiveNICCount >= 2 {
+				routeLabel = fmt.Sprintf("Dual-ISP (%d)", dec.ActiveNICCount)
+			} else {
+				routeLabel = "Multi-NIC"
 			}
 		}
 		return ipc.Response{
@@ -928,8 +1098,10 @@ func (s *Server) handlePipeMessage(ctx context.Context, msg ipc.Message) ipc.Res
 				Status:            "ok",
 				Version:           s.cfg.Version,
 				ActiveJobs:        activeCnt,
+				CompletedJobs:     completedCnt,
 				TotalJobs:         len(jobs),
 				NeedsRefreshCount: refreshCnt,
+				RoutingLabel:      routeLabel,
 			}),
 		}
 
@@ -945,11 +1117,10 @@ func (s *Server) handlePipeMessage(ctx context.Context, msg ipc.Message) ipc.Res
 			TotalSize:     p.ContentLength,
 			Headers:       p.Headers,
 		}
-		if s.cfg.Manager.GetSettings().ConfirmBrowserDownloads {
+		st := s.cfg.Manager.GetSettings()
+		if st.ConfirmBrowserDownloads {
 			pc := s.cfg.Manager.QueuePendingConfirmation(req)
-			if s.cfg.OnOpenUI != nil {
-				go s.cfg.OnOpenUI()
-			}
+			s.launchPopup("capture", pc.ID)
 			return ipc.Response{
 				Version:   ipc.ProtocolVersion,
 				RequestID: msg.RequestID,
@@ -961,11 +1132,28 @@ func (s *Server) handlePipeMessage(ctx context.Context, msg ipc.Message) ipc.Res
 		if err != nil {
 			return ipc.Response{Version: ipc.ProtocolVersion, RequestID: msg.RequestID, OK: false, Error: err.Error()}
 		}
+		if st.ShowTransferPopup {
+			s.launchPopup("transfer", job.ID)
+		}
 		return ipc.Response{
 			Version:   ipc.ProtocolVersion,
 			RequestID: msg.RequestID,
 			OK:        true,
 			Payload:   ipc.MarshalPayload(map[string]any{"job_id": job.ID, "filename": job.Filename}),
+		}
+
+	case ipc.MsgGetCaptureRules:
+		st := s.cfg.Manager.GetSettings()
+		return ipc.Response{
+			Version:   ipc.ProtocolVersion,
+			RequestID: msg.RequestID,
+			OK:        true,
+			Payload: ipc.MarshalPayload(ipc.CaptureRulesPayload{
+				CaptureFileTypes:        st.CaptureFileTypes,
+				ExcludedSites:           st.ExcludedSites,
+				ShowTransferPopup:       st.ShowTransferPopup,
+				ConfirmBrowserDownloads: st.ConfirmBrowserDownloads,
+			}),
 		}
 
 	case ipc.MsgAddBatchDownloads:

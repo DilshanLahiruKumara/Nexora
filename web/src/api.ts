@@ -5,6 +5,7 @@ import {
   InterfaceOverview,
   Job,
   MediaInfo,
+  PendingConfirmation,
   PreflightResponse,
   Recipe,
   RoutingMode,
@@ -171,9 +172,32 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(overrides),
     }),
+  getPending: (id: string) =>
+    apiFetch<PendingConfirmation>(`/api/v1/pending/${encodeURIComponent(id)}`),
   dismissPending: (id: string) =>
     apiFetch<{ ok: boolean }>(`/api/v1/pending/${encodeURIComponent(id)}`, {
       method: 'DELETE',
+    }),
+  openJobFile: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/v1/jobs/${encodeURIComponent(id)}/open-file`, {
+      method: 'POST',
+    }),
+  openJobWith: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/v1/jobs/${encodeURIComponent(id)}/open-with`, {
+      method: 'POST',
+    }),
+  copyJobFile: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/v1/jobs/${encodeURIComponent(id)}/copy-file`, {
+      method: 'POST',
+    }),
+  popoutJob: (id: string, mode?: 'transfer' | 'complete') =>
+    apiFetch<{ ok: boolean; mode: string }>(
+      `/api/v1/jobs/${encodeURIComponent(id)}/popout${mode ? `?mode=${mode}` : ''}`,
+      { method: 'POST' }
+    ),
+  transferHeartbeat: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/v1/jobs/${encodeURIComponent(id)}/transfer-heartbeat`, {
+      method: 'POST',
     }),
   getUpdateStatus: () => apiFetch<UpdateStatus>('/api/v1/update/status'),
   checkUpdate: () => apiFetch<UpdateStatus>('/api/v1/update/check', { method: 'POST' }),

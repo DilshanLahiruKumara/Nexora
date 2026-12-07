@@ -25,6 +25,7 @@ import {
   LayoutGrid,
   CheckSquare,
   Square,
+  ArrowUpRight,
 } from 'lucide-react';
 import { api, bootstrapSessionToken, connectTelemetryWS } from './api';
 import { formatBytes, formatETA, formatSpeed } from './format';
@@ -35,7 +36,6 @@ import {
   InterfaceOverview,
   Job,
   JobStatus,
-  PendingConfirmation,
   PoliteTelemetry,
   Recipe,
   RoutingStatus,
@@ -53,12 +53,27 @@ import { MediaView } from './components/MediaView';
 import { TorrentsView } from './components/TorrentsView';
 import { SchedulerView } from './components/SchedulerView';
 import { SettingsRecipesView } from './components/SettingsRecipesView';
+import { PopupShell, PopupViewKind } from './components/PopupShell';
 
 type NavTab = 'downloads' | 'media' | 'torrents' | 'interfaces' | 'scheduler' | 'settings';
 type StatusFilter = 'all' | 'active' | 'queued' | 'completed' | 'failed';
 type CategoryFilter = 'all' | 'unfinished' | 'finished' | string;
 
 export const App: React.FC = () => {
+  const params = new URLSearchParams(window.location.search);
+  const viewParam = params.get('view') as PopupViewKind | null;
+  const idParam = params.get('id') || '';
+  if (
+    viewParam === 'capture' ||
+    viewParam === 'transfer' ||
+    viewParam === 'complete'
+  ) {
+    return <PopupShell initialView={viewParam} initialId={idParam} />;
+  }
+  return <DashboardApp />;
+};
+
+const DashboardApp: React.FC = () => {
   const [dark, setDark] = useState(true);
   const [tab, setTab] = useState<NavTab>('downloads');
   const [filter, setFilter] = useState<StatusFilter>('all');
@@ -79,7 +94,6 @@ export const App: React.FC = () => {
   const [torrents, setTorrents] = useState<TorrentSnapshot[]>([]);
   const [queues, setQueues] = useState<DownloadQueue[]>([]);
   const [categories, setCategories] = useState<CategoryRule[]>([]);
-  const [pendingConfs, setPendingConfs] = useState<PendingConfirmation[]>([]);
   const [interfaces, setInterfaces] = useState<InterfaceOverview[]>([]);
   const [routingStatus, setRoutingStatus] = useState<RoutingStatus | null>(null);
   const [recipes, setRecipes] = useState<Recipe[]>([]);
@@ -140,7 +154,6 @@ export const App: React.FC = () => {
         if (frame.torrents) setTorrents(frame.torrents);
         if (frame.queues) setQueues(frame.queues);
         if (frame.categories) setCategories(frame.categories);
-        if (frame.pending_confirmations) setPendingConfs(frame.pending_confirmations);
         if (frame.update) setUpdateStatus(frame.update);
 
         setSpeedHistory((prev) => {
@@ -272,7 +285,6 @@ export const App: React.FC = () => {
     return map[st] || map.queued;
   };
 
-  const activePending = pendingConfs[0] || null;
   const unfinishedCount = jobs.filter((j) => j.status !== 'completed').length;
   const finishedCount = jobs.filter((j) => j.status === 'completed').length;
 
@@ -624,7 +636,9 @@ export const App: React.FC = () => {
                     return (
                       <div
                         key={job.id}
-                        className={`rounded-2xl border border-slate-200 dark:border-slate-800/80 bg-white/80 dark:bg-slate-900/70 shadow-sm ${
+                        onDoubleClick={() => api.popoutJob(job.id)}
+                        title="Double-click to open Standalone Mini-Window"
+                        className={`rounded-2xl border border-slate-200 dark:border-slate-800/80 bg-white/80 dark:bg-slate-900/70 shadow-sm cursor-pointer ${
                           compactView ? 'p-2.5' : 'p-4'
                         }`}
                       >
@@ -694,6 +708,14 @@ export const App: React.FC = () => {
                             )}
                             <button type="button" onClick={() => api.deleteJob(job.id, false)} title="Remove from queue" className="p-2 rounded-xl hover:bg-slate-200 dark:hover:bg-slate-800 text-rose-400">
                               <Trash2 className="w-4 h-4" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => api.popoutJob(job.id)}
+                              title="Open Standalone Mini-Window"
+                              className="p-2 rounded-xl hover:bg-slate-200 dark:hover:bg-slate-800 text-cyan-400"
+                            >
+                              <ArrowUpRight className="w-4 h-4" />
                             </button>
                             <button
                               type="button"
@@ -809,8 +831,8 @@ export const App: React.FC = () => {
       />
 
       <DownloadInfoModal
-        open={addOpen || Boolean(activePending)}
-        pending={addOpen ? null : activePending}
+        open={addOpen}
+        pending={null}
         recipes={recipes}
         categories={categories}
         queues={queues}

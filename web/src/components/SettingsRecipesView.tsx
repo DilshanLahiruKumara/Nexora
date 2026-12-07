@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Gauge, Clock, Sliders, Sparkles, Save, RefreshCw, ShieldCheck } from 'lucide-react';
+import { Gauge, Clock, Sliders, Sparkles, Save, RefreshCw, ShieldCheck, Layers, RotateCcw } from 'lucide-react';
 import { api } from '../api';
 import { formatSpeed } from '../format';
 import { BudgetMode, PoliteTelemetry, Recipe, RoutingStatus, Settings, UpdateStatus } from '../types';
@@ -18,6 +18,19 @@ interface Props {
   onOpenUpdateModal?: () => void;
 }
 
+const DEFAULT_FILE_TYPES = [
+  '3GP', '7Z', 'AAC', 'AVI', 'BIN', 'BZ2', 'DMG', 'EXE', 'FLV', 'GZ',
+  'IMG', 'ISO', 'M4A', 'M4V', 'MKV', 'MOV', 'MP3', 'MP4', 'MPEG', 'MPG',
+  'MSI', 'OGG', 'PDF', 'PPT', 'PPTX', 'RAR', 'TAR', 'TGZ', 'WAV', 'WEBM',
+  'WMV', 'ZIP',
+];
+
+const DEFAULT_EXCLUDED_SITES = [
+  '*.update.microsoft.com',
+  '*.windowsupdate.com',
+  'download.windowsupdate.com',
+];
+
 export const SettingsRecipesView: React.FC<Props> = ({
   settings,
   recipes,
@@ -33,6 +46,12 @@ export const SettingsRecipesView: React.FC<Props> = ({
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [fileTypesText, setFileTypesText] = useState(() =>
+    (settings.capture_file_types?.length ? settings.capture_file_types : DEFAULT_FILE_TYPES).join(' ')
+  );
+  const [excludedSitesText, setExcludedSitesText] = useState(() =>
+    (settings.excluded_sites?.length ? settings.excluded_sites : DEFAULT_EXCLUDED_SITES).join('\n')
+  );
 
   useEffect(() => {
     setDraft((prev) => ({
@@ -47,7 +66,19 @@ export const SettingsRecipesView: React.FC<Props> = ({
   const handleSave = async () => {
     setSaving(true);
     try {
-      const saved = await api.saveSettings(draft);
+      const parsedTypes = fileTypesText
+        .split(/[\s,;]+/)
+        .map((s) => s.trim().replace(/^\./, '').toUpperCase())
+        .filter(Boolean);
+      const parsedExcluded = excludedSitesText
+        .split(/[\r\n,;]+/)
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean);
+      const saved = await api.saveSettings({
+        ...draft,
+        capture_file_types: parsedTypes,
+        excluded_sites: parsedExcluded,
+      });
       onSettingsSaved(saved);
       setSavedNotice(true);
       window.setTimeout(() => setSavedNotice(false), 2000);
@@ -365,6 +396,102 @@ export const SettingsRecipesView: React.FC<Props> = ({
                 <option value="shutdown">After Queue: Shutdown PC (60s)</option>
               </select>
             </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Popup & Browser Capture Rules Card */}
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-semibold flex items-center gap-2">
+              <Layers className="w-4 h-4 text-cyan-400" />
+              Popup Workflow &amp; Browser Capture Rules
+            </h3>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Control standalone mini-windows and automatically sync intercepted file types &amp; site exclusions to all browser extensions.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={handleSave}
+            disabled={saving}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-semibold"
+          >
+            <Save className="w-3.5 h-3.5" />
+            {savedNotice ? 'Rules Synced!' : 'Save Rules'}
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+          <label className="flex items-center justify-between p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 cursor-pointer">
+            <span>Capture Info Dialog</span>
+            <input
+              type="checkbox"
+              checked={draft.confirm_browser_downloads !== false}
+              onChange={(e) => setDraft({ ...draft, confirm_browser_downloads: e.target.checked })}
+              className="w-4 h-4 accent-cyan-500"
+            />
+          </label>
+          <label className="flex items-center justify-between p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 cursor-pointer">
+            <span>Live Transfer Mini-Window</span>
+            <input
+              type="checkbox"
+              checked={draft.show_transfer_popup !== false}
+              onChange={(e) => setDraft({ ...draft, show_transfer_popup: e.target.checked })}
+              className="w-4 h-4 accent-cyan-500"
+            />
+          </label>
+          <label className="flex items-center justify-between p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 cursor-pointer">
+            <span>Download Complete Popup</span>
+            <input
+              type="checkbox"
+              checked={draft.show_complete_popup !== false}
+              onChange={(e) => setDraft({ ...draft, show_complete_popup: e.target.checked })}
+              className="w-4 h-4 accent-cyan-500"
+            />
+          </label>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between">
+              <label className="text-slate-500 font-medium">Auto-Captured File Types</label>
+              <button
+                type="button"
+                onClick={() => setFileTypesText(DEFAULT_FILE_TYPES.join(' '))}
+                className="inline-flex items-center gap-1 text-[11px] text-cyan-400 hover:underline"
+              >
+                <RotateCcw className="w-3 h-3" /> Reset Defaults
+              </button>
+            </div>
+            <textarea
+              rows={3}
+              value={fileTypesText}
+              onChange={(e) => setFileTypesText(e.target.value)}
+              className="w-full p-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 font-mono text-[11px]"
+              placeholder="EXE ZIP MP4 MKV ISO ..."
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between">
+              <label className="text-slate-500 font-medium">Excluded Sites (Wildcards)</label>
+              <button
+                type="button"
+                onClick={() => setExcludedSitesText(DEFAULT_EXCLUDED_SITES.join('\n'))}
+                className="inline-flex items-center gap-1 text-[11px] text-cyan-400 hover:underline"
+              >
+                <RotateCcw className="w-3 h-3" /> Reset Defaults
+              </button>
+            </div>
+            <textarea
+              rows={3}
+              value={excludedSitesText}
+              onChange={(e) => setExcludedSitesText(e.target.value)}
+              className="w-full p-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 font-mono text-[11px]"
+              placeholder="*.windowsupdate.com"
+            />
           </div>
         </div>
       </div>

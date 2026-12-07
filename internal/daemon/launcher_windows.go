@@ -30,6 +30,26 @@ func LaunchAppWindow(url string) error {
 	return LaunchBrowserFallback(url)
 }
 
+// LaunchPopupWindow starts `nexora-gui.exe` in a dedicated compact mini-window
+// mode (`capture`, `transfer`, or `complete`) without opening the main dashboard.
+func LaunchPopupWindow(mode, targetID, targetURL string) error {
+	if exe, err := os.Executable(); err == nil {
+		guiExe := filepath.Join(filepath.Dir(exe), "nexora-gui.exe")
+		if info, statErr := os.Stat(guiExe); statErr == nil && !info.IsDir() {
+			idFlag := "--job-id"
+			if mode == "capture" {
+				idFlag = "--pending-id"
+			}
+			cmd := exec.Command(guiExe, "--mode", mode, idFlag, targetID, "--url", targetURL)
+			cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
+			if startErr := cmd.Start(); startErr == nil {
+				return nil
+			}
+		}
+	}
+	return LaunchBrowserFallback(targetURL)
+}
+
 // LaunchBrowserFallback opens url in Microsoft Edge App Mode (`--app=`) when
 // Edge is installed, falling back to the default system browser.
 func LaunchBrowserFallback(url string) error {

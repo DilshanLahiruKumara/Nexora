@@ -16,39 +16,59 @@ import { DEFAULT_INTERCEPTION_SETTINGS, InterceptionSettings } from '../shared/i
     * { box-sizing: border-box; font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; }
     .nx-widget {
       pointer-events: auto;
-      background: rgba(10, 15, 30, 0.92);
+      background: rgba(9, 13, 22, 0.86);
       backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
       color: #f1f5f9;
-      border: 1px solid rgba(56, 189, 248, 0.35);
-      border-radius: 12px;
-      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
-      font-size: 12px;
+      border: 1px solid rgba(34, 211, 238, 0.35);
+      border-radius: 999px;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48), 0 0 0 1px rgba(15, 23, 42, 0.4) inset;
+      font-size: 11.5px;
+    }
+    .nx-card {
+      border-radius: 14px;
     }
     .nx-pill {
       display: inline-flex;
       align-items: center;
-      gap: 6px;
-      padding: 6px 11px;
+      gap: 7px;
+      padding: 6px 12px;
       cursor: pointer;
       font-weight: 600;
-      transition: transform 0.15s ease, border-color 0.15s ease;
+      letter-spacing: -0.01em;
+      transition: transform 0.16s ease, border-color 0.16s ease, background 0.16s ease, box-shadow 0.16s ease;
     }
     .nx-pill:hover {
-      transform: translateY(-1px);
-      border-color: rgba(34, 211, 238, 0.75);
+      transform: translateY(-1px) scale(1.015);
+      border-color: rgba(34, 211, 238, 0.8);
+      background: rgba(9, 13, 22, 0.94);
+      box-shadow: 0 12px 32px rgba(6, 182, 212, 0.22);
     }
-    .nx-bolt { color: #22d3ee; font-weight: 800; }
+    .nx-bolt {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 17px;
+      height: 17px;
+      border-radius: 999px;
+      background: linear-gradient(135deg, #22d3ee, #10b981);
+      color: #090d16;
+      font-weight: 900;
+      font-size: 11px;
+      flex-shrink: 0;
+    }
     .nx-btn {
-      background: rgba(6, 182, 212, 0.18);
-      color: #22d3ee;
-      border: 1px solid rgba(6, 182, 212, 0.35);
-      border-radius: 7px;
-      padding: 3px 8px;
+      background: linear-gradient(90deg, rgba(6, 182, 212, 0.22), rgba(16, 185, 129, 0.18));
+      color: #67e8f9;
+      border: 1px solid rgba(34, 211, 238, 0.38);
+      border-radius: 8px;
+      padding: 4px 9px;
       font-size: 11px;
       font-weight: 600;
       cursor: pointer;
+      transition: background 0.15s ease;
     }
-    .nx-btn:hover { background: rgba(6, 182, 212, 0.3); }
+    .nx-btn:hover { background: rgba(6, 182, 212, 0.34); }
     .nx-muted { color: #94a3b8; font-size: 10px; }
     .nx-close {
       background: transparent;
@@ -56,15 +76,17 @@ import { DEFAULT_INTERCEPTION_SETTINGS, InterceptionSettings } from '../shared/i
       color: #94a3b8;
       cursor: pointer;
       font-size: 13px;
-      padding: 0 4px;
+      line-height: 1;
+      padding: 0 3px;
+      border-radius: 999px;
     }
-    .nx-close:hover { color: #f8fafc; }
+    .nx-close:hover { color: #f8fafc; background: rgba(148, 163, 184, 0.15); }
     .nx-menu {
       margin-top: 6px;
-      width: 280px;
-      max-height: 240px;
+      width: 290px;
+      max-height: 250px;
       overflow-y: auto;
-      padding: 8px;
+      padding: 9px;
       display: flex;
       flex-direction: column;
       gap: 6px;
@@ -74,16 +96,17 @@ import { DEFAULT_INTERCEPTION_SETTINGS, InterceptionSettings } from '../shared/i
       align-items: center;
       justify-content: space-between;
       gap: 8px;
-      padding: 5px 6px;
-      border-radius: 8px;
-      background: rgba(30, 41, 59, 0.55);
+      padding: 6px 8px;
+      border-radius: 9px;
+      background: rgba(15, 23, 42, 0.72);
+      border: 1px solid rgba(51, 65, 85, 0.55);
     }
     .nx-title {
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
       max-width: 175px;
-      font-weight: 500;
+      font-weight: 600;
       font-size: 11px;
     }
     .nx-progress-card {
@@ -105,7 +128,7 @@ import { DEFAULT_INTERCEPTION_SETTINGS, InterceptionSettings } from '../shared/i
     }
     .nx-bar-fill {
       height: 100%;
-      background: linear-gradient(90deg, #06b6d4, #3b82f6);
+      background: linear-gradient(90deg, #06b6d4, #10b981);
       transition: width 0.25s ease;
     }
   `;
@@ -184,7 +207,7 @@ import { DEFAULT_INTERCEPTION_SETTINGS, InterceptionSettings } from '../shared/i
     }
     videoBox.style.display = 'block';
     videoBox.style.top = `${Math.max(8, r.top + 10)}px`;
-    videoBox.style.left = `${Math.max(8, r.right - (videoMinimized ? 44 : 210))}px`;
+    videoBox.style.left = `${Math.max(8, r.right - (videoMinimized ? 44 : 185))}px`;
   }
 
   async function renderVideoWidget(): Promise<void> {
@@ -198,7 +221,7 @@ import { DEFAULT_INTERCEPTION_SETTINGS, InterceptionSettings } from '../shared/i
     if (videoMinimized) {
       const mini = document.createElement('button');
       mini.className = 'nx-widget nx-pill';
-      mini.title = 'Expand Nexora Video Download';
+      mini.title = 'Expand Nexora Video Capture';
       mini.innerHTML = '<span class="nx-bolt">&#9889;</span>';
       mini.onclick = () => {
         videoMinimized = false;
@@ -211,19 +234,19 @@ import { DEFAULT_INTERCEPTION_SETTINGS, InterceptionSettings } from '../shared/i
 
     const bar = document.createElement('div');
     bar.className = 'nx-widget nx-pill';
-    bar.innerHTML = '<span class="nx-bolt">&#9889;</span><span>Download with Nexora</span>';
+    bar.innerHTML = '<span class="nx-bolt">&#9889;</span><span>Download Video</span>';
 
-    const minBtn = document.createElement('button');
-    minBtn.className = 'nx-close';
-    minBtn.textContent = '−';
-    minBtn.title = 'Minimize';
-    minBtn.onclick = (e) => {
+    const closeBtn = document.createElement('button');
+    closeBtn.className = 'nx-close';
+    closeBtn.textContent = '×';
+    closeBtn.title = 'Minimize overlay';
+    closeBtn.onclick = (e) => {
       e.stopPropagation();
       videoMinimized = true;
       videoMenuOpen = false;
       renderVideoWidget();
     };
-    bar.appendChild(minBtn);
+    bar.appendChild(closeBtn);
 
     bar.onclick = () => {
       videoMenuOpen = !videoMenuOpen;
@@ -233,7 +256,7 @@ import { DEFAULT_INTERCEPTION_SETTINGS, InterceptionSettings } from '../shared/i
 
     if (videoMenuOpen) {
       const menu = document.createElement('div');
-      menu.className = 'nx-widget nx-menu';
+      menu.className = 'nx-widget nx-card nx-menu';
       const resp = (await chrome.runtime.sendMessage({ action: 'getTabMedia' })) as {
         media?: DetectedMediaItem[];
       };
@@ -255,7 +278,7 @@ import { DEFAULT_INTERCEPTION_SETTINGS, InterceptionSettings } from '../shared/i
       if (items.length === 0) {
         const msg = document.createElement('div');
         msg.className = 'nx-muted';
-        msg.textContent = 'Play video or send page URL to Nexora Media Grabber.';
+        msg.textContent = 'Start playback or send this page URL to Nexora Media Grabber.';
         menu.appendChild(msg);
 
         const pageBtn = document.createElement('button');
@@ -311,7 +334,7 @@ import { DEFAULT_INTERCEPTION_SETTINGS, InterceptionSettings } from '../shared/i
       const dismiss = document.createElement('button');
       dismiss.className = 'nx-close';
       dismiss.style.cssText = 'text-align:right;font-size:10px;margin-top:2px;';
-      dismiss.textContent = 'Hide overlay on this site';
+      dismiss.textContent = 'Mute on this site';
       dismiss.onclick = async () => {
         await chrome.runtime.sendMessage({
           action: 'dismissSiteOverlay',
@@ -329,10 +352,11 @@ import { DEFAULT_INTERCEPTION_SETTINGS, InterceptionSettings } from '../shared/i
 
   function scanVideos(): void {
     const videos = Array.from(document.querySelectorAll('video'));
-    const best = videos.find((v) => {
-      const r = v.getBoundingClientRect();
-      return r.width >= 180 && r.height >= 120;
-    }) || null;
+    const best =
+      videos.find((v) => {
+        const r = v.getBoundingClientRect();
+        return r.width >= 180 && r.height >= 120;
+      }) || null;
 
     if (best !== videoAnchor) {
       videoAnchor = best;
@@ -376,7 +400,7 @@ import { DEFAULT_INTERCEPTION_SETTINGS, InterceptionSettings } from '../shared/i
     batchBox.innerHTML = '';
     const pill = document.createElement('button');
     pill.className = 'nx-widget nx-pill';
-    pill.innerHTML = `<span class="nx-bolt">&#9889;</span><span>Download ${links.length} Selected Links with Nexora</span>`;
+    pill.innerHTML = `<span class="nx-bolt">&#9889;</span><span>Download ${links.length} Selected Links</span>`;
     pill.onclick = async () => {
       pill.disabled = true;
       await chrome.runtime.sendMessage({
@@ -417,11 +441,12 @@ import { DEFAULT_INTERCEPTION_SETTINGS, InterceptionSettings } from '../shared/i
     progressBox.style.display = 'block';
     progressBox.innerHTML = '';
     const card = document.createElement('div');
-    card.className = 'nx-widget nx-progress-card';
+    card.className = 'nx-widget nx-card nx-progress-card';
 
     const hdr = document.createElement('div');
     hdr.style.cssText = 'display:flex;justify-content:space-between;align-items:center;';
-    hdr.innerHTML = '<span style="font-weight:700;"><span class="nx-bolt">&#9889;</span> Nexora Active</span>';
+    hdr.innerHTML =
+      '<span style="display:inline-flex;align-items:center;gap:6px;font-weight:700;"><span class="nx-bolt">&#9889;</span> Nexora Active</span>';
     const closeBtn = document.createElement('button');
     closeBtn.className = 'nx-close';
     closeBtn.textContent = '×';
@@ -460,6 +485,7 @@ import { DEFAULT_INTERCEPTION_SETTINGS, InterceptionSettings } from '../shared/i
   }
 
   function triggerProgressOverlay(): void {
+    if (!settings.miniProgressOverlay) return;
     progressVisibleUntil = Date.now() + 12000;
     pollProgressOverlay().catch(() => {});
     if (progressTimer === null) {

@@ -11,6 +11,7 @@ import {
   sendAddDownload,
   sendAddTorrent,
   sendBatchDownloads,
+  sendGetCaptureRules,
   sendGetProgress,
   sendMediaDetected,
   sendOpenUI,
@@ -26,6 +27,26 @@ const MAX_MEDIA_PER_TAB = 25;
 // In-memory cache of detected media candidates per tabId (cleared when tab closes).
 const tabMedia = new Map<number, Map<string, DetectedMediaItem>>();
 const pendingDownloadIds = new Set<number>();
+let lastRulesSyncAt = 0;
+
+async function syncCaptureRules(force = false): Promise<void> {
+  const now = Date.now();
+  if (!force && now - lastRulesSyncAt < 60_000) return;
+  const resp = await sendGetCaptureRules();
+  if (!resp.ok || !resp.payload) return;
+  lastRulesSyncAt = now;
+  const cur = await loadInterceptionSettings();
+  await saveInterceptionSettings({
+    ...cur,
+    captureFileTypes: Array.isArray(resp.payload.capture_file_types)
+      ? resp.payload.capture_file_types
+      : cur.captureFileTypes,
+    excludedSites: Array.isArray(resp.payload.excluded_sites)
+      ? resp.payload.excluded_sites
+      : cur.excludedSites,
+    askBeforeDownloading: resp.payload.confirm_browser_downloads,
+  });
+}
 
 function updateBadge(tabId: number): void {
   if (tabId < 0) return;
@@ -59,26 +80,33 @@ function registerContextMenu(): void {
 }
 
 function notifyMiniProgress(tabId?: number): void {
-  if (tabId !== undefined && tabId >= 0) {
-    chrome.tabs.sendMessage(tabId, { action: 'showMiniProgress' }).catch(() => {});
-    return;
-  }
-  chrome.tabs
-    .query({ active: true, currentWindow: true })
-    .then((tabs) => {
-      if (tabs[0]?.id !== undefined) {
-        chrome.tabs.sendMessage(tabs[0].id, { action: 'showMiniProgress' }).catch(() => {});
+  loadInterceptionSettings()
+    .then((s) => {
+      if (!s.miniProgressOverlay) return;
+      if (tabId !== undefined && tabId >= 0) {
+        chrome.tabs.sendMessage(tabId, { action: 'showMiniProgress' }).catch(() => {});
+        return;
       }
+      chrome.tabs
+        .query({ active: true, currentWindow: true })
+        .then((tabs) => {
+          if (tabs[0]?.id !== undefined) {
+            chrome.tabs.sendMessage(tabs[0].id, { action: 'showMiniProgress' }).catch(() => {});
+          }
+        })
+        .catch(() => {});
     })
     .catch(() => {});
 }
 
 chrome.runtime.onInstalled.addListener(() => {
   registerContextMenu();
+  syncCaptureRules(true).catch(() => {});
 });
 
 chrome.runtime.onStartup.addListener(() => {
   registerContextMenu();
+  syncCaptureRules(true).catch(() => {});
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
@@ -175,6 +203,7 @@ chrome.downloads.onCreated.addListener((item) => {
 
   (async () => {
     try {
+      await syncCaptureRules(false);
       const settings = await loadInterceptionSettings();
       const filename = item.filename || extractFilenameFromUrl(targetUrl);
       if (!shouldInterceptDownload(targetUrl, filename, item.fileSize, item.mime || '', settings)) {
@@ -224,9 +253,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   (async () => {
     switch (message?.action) {
       case 'getPopupState': {
-        const [settings, pingResp, activeTabs] = await Promise.all([
+        await syncCaptureRules(false);
+        const [settings, pingResp, progressResp, activeTabs] = await Promise.all([
           loadInterceptionSettings(),
           sendPing(),
+          sendGetProgress(),
           chrome.tabs.query({ active: true, currentWindow: true }),
         ]);
         const tabId = activeTabs[0]?.id ?? -1;
@@ -234,6 +265,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sendResponse({
           settings,
           daemon: pingResp,
+          progress: progressResp?.payload?.items || [],
           media: media.sort((a, b) => b.detected_at - a.detected_at),
         });
         return;

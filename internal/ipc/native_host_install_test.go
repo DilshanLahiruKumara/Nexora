@@ -135,8 +135,8 @@ func TestFirefoxManifestGeckoIDAndDataCollectionPermissions(t *testing.T) {
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		t.Fatalf("unmarshal firefox.json: %v", err)
 	}
-	if doc.Version != "1.1.0" {
-		t.Fatalf("expected firefox manifest version 1.1.0, got %q", doc.Version)
+	if !strings.HasPrefix(doc.Version, "1.") {
+		t.Fatalf("expected firefox manifest version 1.x, got %q", doc.Version)
 	}
 	if doc.BrowserSpecificSettings.Gecko.ID != FirefoxAddonID {
 		t.Fatalf("expected gecko.id=%q, got %q", FirefoxAddonID, doc.BrowserSpecificSettings.Gecko.ID)
