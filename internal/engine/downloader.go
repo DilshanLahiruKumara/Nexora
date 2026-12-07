@@ -1,0 +1,1210 @@
+package engine
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/nexora-dl/nexora/internal/dialer"
+	"github.com/nexora-dl/nexora/internal/netif"
+	"github.com/nexora-dl/nexora/internal/scheduler"
+	"github.com/nexora-dl/nexora/internal/storage"
+)
+
+const (
+	defaultMaxConnsPerIface = 8
+	defaultProgressTick     = 400 * time.Millisecond
+	headerTimeout           = 15 * time.Second
+	maxChunkAttempts        = 4
+)
+
+// InterfaceSpec binds a discovered physical interface to optional cap and
+// bandwidth rate limits.
+type InterfaceSpec struct {
+	Interface            netif.Interface
+	CapBytes             int64 // 0 = unlimited
+	RateLimitBytesPerSec int64 // 0 = unlimited
+}
+
+// ClientFactory builds an HTTP/1.1 client bound to iface.
+type ClientFactory func(iface netif.Interface, timeout time.Duration) (*http.Client, error)
+
+// Config configures a single download execution.
+type Config struct {
+	URL                string
+	OutputPath         string
+	OutputDir          string
+	Interfaces         []InterfaceSpec
+	GlobalLimitBps     int64
+	MaxConnsPerIface   int
+	SlidingWindowBytes int64
+	MaxBytes           int64 // optional cap on scheduled prefix [0..MaxBytes) for ranged benchmarks
+	CheckpointBytes    int64 // optional override for CoalescingWriter checkpoint threshold
+	StallDuration      time.Duration
+	WriteHook          func(offset int64, data []byte) error
+	ComputeSHA256      bool
+	ClientFactory      ClientFactory
+	Monitor            netif.Monitor
+	OnProgress         func(ProgressSnapshot)
+}
+
+// InterfaceProgress captures live per-interface progress for CLI/UI display.
+type InterfaceProgress struct {
+	ID              string  `json:"id"`
+	Name            string  `json:"name"`
+	Kind            string  `json:"kind"`
+	Metered         bool    `json:"metered"`
+	Status          string  `json:"status"`
+	ActiveWorkers   int     `json:"active_workers"`
+	TargetWorkers   int     `json:"target_workers"`
+	SpeedBps        float64 `json:"speed_bps"`
+	DownloadedBytes int64   `json:"downloaded_bytes"`
+	CapBytes        int64   `json:"cap_bytes"`
+	Steals          int64   `json:"steals"`
+}
+
+// ProgressSnapshot captures live global and per-interface download metrics.
+type ProgressSnapshot struct {
+	Filename             string              `json:"filename"`
+	FinalPath            string              `json:"final_path"`
+	TotalSize            int64               `json:"total_size"`
+	DownloadedBytes      int64               `json:"downloaded_bytes"`
+	ResumedBytes         int64               `json:"resumed_bytes"`
+	SessionBytes         int64               `json:"session_bytes"`
+	SpeedBps             float64             `json:"speed_bps"`
+	ETASeconds           float64             `json:"eta_seconds"`
+	FrontierOffset       int64               `json:"frontier_offset"`
+	WindowEndOffset      int64               `json:"window_end_offset"`
+	TotalSteals          int64               `json:"total_steals"`
+	SingleStreamFallback bool                `json:"single_stream_fallback"`
+	Interfaces           []InterfaceProgress `json:"interfaces"`
+}
+
+// Result summarizes a completed download.
+type Result struct {
+	FinalPath            string            `json:"final_path"`
+	TotalSize            int64             `json:"total_size"`
+	DownloadedBytes      int64             `json:"downloaded_bytes"`
+	ResumedBytes         int64             `json:"resumed_bytes"`
+	Elapsed              time.Duration     `json:"elapsed"`
+	AverageBps           float64           `json:"average_bps"`
+	SHA256               string            `json:"sha256,omitempty"`
+	SingleStreamFallback bool              `json:"single_stream_fallback"`
+	TotalSteals          int64             `json:"total_steals"`
+	PeakHeapAllocBytes   uint64            `json:"peak_heap_alloc_bytes"`
+	PerInterfaceBytes    map[string]int64  `json:"per_interface_bytes"`
+	PerInterfaceNames    map[string]string `json:"per_interface_names"`
+}
+
+type ifaceRuntime struct {
+	spec         InterfaceSpec
+	id           string
+	client       *http.Client
+	aimd         *scheduler.AIMDController
+	bucket       *scheduler.TokenBucket
+	activeCount  atomic.Int32
+	sessionBytes atomic.Int64
+
+	mu          sync.Mutex
+	resolvedURL string
+	status      string
+	ctx         context.Context
+	cancel      context.CancelFunc
+	failedErr   error
+}
+
+func (ir *ifaceRuntime) getResolvedURL() string {
+	ir.mu.Lock()
+	defer ir.mu.Unlock()
+	return ir.resolvedURL
+}
+
+func (ir *ifaceRuntime) setResolvedURL(u string) {
+	ir.mu.Lock()
+	ir.resolvedURL = u
+	ir.mu.Unlock()
+}
+
+func (ir *ifaceRuntime) getStatus() string {
+	ir.mu.Lock()
+	defer ir.mu.Unlock()
+	return ir.status
+}
+
+func (ir *ifaceRuntime) setStatus(s string) {
+	ir.mu.Lock()
+	ir.status = s
+	ir.mu.Unlock()
+}
+
+// Download executes a crash-safe, multi-interface (or single-stream fallback)
+// download of cfg.URL and returns the verified Result.
+func Download(ctx context.Context, cfg Config) (*Result, error) {
+	if cfg.URL == "" {
+		return nil, fmt.Errorf("download: URL is empty")
+	}
+	if len(cfg.Interfaces) == 0 {
+		return nil, fmt.Errorf("download: at least one active interface is required")
+	}
+	if cfg.MaxConnsPerIface <= 0 {
+		cfg.MaxConnsPerIface = defaultMaxConnsPerIface
+	}
+	if cfg.SlidingWindowBytes <= 0 {
+		cfg.SlidingWindowBytes = scheduler.DefaultSlidingWindowBytes
+	}
+	if cfg.ClientFactory == nil {
+		cfg.ClientFactory = dialer.NewBoundDownloadHTTPClient
+	}
+
+	sg := storage.NewSleepGuard()
+	sg.Acquire()
+	defer sg.Release()
+
+	startTime := time.Now()
+	globalBucket := scheduler.NewTokenBucket(cfg.GlobalLimitBps)
+
+	runtimes, primaryRT, err := buildRuntimes(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	defer closeAllClientIdles(runtimes)
+
+	pre, err := Preflight(ctx, primaryRT.client, cfg.URL)
+	if err != nil {
+		return nil, fmt.Errorf("preflight: %w", err)
+	}
+	primaryRT.setResolvedURL(pre.ResolvedURL)
+
+	finalPath, err := resolveOutputPath(cfg.OutputPath, cfg.OutputDir, pre.SuggestedFilename)
+	if err != nil {
+		return nil, err
+	}
+	if err := storage.CheckDiskSpaceAndFS(filepath.Dir(finalPath), pre.TotalSize); err != nil {
+		return nil, err
+	}
+
+	dlID := storage.DownloadID(cfg.URL, finalPath)
+	tempPath := storage.TempPathFor(finalPath)
+	dbPath := storage.JournalPathFor(finalPath)
+
+	journal, err := storage.OpenJournal(dbPath)
+	if err != nil {
+		return nil, err
+	}
+	journalClosed := false
+	defer func() {
+		if !journalClosed {
+			_ = journal.Close()
+		}
+	}()
+
+	// Handle zero-byte files cleanly.
+	if pre.TotalSize == 0 {
+		f, err := os.Create(storage.NormalizeLongPath(tempPath))
+		if err != nil {
+			return nil, fmt.Errorf("create empty part file: %w", err)
+		}
+		_ = f.Sync()
+		_ = f.Close()
+		_ = journal.SaveDownload(storage.DownloadRecord{
+			ID: dlID, URL: cfg.URL, FinalPath: finalPath, TempPath: tempPath,
+			ExpectedSize: 0, BlockSize: 1, ETag: pre.ETag, LastModified: pre.LastModified,
+			SupportsRange: false, State: storage.StateCompleted,
+		})
+		_ = journal.Close()
+		journalClosed = true
+		if err := storage.AtomicFinalize(tempPath, finalPath); err != nil {
+			return nil, err
+		}
+		_ = storage.RemoveSidecarFiles(dbPath)
+		var sum string
+		if cfg.ComputeSHA256 {
+			sum, _ = computeFileSHA256(finalPath)
+		}
+		return &Result{
+			FinalPath:         finalPath,
+			TotalSize:         0,
+			Elapsed:           time.Since(startTime),
+			SHA256:            sum,
+			PerInterfaceBytes: map[string]int64{},
+			PerInterfaceNames: map[string]string{},
+		}, nil
+	}
+
+	// Single-stream fallback when server ignores Range or omits Content-Length.
+	if !pre.SupportsRange || pre.TotalSize < 0 {
+		res, err := downloadSingleStream(ctx, cfg, pre, primaryRT, globalBucket, finalPath, tempPath, dbPath, dlID, journal, &journalClosed, startTime)
+		return res, err
+	}
+
+	targetSize := pre.TotalSize
+	if cfg.MaxBytes > 0 && cfg.MaxBytes < targetSize {
+		targetSize = cfg.MaxBytes
+	}
+
+	// Multi-interface ranged download with resume support.
+	var validBlocks []storage.CompletedBlock
+	var resumedBytes int64
+	blockSize := scheduler.ChooseBlockSize(targetSize)
+
+	existing, loadErr := journal.LoadDownload(dlID)
+	if loadErr == nil &&
+		existing.SupportsRange &&
+		existing.ExpectedSize == targetSize &&
+		existing.State != storage.StateCompleted &&
+		canResumeEntity(existing, pre) {
+		if _, statErr := os.Stat(storage.NormalizeLongPath(tempPath)); statErr == nil {
+			partCheck, openErr := os.OpenFile(storage.NormalizeLongPath(tempPath), os.O_RDWR, 0o644)
+			if openErr == nil {
+				valid, _, verErr := journal.VerifyBlocks(dlID, partCheck)
+				_ = partCheck.Close()
+				if verErr == nil && len(valid) > 0 {
+					validBlocks = valid
+					blockSize = existing.BlockSize
+					for _, b := range valid {
+						resumedBytes += b.Length
+					}
+				}
+			}
+		}
+	}
+
+	if len(validBlocks) == 0 {
+		_ = os.Remove(storage.NormalizeLongPath(tempPath))
+		_ = journal.SaveDownload(storage.DownloadRecord{
+			ID:            dlID,
+			URL:           cfg.URL,
+			FinalPath:     finalPath,
+			TempPath:      tempPath,
+			ExpectedSize:  targetSize,
+			BlockSize:     blockSize,
+			ETag:          pre.ETag,
+			LastModified:  pre.LastModified,
+			SupportsRange: true,
+			State:         storage.StateActive,
+		})
+	} else {
+		_ = journal.UpdateState(dlID, storage.StateActive)
+	}
+
+	partFile, err := os.OpenFile(storage.NormalizeLongPath(tempPath), os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, fmt.Errorf("open part file %q: %w", tempPath, err)
+	}
+
+	writer := storage.NewCoalescingWriter(dlID, partFile, journal, 12)
+	if cfg.CheckpointBytes > 0 {
+		writer.SetCheckpointBytes(cfg.CheckpointBytes)
+	}
+	if cfg.WriteHook != nil {
+		writer.SetWriteHook(cfg.WriteHook)
+	}
+	pool := storage.NewBufferPool(int(blockSize))
+
+	completedIndices := make([]int64, len(validBlocks))
+	for i, b := range validBlocks {
+		completedIndices[i] = b.BlockIndex
+	}
+
+	schedIfaces := make([]scheduler.InterfaceConfig, 0, len(runtimes))
+	for _, rt := range runtimes {
+		schedIfaces = append(schedIfaces, scheduler.InterfaceConfig{
+			ID:       rt.id,
+			Name:     rt.spec.Interface.FriendlyName,
+			Metered:  rt.spec.Interface.LikelyMetered,
+			CapBytes: rt.spec.CapBytes,
+			Enabled:  true,
+		})
+	}
+
+	sched, err := scheduler.New(scheduler.Config{
+		TotalSize:          targetSize,
+		BlockSize:          blockSize,
+		SlidingWindowBytes: cfg.SlidingWindowBytes,
+		CompletedBlocks:    completedIndices,
+		Interfaces:         schedIfaces,
+		StallDuration:      cfg.StallDuration,
+	})
+	if err != nil {
+		_ = writer.Close()
+		return nil, err
+	}
+
+	coord := &coordinator{
+		cfg:          cfg,
+		pre:          pre,
+		sched:        sched,
+		writer:       writer,
+		pool:         pool,
+		globalBucket: globalBucket,
+		runtimes:     make(map[string]*ifaceRuntime, len(runtimes)),
+		resumedBytes: resumedBytes,
+		startTime:    startTime,
+		finalPath:    finalPath,
+	}
+	for _, rt := range runtimes {
+		coord.runtimes[rt.id] = rt
+	}
+	coord.sampleHeap()
+
+	runErr := coord.run(ctx)
+
+	// Drain writer, flush Sync -> CRC32C -> WAL, and close partFile BEFORE any
+	// Windows rename or SQLite cleanup.
+	flushErr := writer.Flush(context.Background())
+	closeErr := writer.Close()
+	if runErr == nil {
+		if flushErr != nil {
+			runErr = flushErr
+		} else if closeErr != nil {
+			runErr = closeErr
+		}
+	}
+
+	if runErr != nil {
+		_ = journal.UpdateState(dlID, storage.StatePaused)
+		_ = journal.Close()
+		journalClosed = true
+		return nil, runErr
+	}
+
+	if !sched.IsDone() {
+		_ = journal.UpdateState(dlID, storage.StatePaused)
+		_ = journal.Close()
+		journalClosed = true
+		return nil, fmt.Errorf("download stopped before completion (%d/%d bytes)", sched.Stats().CompletedBytes, targetSize)
+	}
+
+	_ = journal.UpdateState(dlID, storage.StateCompleted)
+	_ = journal.Close()
+	journalClosed = true
+
+	if err := storage.AtomicFinalize(tempPath, finalPath); err != nil {
+		return nil, err
+	}
+	_ = storage.RemoveSidecarFiles(dbPath)
+	coord.sampleHeap()
+
+	elapsed := time.Since(startTime)
+	snap := sched.Stats()
+	perBytes := make(map[string]int64, len(snap.Interfaces))
+	perNames := make(map[string]string, len(snap.Interfaces))
+	var sessionTotal int64
+	for _, st := range snap.Interfaces {
+		perBytes[st.ID] = st.DownloadedBytes
+		perNames[st.ID] = st.Name
+		sessionTotal += st.DownloadedBytes
+	}
+
+	var sha string
+	if cfg.ComputeSHA256 {
+		sha, err = computeFileSHA256(finalPath)
+		if err != nil {
+			return nil, fmt.Errorf("compute SHA-256: %w", err)
+		}
+	}
+
+	avgBps := 0.0
+	if elapsed.Seconds() > 0 {
+		avgBps = float64(sessionTotal) / elapsed.Seconds()
+	}
+
+	return &Result{
+		FinalPath:          finalPath,
+		TotalSize:          targetSize,
+		DownloadedBytes:    snap.CompletedBytes,
+		ResumedBytes:       resumedBytes,
+		Elapsed:            elapsed,
+		AverageBps:         avgBps,
+		SHA256:             sha,
+		TotalSteals:        snap.TotalSteals,
+		PeakHeapAllocBytes: coord.peakHeap.Load(),
+		PerInterfaceBytes:  perBytes,
+		PerInterfaceNames:  perNames,
+	}, nil
+}
+
+type coordinator struct {
+	cfg          Config
+	pre          *PreflightInfo
+	sched        *scheduler.Scheduler
+	writer       *storage.CoalescingWriter
+	pool         *storage.BufferPool
+	globalBucket *scheduler.TokenBucket
+
+	rtMu     sync.RWMutex
+	runtimes map[string]*ifaceRuntime
+
+	resumedBytes int64
+	startTime    time.Time
+	finalPath    string
+	peakHeap     atomic.Uint64
+
+	fatalMu  sync.Mutex
+	fatalErr error
+}
+
+func (c *coordinator) sampleHeap() {
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	for {
+		cur := c.peakHeap.Load()
+		if ms.HeapAlloc <= cur {
+			return
+		}
+		if c.peakHeap.CompareAndSwap(cur, ms.HeapAlloc) {
+			return
+		}
+	}
+}
+
+func (c *coordinator) setFatal(err error) {
+	if err == nil {
+		return
+	}
+	c.fatalMu.Lock()
+	if c.fatalErr == nil {
+		c.fatalErr = err
+	}
+	c.fatalMu.Unlock()
+}
+
+func (c *coordinator) getFatal() error {
+	c.fatalMu.Lock()
+	defer c.fatalMu.Unlock()
+	return c.fatalErr
+}
+
+func (c *coordinator) run(ctx context.Context) error {
+	loopCtx, loopCancel := context.WithCancel(ctx)
+	defer loopCancel()
+
+	var workersWG sync.WaitGroup
+	var monitorCh <-chan netif.InterfaceEvent
+	if c.cfg.Monitor != nil {
+		monitorCh = c.cfg.Monitor.Events()
+	}
+
+	dispatchTicker := time.NewTicker(40 * time.Millisecond)
+	defer dispatchTicker.Stop()
+
+	progressTicker := time.NewTicker(defaultProgressTick)
+	defer progressTicker.Stop()
+
+	for {
+		if c.sched.IsDone() {
+			break
+		}
+		if err := c.getFatal(); err != nil {
+			loopCancel()
+			workersWG.Wait()
+			return err
+		}
+		if err := c.writer.Err(); err != nil {
+			loopCancel()
+			workersWG.Wait()
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			loopCancel()
+			workersWG.Wait()
+			return err
+		}
+
+		c.spawnWorkers(loopCtx, &workersWG)
+
+		// Check if every interface is exhausted/down and zero workers are running.
+		if c.allBlockedAndIdle() && !c.sched.IsDone() {
+			loopCancel()
+			workersWG.Wait()
+			return fmt.Errorf("no active/uncapped interfaces remaining to complete download")
+		}
+
+		select {
+		case <-ctx.Done():
+			loopCancel()
+			workersWG.Wait()
+			return ctx.Err()
+
+		case ev, ok := <-monitorCh:
+			if !ok {
+				monitorCh = nil
+				continue
+			}
+			c.handleMonitorEvent(loopCtx, ev)
+
+		case <-progressTicker.C:
+			c.sampleHeap()
+			c.emitProgress()
+
+		case <-dispatchTicker.C:
+		}
+	}
+
+	loopCancel()
+	workersWG.Wait()
+	c.emitProgress()
+	return nil
+}
+
+func (c *coordinator) allBlockedAndIdle() bool {
+	c.rtMu.RLock()
+	defer c.rtMu.RUnlock()
+
+	snap := c.sched.Stats()
+	exhausted := make(map[string]bool, len(snap.Interfaces))
+	for _, st := range snap.Interfaces {
+		exhausted[st.ID] = !st.Enabled || st.CapExhausted
+	}
+
+	now := time.Now()
+	for id, rt := range c.runtimes {
+		if rt.activeCount.Load() > 0 {
+			return false
+		}
+		if exhausted[id] {
+			continue
+		}
+		st := rt.getStatus()
+		if st == "down" || st == "capped" {
+			continue
+		}
+		if rt.aimd.BackoffRemaining(now) > 0 || st == "active" || st == "degraded" {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *coordinator) spawnWorkers(ctx context.Context, wg *sync.WaitGroup) {
+	c.rtMu.RLock()
+	rts := make([]*ifaceRuntime, 0, len(c.runtimes))
+	for _, rt := range c.runtimes {
+		rts = append(rts, rt)
+	}
+	c.rtMu.RUnlock()
+
+	now := time.Now()
+	snap := c.sched.Stats()
+	ewmaByID := make(map[string]float64, len(snap.Interfaces))
+	capExhaustedByID := make(map[string]bool, len(snap.Interfaces))
+	for _, st := range snap.Interfaces {
+		ewmaByID[st.ID] = st.EWMABps
+		capExhaustedByID[st.ID] = st.CapExhausted
+	}
+
+	for _, rt := range rts {
+		if capExhaustedByID[rt.id] {
+			rt.setStatus("capped")
+			continue
+		}
+		if rt.getStatus() == "down" {
+			continue
+		}
+		active := int(rt.activeCount.Load())
+		if ewma := ewmaByID[rt.id]; ewma > 0 {
+			rt.aimd.OnSample(now, ewma, active)
+		}
+		if !rt.aimd.CanSpawn(now, active) {
+			continue
+		}
+
+		lease, ok := c.sched.AcquireLease(rt.id)
+		if !ok {
+			if capExhaustedByID[rt.id] {
+				rt.setStatus("capped")
+			}
+			continue
+		}
+
+		rt.mu.Lock()
+		if rt.ctx == nil {
+			rt.ctx, rt.cancel = context.WithCancel(ctx)
+		}
+		rtCtx := rt.ctx
+		rt.mu.Unlock()
+
+		rt.activeCount.Add(1)
+		wg.Add(1)
+		go func(r *ifaceRuntime, l *scheduler.Lease) {
+			defer wg.Done()
+			defer r.activeCount.Add(-1)
+			defer c.sched.ReleaseLease(l.ID)
+			c.runLeaseWorker(rtCtx, r, l)
+		}(rt, lease)
+	}
+}
+
+func (c *coordinator) handleMonitorEvent(parentCtx context.Context, ev netif.InterfaceEvent) {
+	id := ev.Interface.StableID()
+	c.rtMu.Lock()
+	rt, exists := c.runtimes[id]
+	c.rtMu.Unlock()
+
+	switch ev.Type {
+	case netif.EventRemoved:
+		if exists {
+			rt.setStatus("down")
+			rt.mu.Lock()
+			if rt.cancel != nil {
+				rt.cancel()
+				rt.ctx = nil
+				rt.cancel = nil
+			}
+			rt.mu.Unlock()
+		}
+		c.sched.RevokeInterface(id)
+
+	case netif.EventDegraded:
+		if ev.NewState == netif.HealthDown {
+			if exists {
+				rt.setStatus("down")
+				rt.mu.Lock()
+				if rt.cancel != nil {
+					rt.cancel()
+					rt.ctx = nil
+					rt.cancel = nil
+				}
+				rt.mu.Unlock()
+			}
+			c.sched.RevokeInterface(id)
+		} else if exists {
+			rt.setStatus("degraded")
+		}
+
+	case netif.EventRecovered, netif.EventAddressChanged:
+		if !exists {
+			return
+		}
+		newClient, err := c.cfg.ClientFactory(ev.Interface, headerTimeout)
+		if err != nil {
+			return
+		}
+		rt.mu.Lock()
+		if rt.cancel != nil {
+			rt.cancel()
+		}
+		rt.client.CloseIdleConnections()
+		rt.client = newClient
+		rt.spec.Interface = ev.Interface
+		rt.resolvedURL = c.pre.OriginalURL // re-resolve per new IP on next request
+		rt.ctx, rt.cancel = context.WithCancel(parentCtx)
+		rt.status = "active"
+		rt.mu.Unlock()
+
+		c.sched.AddOrUpdateInterface(scheduler.InterfaceConfig{
+			ID:       id,
+			Name:     ev.Interface.FriendlyName,
+			Metered:  ev.Interface.LikelyMetered,
+			CapBytes: rt.spec.CapBytes,
+			Enabled:  true,
+		})
+	}
+}
+
+func (c *coordinator) runLeaseWorker(ctx context.Context, rt *ifaceRuntime, lease *scheduler.Lease) {
+	curBlock := lease.StartBlock
+	curEnd := lease.EndBlock
+	resolved := rt.getResolvedURL()
+	if resolved == "" {
+		resolved = c.pre.ResolvedURL
+	}
+
+	for attempt := 0; attempt < maxChunkAttempts && curBlock <= curEnd; attempt++ {
+		if ctx.Err() != nil {
+			return
+		}
+		latestEnd, ok := c.sched.RefreshLease(lease.ID, lease.Generation)
+		if !ok {
+			return
+		}
+		curEnd = latestEnd
+		if curBlock > curEnd {
+			return
+		}
+
+		startOff, _ := lease.BlockRange(curBlock)
+		_, endOffExclusive := lease.BlockRange(curEnd)
+		endOff := endOffExclusive - 1
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, resolved, nil)
+		if err != nil {
+			c.setFatal(err)
+			return
+		}
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", startOff, endOff))
+		req.Header.Set("Accept-Encoding", "identity")
+		req.Header.Set("User-Agent", "Nexora/0.2")
+		if IsStrongETag(c.pre.ETag) && resolved == c.pre.ResolvedURL {
+			req.Header.Set("If-Range", c.pre.ETag)
+		}
+
+		rt.mu.Lock()
+		client := rt.client
+		rt.mu.Unlock()
+
+		resp, err := client.Do(req)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			rt.aimd.OnTimeout(time.Now())
+			if c.cfg.Monitor != nil {
+				c.cfg.Monitor.ReportFailure(rt.id, err.Error())
+			}
+			continue
+		}
+
+		// Handle IP-bound CDN signed URL 403 by resolving redirects from OriginalURL on this interface.
+		if resp.StatusCode == http.StatusForbidden {
+			_ = resp.Body.Close()
+			if newURL, rErr := ResolveInterfaceURL(ctx, client, c.pre.OriginalURL); rErr == nil && newURL != "" {
+				resolved = newURL
+				rt.setResolvedURL(newURL)
+				continue
+			}
+			rt.aimd.OnThrottle(time.Now(), 2*time.Second)
+			if c.cfg.Monitor != nil {
+				c.cfg.Monitor.ReportFailure(rt.id, "HTTP 403")
+			}
+			return
+		}
+
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
+			ra, _ := scheduler.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+			_ = resp.Body.Close()
+			rt.aimd.OnThrottle(time.Now(), ra)
+			return
+		}
+
+		if resp.StatusCode == http.StatusOK {
+			respETag := strings.TrimSpace(resp.Header.Get("ETag"))
+			_ = resp.Body.Close()
+			if IsStrongETag(c.pre.ETag) && respETag != "" && respETag != c.pre.ETag {
+				c.setFatal(fmt.Errorf("%w: If-Range rejected with ETag %q (expected %q)", ErrEntityMismatch, respETag, c.pre.ETag))
+				return
+			}
+			c.setFatal(fmt.Errorf("server returned HTTP 200 OK instead of 206 Partial Content during ranged transfer"))
+			return
+		}
+
+		if resp.StatusCode != http.StatusPartialContent {
+			_ = resp.Body.Close()
+			rt.aimd.OnTimeout(time.Now())
+			continue
+		}
+
+		crStart, _, crTotal, crErr := ParseContentRange(resp.Header.Get("Content-Range"))
+		if crErr != nil || crStart != startOff {
+			_ = resp.Body.Close()
+			rt.aimd.OnTimeout(time.Now())
+			continue
+		}
+		if err := VerifyEntityMatch(c.pre.TotalSize, c.pre.ETag, c.pre.LastModified, resp, crTotal); err != nil {
+			_ = resp.Body.Close()
+			c.setFatal(err)
+			return
+		}
+
+		lr := scheduler.NewLimitedReader(ctx, resp.Body, rt.bucket, c.globalBucket)
+		streamErr := c.consumeBlocksFromStream(ctx, rt, lease, lr, &curBlock, &curEnd)
+		_ = resp.Body.Close()
+
+		if streamErr == nil {
+			if c.cfg.Monitor != nil {
+				c.cfg.Monitor.ReportSuccess(rt.id)
+			}
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		rt.aimd.OnTimeout(time.Now())
+		if c.cfg.Monitor != nil {
+			c.cfg.Monitor.ReportFailure(rt.id, streamErr.Error())
+		}
+	}
+}
+
+func (c *coordinator) consumeBlocksFromStream(
+	ctx context.Context,
+	rt *ifaceRuntime,
+	lease *scheduler.Lease,
+	r io.Reader,
+	curBlock *int64,
+	curEnd *int64,
+) error {
+	for *curBlock <= *curEnd {
+		latestEnd, ok := c.sched.RefreshLease(lease.ID, lease.Generation)
+		if !ok {
+			return nil
+		}
+		*curEnd = latestEnd
+		if *curBlock > *curEnd {
+			return nil
+		}
+
+		bIdx := *curBlock
+		bStart, bEnd := lease.BlockRange(bIdx)
+		bLen := int(bEnd - bStart)
+
+		buf := c.pool.Get()
+		if cap(buf) < bLen {
+			buf = make([]byte, bLen)
+		}
+		target := buf[:bLen]
+
+		readStart := time.Now()
+		readOff := 0
+		for readOff < bLen {
+			stepEnd := readOff + 64*1024
+			if stepEnd > bLen {
+				stepEnd = bLen
+			}
+			n, err := r.Read(target[readOff:stepEnd])
+			if n > 0 {
+				readOff += n
+				rt.sessionBytes.Add(int64(n))
+				elapsed := time.Since(readStart).Seconds()
+				instBps := 0.0
+				if elapsed > 0 {
+					instBps = float64(readOff) / elapsed
+				}
+				c.sched.RecordProgress(lease.ID, lease.Generation, int64(n), instBps)
+			}
+			if err != nil {
+				if errors.Is(err, io.EOF) && readOff == bLen {
+					break
+				}
+				c.pool.Put(buf)
+				return err
+			}
+		}
+
+		if !c.sched.CompleteBlock(lease.ID, lease.Generation, bIdx, int64(bLen)) {
+			// Lease was stolen or completed first by another duplicate worker.
+			c.pool.Put(buf)
+			return nil
+		}
+
+		if err := c.writer.WriteBlock(ctx, storage.BlockWrite{
+			BlockIndex: bIdx,
+			Offset:     bStart,
+			Data:       target,
+			IfaceID:    rt.id,
+			Release:    func() { c.pool.Put(buf) },
+		}); err != nil {
+			return err
+		}
+
+		*curBlock++
+	}
+	return nil
+}
+
+func (c *coordinator) emitProgress() {
+	if c.cfg.OnProgress == nil {
+		return
+	}
+	snap := c.sched.Stats()
+	elapsed := time.Since(c.startTime).Seconds()
+
+	var sessionTotal int64
+	ifaces := make([]InterfaceProgress, 0, len(snap.Interfaces))
+	for _, st := range snap.Interfaces {
+		c.rtMu.RLock()
+		rt := c.runtimes[st.ID]
+		c.rtMu.RUnlock()
+		var activeW, targetW int
+		var kind, status string
+		if rt != nil {
+			activeW = int(rt.activeCount.Load())
+			targetW = rt.aimd.TargetWorkers()
+			kind = string(rt.spec.Interface.Kind)
+			status = rt.getStatus()
+			sessionTotal += rt.sessionBytes.Load()
+		}
+		ifaces = append(ifaces, InterfaceProgress{
+			ID:              st.ID,
+			Name:            st.Name,
+			Kind:            kind,
+			Metered:         st.Metered,
+			Status:          status,
+			ActiveWorkers:   activeW,
+			TargetWorkers:   targetW,
+			SpeedBps:        st.EWMABps,
+			DownloadedBytes: st.DownloadedBytes,
+			CapBytes:        st.CapBytes,
+			Steals:          st.Steals,
+		})
+	}
+
+	speedBps := 0.0
+	if elapsed > 0 {
+		speedBps = float64(sessionTotal) / elapsed
+	}
+	eta := 0.0
+	if speedBps > 0 && snap.TotalSize > snap.CompletedBytes {
+		eta = float64(snap.TotalSize-snap.CompletedBytes) / speedBps
+	}
+
+	c.cfg.OnProgress(ProgressSnapshot{
+		Filename:        filepath.Base(c.finalPath),
+		FinalPath:       c.finalPath,
+		TotalSize:       snap.TotalSize,
+		DownloadedBytes: snap.CompletedBytes,
+		ResumedBytes:    c.resumedBytes,
+		SessionBytes:    sessionTotal,
+		SpeedBps:        speedBps,
+		ETASeconds:      eta,
+		FrontierOffset:  snap.FrontierOffset,
+		WindowEndOffset: snap.WindowEndOffset,
+		TotalSteals:     snap.TotalSteals,
+		Interfaces:      ifaces,
+	})
+}
+
+func downloadSingleStream(
+	ctx context.Context,
+	cfg Config,
+	pre *PreflightInfo,
+	primaryRT *ifaceRuntime,
+	globalBucket *scheduler.TokenBucket,
+	finalPath, tempPath, dbPath, dlID string,
+	journal *storage.Journal,
+	journalClosed *bool,
+	startTime time.Time,
+) (*Result, error) {
+	_ = os.Remove(storage.NormalizeLongPath(tempPath))
+	_ = journal.SaveDownload(storage.DownloadRecord{
+		ID:            dlID,
+		URL:           cfg.URL,
+		FinalPath:     finalPath,
+		TempPath:      tempPath,
+		ExpectedSize:  pre.TotalSize,
+		BlockSize:     1,
+		ETag:          pre.ETag,
+		LastModified:  pre.LastModified,
+		SupportsRange: false,
+		State:         storage.StateActive,
+	})
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pre.ResolvedURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept-Encoding", "identity")
+	req.Header.Set("User-Agent", "Nexora/0.2")
+
+	resp, err := primaryRT.client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("single-stream GET: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("single-stream GET returned HTTP %d", resp.StatusCode)
+	}
+
+	outFile, err := os.Create(storage.NormalizeLongPath(tempPath))
+	if err != nil {
+		return nil, fmt.Errorf("create temp file: %w", err)
+	}
+	fileClosed := false
+	defer func() {
+		if !fileClosed {
+			_ = outFile.Close()
+		}
+	}()
+
+	lr := scheduler.NewLimitedReader(ctx, resp.Body, primaryRT.bucket, globalBucket)
+	buf := make([]byte, 256*1024)
+	var written int64
+	lastTick := time.Now()
+
+	for {
+		n, rErr := lr.Read(buf)
+		if n > 0 {
+			if _, wErr := outFile.Write(buf[:n]); wErr != nil {
+				return nil, fmt.Errorf("single-stream write: %w", wErr)
+			}
+			written += int64(n)
+			primaryRT.sessionBytes.Add(int64(n))
+
+			if cfg.OnProgress != nil && time.Since(lastTick) >= defaultProgressTick {
+				lastTick = time.Now()
+				elapsed := time.Since(startTime).Seconds()
+				spd := 0.0
+				if elapsed > 0 {
+					spd = float64(written) / elapsed
+				}
+				cfg.OnProgress(ProgressSnapshot{
+					Filename:             filepath.Base(finalPath),
+					FinalPath:            finalPath,
+					TotalSize:            pre.TotalSize,
+					DownloadedBytes:      written,
+					SessionBytes:         written,
+					SpeedBps:             spd,
+					SingleStreamFallback: true,
+					Interfaces: []InterfaceProgress{{
+						ID:              primaryRT.id,
+						Name:            primaryRT.spec.Interface.FriendlyName,
+						Kind:            string(primaryRT.spec.Interface.Kind),
+						Metered:         primaryRT.spec.Interface.LikelyMetered,
+						Status:          "single-stream",
+						ActiveWorkers:   1,
+						TargetWorkers:   1,
+						SpeedBps:        spd,
+						DownloadedBytes: written,
+						CapBytes:        primaryRT.spec.CapBytes,
+					}},
+				})
+			}
+		}
+		if rErr != nil {
+			if errors.Is(rErr, io.EOF) {
+				break
+			}
+			return nil, fmt.Errorf("single-stream read: %w", rErr)
+		}
+	}
+
+	if err := outFile.Sync(); err != nil {
+		return nil, fmt.Errorf("sync single-stream file: %w", err)
+	}
+	if err := outFile.Close(); err != nil {
+		return nil, err
+	}
+	fileClosed = true
+
+	_ = journal.UpdateState(dlID, storage.StateCompleted)
+	_ = journal.Close()
+	*journalClosed = true
+
+	if err := storage.AtomicFinalize(tempPath, finalPath); err != nil {
+		return nil, err
+	}
+	_ = storage.RemoveSidecarFiles(dbPath)
+
+	var sha string
+	if cfg.ComputeSHA256 {
+		sha, err = computeFileSHA256(finalPath)
+		if err != nil {
+			return nil, fmt.Errorf("compute SHA-256: %w", err)
+		}
+	}
+
+	elapsed := time.Since(startTime)
+	avg := 0.0
+	if elapsed.Seconds() > 0 {
+		avg = float64(written) / elapsed.Seconds()
+	}
+
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+
+	return &Result{
+		FinalPath:            finalPath,
+		TotalSize:            written,
+		DownloadedBytes:      written,
+		Elapsed:              elapsed,
+		AverageBps:           avg,
+		SHA256:               sha,
+		SingleStreamFallback: true,
+		PeakHeapAllocBytes:   ms.HeapAlloc,
+		PerInterfaceBytes:    map[string]int64{primaryRT.id: written},
+		PerInterfaceNames:    map[string]string{primaryRT.id: primaryRT.spec.Interface.FriendlyName},
+	}, nil
+}
+
+func buildRuntimes(ctx context.Context, cfg Config) ([]*ifaceRuntime, *ifaceRuntime, error) {
+	var runtimes []*ifaceRuntime
+	var primary *ifaceRuntime
+
+	for _, spec := range cfg.Interfaces {
+		client, err := cfg.ClientFactory(spec.Interface, headerTimeout)
+		if err != nil {
+			continue
+		}
+		rtCtx, rtCancel := context.WithCancel(ctx)
+		rt := &ifaceRuntime{
+			spec:   spec,
+			id:     spec.Interface.StableID(),
+			client: client,
+			aimd:   scheduler.NewAIMDController(cfg.MaxConnsPerIface),
+			bucket: scheduler.NewTokenBucket(spec.RateLimitBytesPerSec),
+			status: "active",
+			ctx:    rtCtx,
+			cancel: rtCancel,
+		}
+		runtimes = append(runtimes, rt)
+		if primary == nil || (!spec.Interface.LikelyMetered && spec.CapBytes == 0 && (primary.spec.Interface.LikelyMetered || primary.spec.CapBytes > 0)) {
+			primary = rt
+		}
+	}
+
+	if len(runtimes) == 0 {
+		return nil, nil, fmt.Errorf("failed to initialize HTTP client on any selected interface")
+	}
+	return runtimes, primary, nil
+}
+
+func closeAllClientIdles(rts []*ifaceRuntime) {
+	for _, rt := range rts {
+		if rt.client != nil {
+			rt.client.CloseIdleConnections()
+		}
+	}
+}
+
+func resolveOutputPath(explicitPath, outputDir, suggestedName string) (string, error) {
+	if explicitPath != "" {
+		return filepath.Abs(explicitPath)
+	}
+	dir := outputDir
+	if dir == "" {
+		dir = "."
+	}
+	return filepath.Abs(filepath.Join(dir, suggestedName))
+}
+
+func canResumeEntity(existing storage.DownloadRecord, pre *PreflightInfo) bool {
+	if existing.ETag != "" && pre.ETag != "" {
+		if existing.ETag == pre.ETag {
+			return true
+		}
+		return existing.LastModified != "" && existing.LastModified == pre.LastModified
+	}
+	if existing.LastModified != "" && pre.LastModified != "" {
+		return existing.LastModified == pre.LastModified
+	}
+	return true
+}
+
+func computeFileSHA256(path string) (string, error) {
+	f, err := os.Open(storage.NormalizeLongPath(path))
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+var _ = sql.ErrNoRows

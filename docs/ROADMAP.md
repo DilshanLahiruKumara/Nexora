@@ -1,0 +1,44 @@
+# Nexora Master 4-Phase Roadmap
+
+## Phase 1 — Headless Go Multi-Interface Engine (CLI) — COMPLETE
+
+### Milestone 1.1: Networking Primitives & Probe (Complete)
+- Repo scaffold, locked stack docs (`AGENT_RULES.md`, `ARCHITECTURE.md`, `ROADMAP.md`).
+- Windows adapter discovery via `GetAdaptersAddresses` (`AF_INET`, `GAA_FLAG_INCLUDE_GATEWAYS`).
+- Virtual/VPN/TUN filter + iPhone/Android USB tether & cellular classification.
+- `IP_UNICAST_IF` (network byte order `htonl`) + `LocalAddr` bound dialer.
+- Per-interface pure-Go Geo-DNS (`PreferGo: true`) + automatic bound DoH fallback (`1.1.1.1/dns-query`, `8.8.8.8/resolve`) + forced HTTP/1.1 client.
+- `GetIfEntry2Ex` 64-bit OS byte-counter verification.
+- `nexora probe` CLI (`--json`, `--all`, `--timeout`), unit tests, and live verification.
+
+### Milestone 1.2: Segmented Engine & Crash-Safe Storage (Complete)
+- Download coordinator with dynamic time-sized leases and generation numbers.
+- AIMD per-host concurrency control (`429` / `Retry-After` compliant).
+- Upper-half tail stealing (never stealing onto metered/capped links).
+- Reservation-based per-interface data caps + read-side token-bucket rate limiters.
+- 256 MiB sliding-window coalescing `.part` disk writer (avoiding NTFS zero-fill stalls).
+- `modernc.org/sqlite` (WAL) + CRC32C journal (`Write → Sync → CRC32C → Commit`).
+- `NotifyIpInterfaceChange` / `NotifyUnicastIpAddressChange` dynamic failover & `nexora download` live CLI progress.
+
+### Milestone 1.3: Chaos Testing & Benchmarks (Complete)
+- Zero-disk synthetic Chaos HTTP Test Server (`internal/testserver` + `nexora testserver`) simulating ignored `Range`, ETag drift, `429` throttling, IP-bound signed redirects, and stalled/dropped connections.
+- 25-cycle crash/torn-write recovery loop, tail-stealing verification, disk-full WAL safety, and 264 MiB sliding-window memory bound verification (< 100 MiB RAM).
+- `nexora bench` multi-NIC & connection-scaling benchmark command with `GetIfEntry2Ex` scorecard.
+
+## Phase 2 — Daily Driver Desktop MVP
+- Background tray daemon + `127.0.0.1` session-authenticated local API.
+- SQLite job queue, scheduler, auto-categorization, expired link refresh, Windows DPAPI credential storage.
+- **Boost Budget**, **Polite Mode**, **Reliability Score & Recipes**.
+- React + TypeScript Web UI (Edge WebView2 app mode) with **Live Per-Interface X-Ray** block map.
+- Manifest V3 Browser Extension (Chrome/Edge/Firefox) over HKCU Native Messaging + ACL-secured Windows Named Pipes.
+
+## Phase 3 — Media, Torrents & Native Packaging (V1)
+- `yt-dlp` extractor-only integration (`-J`/`-g`) feeding Nexora's multi-interface engine.
+- Native HLS/DASH manifest & segment downloading + `FFmpeg` remuxing/conversion.
+- `anacrolix/torrent` bound strictly to user-selected interface with kill-switch.
+- Wails single native `.exe` packaging, reproducible GitHub Actions CI, SHA-256 checksums, SignPath Foundation OSS signing.
+
+## Phase 4 — Pro Ecosystem (V2)
+- Per-download HTTP/SOCKS5 proxy routing.
+- Authenticated Remote Web Dashboard & Telegram Bot control.
+- Linux (`SO_BINDTODEVICE`) and macOS (`IP_BOUND_IF`) `netif`/`dialer` implementations.
