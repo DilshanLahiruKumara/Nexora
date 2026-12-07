@@ -51,6 +51,7 @@ var (
 	procPostQuitMessage   = user32DLL.NewProc("PostQuitMessage")
 	procPostMessageW      = user32DLL.NewProc("PostMessageW")
 	procLoadIconW         = user32DLL.NewProc("LoadIconW")
+	procLoadImageW        = user32DLL.NewProc("LoadImageW")
 	procCreatePopupMenu   = user32DLL.NewProc("CreatePopupMenu")
 	procAppendMenuW       = user32DLL.NewProc("AppendMenuW")
 	procTrackPopupMenu    = user32DLL.NewProc("TrackPopupMenu")
@@ -244,6 +245,24 @@ func appendMenuText(menu uintptr, id uintptr, label string) {
 	_, _, _ = procAppendMenuW.Call(menu, mfString, id, uintptr(unsafe.Pointer(ptr)))
 }
 
+func loadEmbeddedTrayIcon(mod uintptr) uintptr {
+	const (
+		imageIcon     = 1
+		lrDefaultSize = 0x00000040
+		lrShared      = 0x00008000
+	)
+	if mod != 0 {
+		if h, _, _ := procLoadImageW.Call(mod, 1, imageIcon, 0, 0, lrDefaultSize|lrShared); h != 0 {
+			return h
+		}
+		if h, _, _ := procLoadIconW.Call(mod, 1); h != 0 {
+			return h
+		}
+	}
+	h, _, _ := procLoadIconW.Call(0, 32512) // IDI_APPLICATION fallback
+	return h
+}
+
 func (t *TrayController) run(ready chan struct{}) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -254,7 +273,7 @@ func (t *TrayController) run(ready chan struct{}) {
 	className, _ := windows.UTF16PtrFromString("NexoraTrayWindowClass")
 	var mod windows.Handle
 	_ = windows.GetModuleHandleEx(0, nil, &mod)
-	icon, _, _ := procLoadIconW.Call(0, 32512) // IDI_APPLICATION
+	icon := loadEmbeddedTrayIcon(uintptr(mod))
 
 	wc := wndClassExW{
 		cbSize:        uint32(unsafe.Sizeof(wndClassExW{})),

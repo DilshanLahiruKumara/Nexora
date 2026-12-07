@@ -1010,9 +1010,19 @@ func (s *Server) handlePipeMessage(ctx context.Context, msg ipc.Message) ipc.Res
 }
 
 func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
+	isTestBinary := false
+	exePath, exeErr := os.Executable()
+	if exeErr == nil && strings.HasSuffix(strings.ToLower(exePath), ".test.exe") {
+		isTestBinary = true
+	}
+
 	switch r.Method {
 	case http.MethodGet:
-		writeJSON(w, http.StatusOK, s.cfg.Manager.GetSettings())
+		st := s.cfg.Manager.GetSettings()
+		if !isTestBinary {
+			st.RunOnStartup = IsRunOnStartupEnabled()
+		}
+		writeJSON(w, http.StatusOK, st)
 	case http.MethodPut:
 		var st queue.Settings
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&st); err != nil {
@@ -1023,6 +1033,12 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err)
 			return
+		}
+		if !isTestBinary && exeErr == nil {
+			if err := SetRunOnStartup(updated.RunOnStartup, exePath); err != nil {
+				writeError(w, http.StatusInternalServerError, err)
+				return
+			}
 		}
 		writeJSON(w, http.StatusOK, updated)
 	default:
@@ -1108,9 +1124,15 @@ func (s *Server) buildTelemetryFrame(ctx context.Context) ([]byte, error) {
 	ifaceSpeeds := make(map[string]float64)
 	for _, j := range jobs {
 		if j.Status == queue.StatusActive {
-			totalSpeed += j.SpeedBps
-			for _, ip := range j.Interfaces {
-				ifaceSpeeds[ip.Name] += ip.SpeedBps
+			if len(j.Interfaces) > 0 {
+				var jobSum float64
+				for _, ip := range j.Interfaces {
+					ifaceSpeeds[ip.Name] += ip.SpeedBps
+					jobSum += ip.SpeedBps
+				}
+				totalSpeed += jobSum
+			} else {
+				totalSpeed += j.SpeedBps
 			}
 		} else if j.Status == queue.StatusNeedsRefresh {
 			needsRefreshCount++

@@ -49,6 +49,7 @@ type Settings struct {
 	Schedule                TimeWindow                  `json:"schedule"`
 	PostQueueAction         PostQueueAction             `json:"post_queue_action"`
 	AllowPowerActions       bool                        `json:"allow_power_actions"`
+	RunOnStartup            bool                        `json:"run_on_startup"`
 	InterfacePrefs          map[string]InterfacePref    `json:"interface_prefs"`
 }
 
@@ -65,7 +66,7 @@ func DefaultSettings(downloadDir string) Settings {
 		DownloadDir:       downloadDir,
 		MaxConcurrentJobs: 3,
 		AutoCategorize:    true,
-		MaxConnsPerIface:  8,
+		MaxConnsPerIface:  16,
 		Polite: netif.PoliteConfig{
 			Enabled:          false,
 			SpikeThresholdMs: netif.DefaultPoliteSpikeThresholdMs,

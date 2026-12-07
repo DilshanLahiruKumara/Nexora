@@ -8,11 +8,31 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
-// LaunchAppWindow opens url in Microsoft Edge WebView2 App Mode (`--app=`)
-// when Edge is installed, falling back to the default system browser.
+const createNoWindow = 0x08000000
+
+// LaunchAppWindow prefers the native Win32 WebView2 desktop executable
+// (`nexora-gui.exe`) located next to `nexora.exe`, falling back to Edge
+// `--app=` or the default browser when absent.
 func LaunchAppWindow(url string) error {
+	if exe, err := os.Executable(); err == nil {
+		guiExe := filepath.Join(filepath.Dir(exe), "nexora-gui.exe")
+		if info, statErr := os.Stat(guiExe); statErr == nil && !info.IsDir() {
+			cmd := exec.Command(guiExe, "--url", url)
+			cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
+			if startErr := cmd.Start(); startErr == nil {
+				return nil
+			}
+		}
+	}
+	return LaunchBrowserFallback(url)
+}
+
+// LaunchBrowserFallback opens url in Microsoft Edge App Mode (`--app=`) when
+// Edge is installed, falling back to the default system browser.
+func LaunchBrowserFallback(url string) error {
 	for _, candidate := range edgeCandidates() {
 		if _, err := os.Stat(candidate); err == nil {
 			cmd := exec.Command(candidate,
@@ -40,8 +60,8 @@ func edgeCandidates() []string {
 	return paths
 }
 
-// LaunchDetachedDaemon starts a background `nexora daemon` process and returns
-// immediately without attaching console windows.
+// LaunchDetachedDaemon starts a background `nexora daemon` process cleanly
+// without attaching or flashing a console window.
 func LaunchDetachedDaemon(exePath string, args ...string) error {
 	if exePath == "" {
 		p, err := os.Executable()
@@ -51,6 +71,7 @@ func LaunchDetachedDaemon(exePath string, args ...string) error {
 		exePath = p
 	}
 	cmd := exec.Command(exePath, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
 	cmd.Stdout = nil
 	cmd.Stderr = nil
 	cmd.Stdin = nil

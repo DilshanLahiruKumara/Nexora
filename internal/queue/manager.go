@@ -1211,7 +1211,7 @@ func (m *Manager) UpdateSettings(next Settings) (Settings, error) {
 		next.MaxConcurrentJobs = 3
 	}
 	if next.MaxConnsPerIface <= 0 {
-		next.MaxConnsPerIface = 8
+		next.MaxConnsPerIface = 16
 	}
 	if next.DownloadDir == "" {
 		next.DownloadDir = m.GetSettings().DownloadDir

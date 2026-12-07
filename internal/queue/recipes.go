@@ -33,7 +33,7 @@ func BuiltinRecipes() []Recipe {
 			TailThresholdPct: 0.95,
 			MeteredCapBytes:  0,
 			PoliteMode:       false,
-			MaxConnsPerIface: 8,
+			MaxConnsPerIface: 16,
 			AutoCategorize:   true,
 		},
 		{
@@ -68,7 +68,7 @@ func BuiltinRecipes() []Recipe {
 			BudgetMode:       scheduler.BudgetFullAggregate,
 			TailThresholdPct: 0.95,
 			PoliteMode:       false,
-			MaxConnsPerIface: 8,
+			MaxConnsPerIface: 16,
 			ScheduledOnly:    true,
 			ScheduleStart:    "00:00",
 			ScheduleEnd:      "08:00",

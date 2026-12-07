@@ -25,7 +25,7 @@ import (
 )
 
 const (
-	defaultMaxConnsPerIface = 8
+	defaultMaxConnsPerIface = 16
 	defaultProgressTick     = 400 * time.Millisecond
 	headerTimeout           = 15 * time.Second
 	maxChunkAttempts        = 4
@@ -137,6 +137,7 @@ type ifaceRuntime struct {
 	client       *http.Client
 	aimd         *scheduler.AIMDController
 	bucket       *scheduler.TokenBucket
+	speed        *rollingSpeedMeter
 	activeCount  atomic.Int32
 	sessionBytes atomic.Int64
 
@@ -703,8 +704,12 @@ func (c *coordinator) spawnWorkers(ctx context.Context, wg *sync.WaitGroup) {
 			continue
 		}
 		active := int(rt.activeCount.Load())
-		if ewma := ewmaByID[rt.id]; ewma > 0 {
-			rt.aimd.OnSample(now, ewma, active)
+		aggBps := rt.speed.Sample(now, rt.sessionBytes.Load())
+		if aggBps <= 0 {
+			aggBps = ewmaByID[rt.id]
+		}
+		if aggBps > 0 {
+			rt.aimd.OnSample(now, aggBps, active)
 		}
 		if !rt.aimd.CanSpawn(now, active) {
 			continue
@@ -1111,9 +1116,10 @@ func (c *coordinator) emitProgress() {
 		return
 	}
 	snap := c.sched.Stats()
-	elapsed := time.Since(c.startTime).Seconds()
+	now := time.Now()
 
 	var sessionTotal int64
+	var speedBps float64
 	ifaces := make([]InterfaceProgress, 0, len(snap.Interfaces))
 	for _, st := range snap.Interfaces {
 		c.rtMu.RLock()
@@ -1121,13 +1127,17 @@ func (c *coordinator) emitProgress() {
 		c.rtMu.RUnlock()
 		var activeW, targetW int
 		var kind, status string
+		var ifaceSpeed float64
 		if rt != nil {
 			activeW = int(rt.activeCount.Load())
 			targetW = rt.aimd.TargetWorkers()
 			kind = string(rt.spec.Interface.Kind)
 			status = rt.getStatus()
-			sessionTotal += rt.sessionBytes.Load()
+			sb := rt.sessionBytes.Load()
+			sessionTotal += sb
+			ifaceSpeed = rt.speed.Sample(now, sb)
 		}
+		speedBps += ifaceSpeed
 		ifaces = append(ifaces, InterfaceProgress{
 			ID:              st.ID,
 			Name:            st.Name,
@@ -1136,17 +1146,13 @@ func (c *coordinator) emitProgress() {
 			Status:          status,
 			ActiveWorkers:   activeW,
 			TargetWorkers:   targetW,
-			SpeedBps:        st.EWMABps,
+			SpeedBps:        ifaceSpeed,
 			DownloadedBytes: st.DownloadedBytes,
 			CapBytes:        st.CapBytes,
 			Steals:          st.Steals,
 		})
 	}
 
-	speedBps := 0.0
-	if elapsed > 0 {
-		speedBps = float64(sessionTotal) / elapsed
-	}
 	eta := 0.0
 	if speedBps > 0 && snap.TotalSize > snap.CompletedBytes {
 		eta = float64(snap.TotalSize-snap.CompletedBytes) / speedBps
@@ -1250,6 +1256,7 @@ func downloadSingleStream(
 	buf := make([]byte, 256*1024)
 	var written int64
 	lastTick := time.Now()
+	speedMeter := newRollingSpeedMeter(startTime)
 
 	for {
 		n, rErr := lr.Read(buf)
@@ -1261,11 +1268,12 @@ func downloadSingleStream(
 			primaryRT.sessionBytes.Add(int64(n))
 
 			if cfg.OnProgress != nil && time.Since(lastTick) >= defaultProgressTick {
-				lastTick = time.Now()
-				elapsed := time.Since(startTime).Seconds()
-				spd := 0.0
-				if elapsed > 0 {
-					spd = float64(written) / elapsed
+				now := time.Now()
+				lastTick = now
+				spd := speedMeter.Sample(now, written)
+				eta := 0.0
+				if spd > 0 && pre.TotalSize > written {
+					eta = float64(pre.TotalSize-written) / spd
 				}
 				cfg.OnProgress(ProgressSnapshot{
 					Filename:             filepath.Base(finalPath),
@@ -1274,6 +1282,7 @@ func downloadSingleStream(
 					DownloadedBytes:      written,
 					SessionBytes:         written,
 					SpeedBps:             spd,
+					ETASeconds:           eta,
 					SingleStreamFallback: true,
 					Interfaces: []InterfaceProgress{{
 						ID:              primaryRT.id,
@@ -1371,8 +1380,9 @@ func buildRuntimes(ctx context.Context, cfg Config) ([]*ifaceRuntime, *ifaceRunt
 			spec:   spec,
 			id:     spec.Interface.StableID(),
 			client: client,
-			aimd:   scheduler.NewAIMDController(cfg.MaxConnsPerIface),
+			aimd:   scheduler.NewInterfaceAIMDController(cfg.MaxConnsPerIface, spec.Interface.LikelyMetered),
 			bucket: scheduler.NewTokenBucket(spec.RateLimitBytesPerSec),
+			speed:  newRollingSpeedMeter(time.Now()),
 			status: "active",
 			ctx:    rtCtx,
 			cancel: rtCancel,

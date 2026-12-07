@@ -12,6 +12,15 @@ export function formatSpeed(bps: number | undefined | null): string {
   return `${formatBytes(bps)}/s`;
 }
 
+export function formatMbps(bps: number | undefined | null): string {
+  if (!bps || bps <= 0 || !Number.isFinite(bps)) return '0.0 Mbps';
+  const mbps = (bps * 8) / 1_000_000;
+  if (mbps >= 1000) {
+    return `${(mbps / 1000).toFixed(2)} Gbps`;
+  }
+  return `${mbps.toFixed(1)} Mbps`;
+}
+
 export function formatETA(seconds: number | undefined | null): string {
   if (!seconds || seconds <= 0 || !Number.isFinite(seconds)) return '--';
   const s = Math.round(seconds);

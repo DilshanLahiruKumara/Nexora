@@ -311,6 +311,17 @@ export const SettingsRecipesView: React.FC<Props> = ({
                 />
                 Confirm Browser Downloads (Download Info Dialog)
               </label>
+              <label className="inline-flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(draft.run_on_startup)}
+                  onChange={(e) =>
+                    setDraft({ ...draft, run_on_startup: e.target.checked })
+                  }
+                  className="w-4 h-4 accent-cyan-500"
+                />
+                Run Nexora on Windows Startup
+              </label>
               <select
                 value={draft.post_queue_action}
                 onChange={(e) =>

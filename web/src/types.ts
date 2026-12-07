@@ -264,6 +264,7 @@ export interface Settings {
   };
   post_queue_action: 'none' | 'exit_daemon' | 'sleep' | 'shutdown';
   allow_power_actions: boolean;
+  run_on_startup?: boolean;
   interface_prefs: Record<string, InterfacePref>;
 }
 

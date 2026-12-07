@@ -1,5 +1,5 @@
 import React, { useEffect, useRef } from 'react';
-import { formatSpeed, colorForInterface } from '../format';
+import { formatSpeed, formatMbps, colorForInterface } from '../format';
 import { PoliteTelemetry } from '../types';
 
 export interface SpeedPoint {
@@ -77,9 +77,12 @@ export const SpeedGraph: React.FC<Props> = ({ points, ifaceNames, polite }) => {
           <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
             Live Throughput &amp; Polite RTT Telemetry
           </h3>
-          <div className="flex items-baseline gap-3 mt-0.5">
+          <div className="flex flex-wrap items-baseline gap-2.5 mt-0.5">
             <span className="text-2xl font-bold tracking-tight text-slate-900 dark:text-white font-mono">
               {formatSpeed(latest?.totalBps ?? 0)}
+            </span>
+            <span className="px-2 py-0.5 rounded-full text-xs font-mono font-semibold bg-sky-500/10 text-sky-600 dark:text-sky-300 border border-sky-500/25">
+              {formatMbps(latest?.totalBps ?? 0)}
             </span>
             <span className="text-xs text-slate-500 dark:text-slate-400">
               Scale: {formatSpeed(maxSpeed)}

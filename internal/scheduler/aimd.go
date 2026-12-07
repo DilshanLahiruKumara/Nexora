@@ -10,7 +10,10 @@ import (
 
 const (
 	defaultAIMDMaxConns   = 8
-	aimdProbeInterval     = 3 * time.Second
+	highSpeedAIMDMaxConns = 16
+	meteredAIMDMaxConns   = 4
+	highSpeedThresholdBps = 8 * 1024 * 1024 // 8 MiB/s
+	aimdProbeInterval     = 2 * time.Second
 	defaultThrottleWait   = 2 * time.Second
 	maxRetryAfterWait     = 30 * time.Second
 	minAdditiveGrowthRate = 1.05
@@ -20,12 +23,15 @@ const (
 // additive increase on sustained throughput growth and multiplicative decrease
 // on HTTP 429/503 or timeout spikes.
 type AIMDController struct {
-	mu             sync.Mutex
-	maxConns       int
-	targetWorkers  int
-	lastAdjust     time.Time
-	lastThroughput float64
-	backoffUntil   time.Time
+	mu                sync.Mutex
+	maxConns          int
+	highSpeedBoostCap int
+	metered           bool
+	hadError          bool
+	targetWorkers     int
+	lastAdjust        time.Time
+	lastThroughput    float64
+	backoffUntil      time.Time
 }
 
 // NewAIMDController creates an AIMD controller starting at min(2, maxConns).
@@ -41,6 +47,48 @@ func NewAIMDController(maxConns int) *AIMDController {
 		maxConns:      maxConns,
 		targetWorkers: start,
 		lastAdjust:    time.Now(),
+	}
+}
+
+// NewInterfaceAIMDController configures AIMD concurrency per interface link type:
+//   - Unlimited links start moderately (4 workers) and can automatically saturate
+//     fast 200+ Mbps links up to 16 workers when observed throughput exceeds 8 MiB/s
+//     without HTTP 429/timeout errors.
+//   - Metered/slow links stay conservative (2 initial, capped at 4 workers).
+func NewInterfaceAIMDController(maxConns int, metered bool) *AIMDController {
+	if maxConns <= 0 {
+		maxConns = highSpeedAIMDMaxConns
+	}
+
+	if metered {
+		if maxConns > meteredAIMDMaxConns {
+			maxConns = meteredAIMDMaxConns
+		}
+		start := 2
+		if maxConns < start {
+			start = maxConns
+		}
+		return &AIMDController{
+			maxConns:      maxConns,
+			metered:       true,
+			targetWorkers: start,
+			lastAdjust:    time.Now(),
+		}
+	}
+
+	boostCap := 0
+	if maxConns >= defaultAIMDMaxConns && maxConns < highSpeedAIMDMaxConns {
+		boostCap = highSpeedAIMDMaxConns
+	}
+	start := 4
+	if maxConns < start {
+		start = maxConns
+	}
+	return &AIMDController{
+		maxConns:          maxConns,
+		highSpeedBoostCap: boostCap,
+		targetWorkers:     start,
+		lastAdjust:        time.Now(),
 	}
 }
 
@@ -83,6 +131,10 @@ func (a *AIMDController) OnSample(now time.Time, throughputBps float64, activeWo
 		return a.targetWorkers
 	}
 
+	if !a.metered && !a.hadError && throughputBps > highSpeedThresholdBps && a.highSpeedBoostCap > a.maxConns {
+		a.maxConns = a.highSpeedBoostCap
+	}
+
 	if activeWorkers >= a.targetWorkers && a.targetWorkers < a.maxConns {
 		if a.lastThroughput == 0 || throughputBps >= a.lastThroughput*minAdditiveGrowthRate {
 			a.targetWorkers++
@@ -98,6 +150,7 @@ func (a *AIMDController) OnThrottle(now time.Time, retryAfter time.Duration) int
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
+	a.hadError = true
 	a.targetWorkers /= 2
 	if a.targetWorkers < 1 {
 		a.targetWorkers = 1
@@ -124,6 +177,7 @@ func (a *AIMDController) OnTimeout(now time.Time) int {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
+	a.hadError = true
 	next := (a.targetWorkers * 3) / 4
 	if next >= a.targetWorkers && a.targetWorkers > 1 {
 		next = a.targetWorkers - 1

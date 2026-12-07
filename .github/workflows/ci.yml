@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build Embedded Desktop UI
+        working-directory: web
+        shell: pwsh
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build Browser Extension & Verify Policy Compliance
+        working-directory: extensions/browser
+        shell: pwsh
+        run: |
+          npm ci
+          npm run build
+          $hits = Get-ChildItem -Path src, manifests, dist -Recurse -File | Select-String -Pattern "youtube" -CaseSensitive:$false
+          if ($hits) {
+            $hits | Format-Table Path, LineNumber, Line -AutoSize
+            throw "Forbidden policy string found in extension files."
+          }
+
+      - name: Generate Windows Resources (.syso)
+        shell: pwsh
+        run: |
+          go run ./scripts/gen_icon.go
+          go run github.com/tc-hib/go-winres@latest make --in winres/winres.json --out cmd/nexora/rsrc --arch amd64
+          go run github.com/tc-hib/go-winres@latest make --in winres/winres-gui.json --out cmd/nexora-gui/rsrc --arch amd64
+
+      - name: Go Vet & Full Zero-CGO Test Suite
+        shell: pwsh
+        run: |
+          go vet ./...
+          go test -v -count=1 ./...
+
+      - name: Build Stripped CLI & Native GUI Binaries
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path bin | Out-Null
+          go build -trimpath -ldflags="-s -w -X main.version=1.0.0" -o bin/nexora.exe ./cmd/nexora
+          go build -trimpath -ldflags="-H=windowsgui -s -w -X main.version=1.0.0" -o bin/nexora-gui.exe ./cmd/nexora-gui
+          Get-Item bin/nexora.exe, bin/nexora-gui.exe | Select-Object Name, Length

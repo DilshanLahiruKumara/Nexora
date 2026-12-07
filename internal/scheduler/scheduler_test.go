@@ -308,3 +308,51 @@ func TestAIMDAndTokenBucket(t *testing.T) {
 		t.Fatalf("LimitedReader failed: len=%d err=%v", len(out), err)
 	}
 }
+
+func TestAdaptiveAIMDHighSpeedAndMeteredLimits(t *testing.T) {
+	now := time.Now()
+
+	// 1. Unlimited link starting at 4 workers scales cleanly up to 16 workers when
+	// throughput > 8 MiB/s with zero 429/timeout errors.
+	fast := NewInterfaceAIMDController(8, false)
+	if fast.TargetWorkers() != 4 {
+		t.Fatalf("expected initial unlimited workers=4, got %d", fast.TargetWorkers())
+	}
+	bps := 10.0 * 1024 * 1024
+	for i := 0; i < 16; i++ {
+		now = now.Add(3 * time.Second)
+		bps *= 1.08
+		fast.OnSample(now, bps, fast.TargetWorkers())
+	}
+	if fast.TargetWorkers() != 16 {
+		t.Fatalf("expected fast unlimited link to saturate to 16 workers, got %d", fast.TargetWorkers())
+	}
+	if halved := fast.OnThrottle(now, 2*time.Second); halved != 8 {
+		t.Fatalf("expected OnThrottle to halve 16->8, got %d", halved)
+	}
+
+	// 2. Metered link stays conservative: starts at 2 and never exceeds 4 even at >20 MiB/s.
+	metered := NewInterfaceAIMDController(16, true)
+	if metered.TargetWorkers() != 2 {
+		t.Fatalf("expected initial metered workers=2, got %d", metered.TargetWorkers())
+	}
+	mbps := 20.0 * 1024 * 1024
+	for i := 0; i < 10; i++ {
+		now = now.Add(3 * time.Second)
+		mbps *= 1.08
+		metered.OnSample(now, mbps, metered.TargetWorkers())
+	}
+	if metered.TargetWorkers() != 4 {
+		t.Fatalf("expected metered link capped at 4 workers, got %d", metered.TargetWorkers())
+	}
+
+	// 3. Explicit low cap (e.g. Gaming Safe = 4) never scales beyond user limit.
+	gaming := NewInterfaceAIMDController(4, false)
+	if gaming.TargetWorkers() != 4 {
+		t.Fatalf("expected explicit cap=4 initial workers=4, got %d", gaming.TargetWorkers())
+	}
+	now = now.Add(3 * time.Second)
+	if w := gaming.OnSample(now, 25*1024*1024, 4); w != 4 {
+		t.Fatalf("expected explicit cap=4 to stay at 4 workers, got %d", w)
+	}
+}

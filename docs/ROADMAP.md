@@ -36,7 +36,7 @@
   - ACL-secured Windows Named Pipe IPC (`\\.\pipe\nexora-daemon-<sid>`), stdio Native Messaging Host (`nexora --native`), and admin-free `HKCU` registration (`nexora install-native-host` / `uninstall-native-host`).
   - Windows DPAPI credential encryption (`CryptProtectData` / `CryptUnprotectData`), strict secret redaction, and Expired Download Address Refresh with 64 KiB sample-block SHA-256 verification.
 
-## Phase 3 — Media, Torrents & Native Packaging (V1)
+## Phase 3 — Media, Torrents & Native Packaging (V1) — COMPLETE
 - **Milestone 3.1 (Complete):**
   - Optional Chrome TLS fingerprinting (`github.com/refraction-networking/utls`, ALPN forced `http/1.1`) routed strictly over bound `IP_UNICAST_IF` + `LocalAddr` dialers with automatic 403 retry fallback.
   - Extractor-only `yt-dlp` metadata engine (`--dump-single-json`), temporary owner-ACL cookie files, and strict DRM / live-stream rejection (`ErrDRMProtected`, `ErrLiveStreamUnsupported`).
@@ -48,8 +48,10 @@
   - Full IDM backend parity: live per-connection worker telemetry (`WorkerProgress`), live per-job speed cap & completion actions (`Open File`, `Open Folder`, `Shutdown`), multi-queue Sun–Sat day-of-week scheduler with retries & post-queue actions, custom editable category rules, batch IPC (`add_batch_downloads`), and optional `confirm_browser_downloads` confirmation flow.
   - Chrome Web Store compliant MV3 Extension v0.6.0 (`chrome`/`edge`/`firefox`) with Shadow DOM in-page overlays (Floating Video Pill, Batch Link Selection Pill, Top-Right Mini Progress Card) & 3 context menus.
   - Redesigned Desktop UI: expandable IDM-style Categories Tree, 3-tab `JobInspector` (Live Per-Connection Breakdown Table + pulsing X-Ray + live Speed Limiter + On Completion), `DownloadInfoModal`, `TorrentsView` (with Kill-Switch shield), `SchedulerView` (with Sun–Sat day pills), and compact/detailed multi-select bulk actions.
-- **Milestone 3.3 (Next):**
-  - Native Windows GUI window packaging (Wails / WebView2 + custom `.ico`), Inno Setup installer, reproducible GitHub Actions CI/CD release builds, SHA-256 checksums, SignPath Foundation OSS signing.
+- **Milestone 3.3 (Complete):**
+  - Native Windows GUI window executable (`cmd/nexora-gui`, pure-Go `go-webview2`, `-H=windowsgui`, zero console flash, single-instance foreground activation, automatic daemon lifecycle, Edge `--app=` fallback).
+  - Multi-resolution brand icon generator (`scripts/gen_icon.go` -> `assets/nexora.ico` 16/32/48/64/128/256 + extension PNGs), embedded Windows `.syso` Version/Icon/Manifest resources (`PerMonitorV2` DPI awareness, `longPathAware`), and custom tray/taskbar icon loading.
+  - Zero-admin Windows startup toggle (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`), per-user Inno Setup 6 installer (`installer/nexora.iss`, `PrivilegesRequired=lowest`), reproducible release pipeline (`scripts/build-release.ps1` + `SHA256SUMS.txt`), GitHub Actions CI/CD (`.github/workflows/ci.yml`, `release.yml`), and SignPath Foundation signing guide (`docs/SIGNING.md`).
 
 ## Phase 4 — Pro Ecosystem (V2)
 - Per-download HTTP/SOCKS5 proxy routing.
