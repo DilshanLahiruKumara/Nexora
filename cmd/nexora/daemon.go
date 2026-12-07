@@ -15,6 +15,7 @@ import (
 
 	"github.com/nexora-dl/nexora/internal/daemon"
 	"github.com/nexora-dl/nexora/internal/dialer"
+	"github.com/nexora-dl/nexora/internal/ipc"
 	"github.com/nexora-dl/nexora/internal/netif"
 	"github.com/nexora-dl/nexora/internal/queue"
 )
@@ -24,15 +25,17 @@ func runDaemon(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 
 	var (
-		port    int
-		noTray  bool
-		dataDir string
-		openUI  bool
+		port     int
+		noTray   bool
+		dataDir  string
+		pipeName string
+		openUI   bool
 	)
 
 	fs.IntVar(&port, "port", 0, "localhost TCP port (0 = ephemeral free port)")
 	fs.BoolVar(&noTray, "no-tray", false, "disable Windows system tray icon")
 	fs.StringVar(&dataDir, "data-dir", daemon.DefaultDataDir(), "state directory for SQLite queue and daemon.json")
+	fs.StringVar(&pipeName, "pipe", ipc.DefaultPipeName(), "Windows Named Pipe path for browser native messaging")
 	fs.BoolVar(&openUI, "open-ui", false, "launch Desktop UI window on startup")
 
 	if err := fs.Parse(args); err != nil {
@@ -79,12 +82,19 @@ func runDaemon(args []string, stdout, stderr io.Writer) int {
 	}
 	defer mgr.Close()
 
-	srv, err := daemon.NewServer(daemon.Config{
-		Port:    port,
-		DataDir: dataDir,
-		Version: version,
-		Manager: mgr,
-		OnQuit:  sigCancel,
+	var srv *daemon.Server
+	srv, err = daemon.NewServer(daemon.Config{
+		Port:     port,
+		PipeName: pipeName,
+		DataDir:  dataDir,
+		Version:  version,
+		Manager:  mgr,
+		OnOpenUI: func() {
+			if srv != nil {
+				_ = daemon.LaunchAppWindow(srv.UIURL())
+			}
+		},
+		OnQuit: sigCancel,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "error starting daemon server: %v\n", err)

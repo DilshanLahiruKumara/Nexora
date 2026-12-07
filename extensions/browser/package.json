@@ -1,0 +1,16 @@
+{
+  "name": "nexora-browser-extension",
+  "version": "0.5.0",
+  "private": true,
+  "description": "Nexora Download Manager & Media Detector Manifest V3 Extension",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node build.mjs"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.0.291",
+    "esbuild": "^0.24.2",
+    "typescript": "^5.7.3"
+  }
+}

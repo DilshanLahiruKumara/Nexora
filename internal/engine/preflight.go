@@ -19,6 +19,14 @@ import (
 // total size changed mid-transfer.
 var ErrEntityMismatch = errors.New("remote entity identity changed")
 
+// ErrLinkExpired indicates the server returned 401/403/410 because a signed
+// URL or authenticated session expired mid-download.
+var ErrLinkExpired = errors.New("download link expired")
+
+// ErrRefreshIdentityMismatch indicates a refreshed URL does not match the
+// partially downloaded file's size or 64 KiB sample-block SHA-256.
+var ErrRefreshIdentityMismatch = errors.New("refreshed URL does not match existing download")
+
 // PreflightInfo captures server capabilities and file identity metadata.
 type PreflightInfo struct {
 	OriginalURL        string
@@ -35,13 +43,22 @@ type PreflightInfo struct {
 // (falling back to HEAD when needed) to inspect size, range support, filename,
 // and entity validators.
 func Preflight(ctx context.Context, client *http.Client, rawURL string) (*PreflightInfo, error) {
+	return PreflightWithHeaders(ctx, client, rawURL, nil)
+}
+
+// PreflightWithHeaders runs Preflight while sending optional authenticated
+// request headers (never logged).
+func PreflightWithHeaders(ctx context.Context, client *http.Client, rawURL string, headers map[string]string) (*PreflightInfo, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("preflight build request: %w", err)
 	}
+	applyCustomHeaders(req, headers)
 	req.Header.Set("Range", "bytes=0-0")
 	req.Header.Set("Accept-Encoding", "identity")
-	req.Header.Set("User-Agent", "Nexora/0.2")
+	if req.Header.Get("User-Agent") == "" {
+		req.Header.Set("User-Agent", "Nexora/0.2")
+	}
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -86,26 +103,32 @@ func Preflight(ctx context.Context, client *http.Client, rawURL string) (*Prefli
 		return info, nil
 
 	case http.StatusRequestedRangeNotSatisfiable, http.StatusMethodNotAllowed, http.StatusNotImplemented:
-		return preflightHEAD(ctx, client, rawURL)
+		return preflightHEAD(ctx, client, rawURL, headers)
 
 	default:
 		if resp.StatusCode >= 400 {
 			// Some CDNs reject Range on initial redirect; attempt HEAD once.
-			if headInfo, hErr := preflightHEAD(ctx, client, rawURL); hErr == nil {
+			if headInfo, hErr := preflightHEAD(ctx, client, rawURL, headers); hErr == nil {
 				return headInfo, nil
 			}
+		}
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusGone {
+			return nil, fmt.Errorf("%w: preflight HTTP %d", ErrLinkExpired, resp.StatusCode)
 		}
 		return nil, fmt.Errorf("preflight failed with HTTP %d", resp.StatusCode)
 	}
 }
 
-func preflightHEAD(ctx context.Context, client *http.Client, rawURL string) (*PreflightInfo, error) {
+func preflightHEAD(ctx context.Context, client *http.Client, rawURL string, headers map[string]string) (*PreflightInfo, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodHead, rawURL, nil)
 	if err != nil {
 		return nil, err
 	}
+	applyCustomHeaders(req, headers)
 	req.Header.Set("Accept-Encoding", "identity")
-	req.Header.Set("User-Agent", "Nexora/0.2")
+	if req.Header.Get("User-Agent") == "" {
+		req.Header.Set("User-Agent", "Nexora/0.2")
+	}
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -141,13 +164,21 @@ func preflightHEAD(ctx context.Context, client *http.Client, rawURL string) (*Pr
 // ResolveInterfaceURL resolves redirects independently on a specific interface
 // client so IP-bound signed CDN tokens belong to that interface's public IP.
 func ResolveInterfaceURL(ctx context.Context, client *http.Client, originalURL string) (string, error) {
+	return ResolveInterfaceURLWithHeaders(ctx, client, originalURL, nil)
+}
+
+// ResolveInterfaceURLWithHeaders resolves redirects with optional auth headers.
+func ResolveInterfaceURLWithHeaders(ctx context.Context, client *http.Client, originalURL string, headers map[string]string) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, originalURL, nil)
 	if err != nil {
 		return "", err
 	}
+	applyCustomHeaders(req, headers)
 	req.Header.Set("Range", "bytes=0-0")
 	req.Header.Set("Accept-Encoding", "identity")
-	req.Header.Set("User-Agent", "Nexora/0.2")
+	if req.Header.Get("User-Agent") == "" {
+		req.Header.Set("User-Agent", "Nexora/0.2")
+	}
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -156,6 +187,9 @@ func ResolveInterfaceURL(ctx context.Context, client *http.Client, originalURL s
 	_, _ = io.CopyN(io.Discard, resp.Body, 512)
 	_ = resp.Body.Close()
 
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusGone {
+		return "", fmt.Errorf("%w: HTTP %d", ErrLinkExpired, resp.StatusCode)
+	}
 	if resp.StatusCode >= 400 {
 		return "", fmt.Errorf("redirect resolution HTTP %d", resp.StatusCode)
 	}
@@ -163,6 +197,16 @@ func ResolveInterfaceURL(ctx context.Context, client *http.Client, originalURL s
 		return resp.Request.URL.String(), nil
 	}
 	return originalURL, nil
+}
+
+func applyCustomHeaders(req *http.Request, headers map[string]string) {
+	for k, v := range headers {
+		kl := strings.ToLower(strings.TrimSpace(k))
+		if kl == "" || kl == "range" || kl == "accept-encoding" || kl == "if-range" || kl == "host" || kl == "content-length" {
+			continue
+		}
+		req.Header.Set(k, v)
+	}
 }
 
 // ParseContentRange parses an HTTP Content-Range header such as

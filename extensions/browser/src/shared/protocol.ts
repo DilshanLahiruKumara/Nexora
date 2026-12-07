@@ -1,0 +1,58 @@
+export const PROTOCOL_VERSION = 1;
+export const NATIVE_HOST_NAME = 'com.nexora.downloadmanager';
+
+export type MessageType =
+  | 'ping'
+  | 'status'
+  | 'add_download'
+  | 'refresh_job'
+  | 'open_ui'
+  | 'media_detected';
+
+export interface IpcMessage<T = unknown> {
+  version: number;
+  request_id?: string;
+  type: MessageType;
+  payload?: T;
+}
+
+export interface IpcResponse<T = unknown> {
+  version: number;
+  request_id?: string;
+  ok: boolean;
+  error?: string;
+  payload?: T;
+}
+
+export interface StatusPayload {
+  status: string;
+  version: string;
+  active_jobs: number;
+  total_jobs: number;
+  needs_refresh_count: number;
+}
+
+export interface AddDownloadPayload {
+  url: string;
+  filename?: string;
+  source_page_url?: string;
+  content_length?: number;
+  mime_type?: string;
+  headers?: Record<string, string>;
+}
+
+export interface MediaDetectedPayload {
+  url: string;
+  filename?: string;
+  mime_type?: string;
+  content_length?: number;
+  source_page_url?: string;
+  tab_title?: string;
+  headers?: Record<string, string>;
+}
+
+export interface DetectedMediaItem extends MediaDetectedPayload {
+  id: string;
+  tab_id: number;
+  detected_at: number;
+}

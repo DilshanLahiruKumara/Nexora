@@ -1,4 +1,4 @@
-export type JobStatus = 'queued' | 'active' | 'paused' | 'completed' | 'failed' | 'canceled';
+export type JobStatus = 'queued' | 'active' | 'paused' | 'needs_refresh' | 'completed' | 'failed' | 'canceled';
 
 export type BudgetMode = 'primary_only' | 'tail_rescue' | 'full_aggregate';
 
@@ -46,6 +46,8 @@ export interface Job {
   metered_cap_bytes: number;
   max_conns_per_iface: number;
   scheduled_only: boolean;
+  source_page_url?: string;
+  has_auth_headers?: boolean;
   sha256?: string;
   error?: string;
   created_at: number;

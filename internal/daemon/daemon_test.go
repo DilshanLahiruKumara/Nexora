@@ -5,14 +5,20 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"strconv"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/nexora-dl/nexora/internal/dialer"
+	"github.com/nexora-dl/nexora/internal/ipc"
 	"github.com/nexora-dl/nexora/internal/netif"
 	"github.com/nexora-dl/nexora/internal/queue"
 	"github.com/nexora-dl/nexora/internal/testserver"
@@ -67,10 +73,11 @@ func TestDaemonSecurityAndEndToEndWebSocketXRay(t *testing.T) {
 	defer mgr.Close()
 
 	srv, err := NewServer(Config{
-		Port:    0,
-		DataDir: filepath.Join(dir, "data"),
-		Version: "test",
-		Manager: mgr,
+		Port:     0,
+		PipeName: fmt.Sprintf("\\\\.\\pipe\\nexora-daemon-test-xray-%d", time.Now().UnixNano()),
+		DataDir:  filepath.Join(dir, "data"),
+		Version:  "test",
+		Manager:  mgr,
 	})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
@@ -208,5 +215,307 @@ done:
 	}
 	if completedJob.SHA256 != testSrv.ExpectedSHA256() {
 		t.Fatalf("SHA-256 mismatch: got %s want %s", completedJob.SHA256, testSrv.ExpectedSHA256())
+	}
+}
+
+func TestDaemonNamedPipeIPCAndRedactionAndRefresh(t *testing.T) {
+	const totalSize = 6 * 1024 * 1024
+	const seedA uint64 = 0x1122334455667788
+	const seedB uint64 = 0x8877665544332211
+	wantSHA := testserver.ComputeSHA256(seedA, totalSize)
+
+	var expired atomic.Bool
+	var rangeCalls atomic.Int32
+
+	synthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/wrong"):
+			serveDaemonSynthRange(w, r, seedB, totalSize, `"wrong-etag"`)
+			return
+		case strings.HasPrefix(r.URL.Path, "/fresh"):
+			if r.Header.Get("Cookie") != "session=fresh-daemon-cookie" {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			serveDaemonSynthRange(w, r, seedA, totalSize, `"valid-etag"`)
+			return
+		default:
+			if r.Header.Get("Cookie") != "secret-cookie-val" {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			if expired.Load() {
+				http.Error(w, "expired", http.StatusForbidden)
+				return
+			}
+			rangeHdr := r.Header.Get("Range")
+			if rangeHdr == "" || rangeHdr == "bytes=0-0" {
+				serveDaemonSynthRange(w, r, seedA, totalSize, `"valid-etag"`)
+				return
+			}
+			const cutoff = 2 * 1024 * 1024
+			start, end := parseDaemonRangeOffsets(rangeHdr, totalSize)
+			if start >= cutoff || rangeCalls.Add(1) >= 2 {
+				expired.Store(true)
+				http.Error(w, "expired", http.StatusForbidden)
+				return
+			}
+			expired.Store(true)
+			serveDaemonSynthRangeCutoff(w, r, seedA, totalSize, `"valid-etag"`, start, end, cutoff)
+		}
+	}))
+	defer synthSrv.Close()
+
+	dir := t.TempDir()
+	store, err := queue.OpenStore(filepath.Join(dir, "queue.db"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer store.Close()
+
+	fakeIface := netif.Interface{
+		GUID:         "{DAEMON-IPC-IF}",
+		IfIndex:      11,
+		FriendlyName: "TestNIC",
+		Kind:         netif.KindEthernet,
+		LocalIPv4:    net.IPv4(127, 0, 0, 1),
+	}
+
+	mgr, err := queue.NewManager(queue.ManagerOptions{
+		Store:       store,
+		FallbackDir: filepath.Join(dir, "downloads"),
+		ClientFactory: func(_ netif.Interface, _ time.Duration) (*http.Client, error) {
+			return synthSrv.Client(), nil
+		},
+		DiscoverFunc: func() ([]netif.Interface, error) {
+			return []netif.Interface{fakeIface}, nil
+		},
+		ProbeFunc: func(_ context.Context, ifaces []netif.Interface, _ time.Duration) []dialer.ProbeResult {
+			return []dialer.ProbeResult{{Interface: ifaces[0], PublicIP: "203.0.113.22", RTTMs: 6}}
+		},
+		RTTProber: staticProber{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	pipeName := fmt.Sprintf("\\\\.\\pipe\\nexora-daemon-test-ipc-%d", time.Now().UnixNano())
+	srv, err := NewServer(Config{
+		Port:     0,
+		PipeName: pipeName,
+		DataDir:  filepath.Join(dir, "data"),
+		Version:  "test-ipc",
+		Manager:  mgr,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	srv.Start()
+	defer srv.Close()
+
+	// 1. Ping over ACL-secured Named Pipe.
+	ctx := context.Background()
+	pingResp, err := ipc.SendPipeRequest(ctx, pipeName, ipc.Message{
+		Version:   ipc.ProtocolVersion,
+		RequestID: "pipe-ping-1",
+		Type:      ipc.MsgPing,
+	}, 5*time.Second)
+	if err != nil || !pingResp.OK {
+		t.Fatalf("NamedPipe ping failed: resp=%+v err=%v", pingResp, err)
+	}
+
+	// 2. Send media_detected with sensitive Cookie over Named Pipe.
+	mediaPayload, _ := json.Marshal(ipc.MediaDetectedPayload{
+		URL:           synthSrv.URL + "/stream/video.mp4",
+		Filename:      "video.mp4",
+		MimeType:      "video/mp4",
+		ContentLength: totalSize,
+		SourcePageURL: "https://media.example.org/watch",
+		TabTitle:      "Sample Video",
+		Headers:       map[string]string{"Cookie": "media-secret"},
+	})
+	mediaResp, err := ipc.SendPipeRequest(ctx, pipeName, ipc.Message{
+		Version:   ipc.ProtocolVersion,
+		RequestID: "pipe-media-1",
+		Type:      ipc.MsgMediaDetected,
+		Payload:   mediaPayload,
+	}, 5*time.Second)
+	if err != nil || !mediaResp.OK {
+		t.Fatalf("NamedPipe media_detected failed: resp=%+v err=%v", mediaResp, err)
+	}
+
+	// 3. Add download with sensitive Cookie over Named Pipe.
+	addPayload, _ := json.Marshal(ipc.AddDownloadPayload{
+		URL:           synthSrv.URL + "/old/archive.bin",
+		Filename:      "archive.bin",
+		SourcePageURL: "https://dl.example.org/files",
+		Headers:       map[string]string{"Cookie": "secret-cookie-val"},
+	})
+	addResp, err := ipc.SendPipeRequest(ctx, pipeName, ipc.Message{
+		Version:   ipc.ProtocolVersion,
+		RequestID: "pipe-add-1",
+		Type:      ipc.MsgAddDownload,
+		Payload:   addPayload,
+	}, 5*time.Second)
+	if err != nil || !addResp.OK {
+		t.Fatalf("NamedPipe add_download failed: resp=%+v err=%v", addResp, err)
+	}
+	var added struct {
+		JobID    string `json:"job_id"`
+		Filename string `json:"filename"`
+	}
+	if err := json.Unmarshal(addResp.Payload, &added); err != nil {
+		t.Fatalf("unmarshal add_download job: %v", err)
+	}
+	if added.JobID == "" {
+		t.Fatalf("expected non-empty job_id in add_download response, got %s", string(addResp.Payload))
+	}
+
+	// 4. Verify REST /api/v1/jobs and /api/v1/media NEVER leak raw secrets or headers_enc.
+	httpClient := &http.Client{Timeout: 5 * time.Second}
+	checkNoSecrets := func(path string) {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodGet, srv.BaseURL()+path, nil)
+		req.Header.Set("Authorization", "Bearer "+srv.Token())
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		defer resp.Body.Close()
+		rawBytes, _ := io.ReadAll(resp.Body)
+		body := string(rawBytes)
+		for _, forbidden := range []string{"secret-cookie-val", "media-secret", "headers_enc", "HeadersEnc"} {
+			if strings.Contains(body, forbidden) {
+				t.Fatalf("GET %s leaked sensitive field %q in body: %s", path, forbidden, body)
+			}
+		}
+	}
+	checkNoSecrets("/api/v1/jobs")
+	checkNoSecrets("/api/v1/media")
+
+	// 5. Wait for job to hit StatusNeedsRefresh after simulated 403 expiration.
+	deadline := time.Now().Add(8 * time.Second)
+	var needsRefresh bool
+	for time.Now().Before(deadline) {
+		j, ok := mgr.GetJob(added.JobID)
+		if ok && j.Status == queue.StatusNeedsRefresh {
+			needsRefresh = true
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	if !needsRefresh {
+		j, _ := mgr.GetJob(added.JobID)
+		t.Fatalf("expected job to transition to needs_refresh, got %+v", j)
+	}
+
+	// 6. Attempt refresh with wrong-content URL -> must return 409 Conflict.
+	wrongBody, _ := json.Marshal(map[string]any{"url": synthSrv.URL + "/wrong/archive.bin"})
+	reqWrong, _ := http.NewRequest(http.MethodPost, srv.BaseURL()+"/api/v1/jobs/"+added.JobID+"/refresh", bytes.NewReader(wrongBody))
+	reqWrong.Header.Set("Authorization", "Bearer "+srv.Token())
+	reqWrong.Header.Set("Content-Type", "application/json")
+	respWrong, err := httpClient.Do(reqWrong)
+	if err != nil {
+		t.Fatalf("POST wrong refresh: %v", err)
+	}
+	respWrong.Body.Close()
+	if respWrong.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict on mismatched sample SHA-256, got %d", respWrong.StatusCode)
+	}
+
+	// 7. Attempt refresh with valid content + fresh Cookie -> must return 200 OK and complete with verified SHA-256.
+	freshBody, _ := json.Marshal(map[string]any{
+		"url":     synthSrv.URL + "/fresh/archive.bin",
+		"headers": map[string]string{"Cookie": "session=fresh-daemon-cookie"},
+	})
+	reqFresh, _ := http.NewRequest(http.MethodPost, srv.BaseURL()+"/api/v1/jobs/"+added.JobID+"/refresh", bytes.NewReader(freshBody))
+	reqFresh.Header.Set("Authorization", "Bearer "+srv.Token())
+	reqFresh.Header.Set("Content-Type", "application/json")
+	respFresh, err := httpClient.Do(reqFresh)
+	if err != nil {
+		t.Fatalf("POST valid refresh: %v", err)
+	}
+	respFresh.Body.Close()
+	if respFresh.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK on valid refresh, got %d", respFresh.StatusCode)
+	}
+
+	deadline = time.Now().Add(8 * time.Second)
+	var completed queue.Job
+	for time.Now().Before(deadline) {
+		j, ok := mgr.GetJob(added.JobID)
+		if ok && j.Status == queue.StatusCompleted {
+			completed = j
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	if completed.Status != queue.StatusCompleted {
+		j, _ := mgr.GetJob(added.JobID)
+		t.Fatalf("refreshed job did not complete over daemon API: %+v", j)
+	}
+	if completed.SHA256 != wantSHA {
+		t.Fatalf("SHA-256 mismatch after daemon refresh: got %s want %s", completed.SHA256, wantSHA)
+	}
+}
+
+func serveDaemonSynthRange(w http.ResponseWriter, r *http.Request, seed uint64, totalSize int64, etag string) {
+	w.Header().Set("Accept-Ranges", "bytes")
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Last-Modified", "Mon, 07 Dec 2026 00:00:00 GMT")
+
+	rangeHdr := r.Header.Get("Range")
+	if rangeHdr == "" {
+		w.Header().Set("Content-Length", strconv.FormatInt(totalSize, 10))
+		w.WriteHeader(http.StatusOK)
+		buf := make([]byte, totalSize)
+		testserver.FillRange(seed, 0, buf)
+		_, _ = w.Write(buf)
+		return
+	}
+
+	start, end := parseDaemonRangeOffsets(rangeHdr, totalSize)
+	serveDaemonSynthRangeCutoff(w, r, seed, totalSize, etag, start, end, totalSize)
+}
+
+func parseDaemonRangeOffsets(rangeHdr string, totalSize int64) (int64, int64) {
+	spec := strings.TrimPrefix(rangeHdr, "bytes=")
+	parts := strings.SplitN(spec, "-", 2)
+	start, _ := strconv.ParseInt(parts[0], 10, 64)
+	end := totalSize - 1
+	if len(parts) == 2 && parts[1] != "" {
+		if e, err := strconv.ParseInt(parts[1], 10, 64); err == nil && e < end {
+			end = e
+		}
+	}
+	return start, end
+}
+
+func serveDaemonSynthRangeCutoff(w http.ResponseWriter, _ *http.Request, seed uint64, totalSize int64, etag string, start, end, cutoff int64) {
+	length := end - start + 1
+	w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, totalSize))
+	w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
+	w.WriteHeader(http.StatusPartialContent)
+
+	writeLen := length
+	truncated := false
+	if start+writeLen > cutoff {
+		writeLen = cutoff - start
+		if writeLen < 0 {
+			writeLen = 0
+		}
+		truncated = true
+	}
+	if writeLen > 0 {
+		buf := make([]byte, writeLen)
+		testserver.FillRange(seed, start, buf)
+		_, _ = w.Write(buf)
+	}
+	if truncated {
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		panic(http.ErrAbortHandler)
 	}
 }

@@ -43,8 +43,10 @@ type ClientFactory func(iface netif.Interface, timeout time.Duration) (*http.Cli
 
 // Config configures a single download execution.
 type Config struct {
-	URL                string
-	OutputPath         string
+	JobID                string // optional stable journal ID preserved across URL refreshes
+	URL                  string
+	Headers              map[string]string
+	OutputPath           string
 	OutputDir          string
 	Interfaces           []InterfaceSpec
 	GlobalLimitBps       int64
@@ -187,7 +189,7 @@ func Download(ctx context.Context, cfg Config) (*Result, error) {
 	}
 	defer closeAllClientIdles(runtimes)
 
-	pre, err := Preflight(ctx, primaryRT.client, cfg.URL)
+	pre, err := PreflightWithHeaders(ctx, primaryRT.client, cfg.URL, cfg.Headers)
 	if err != nil {
 		return nil, fmt.Errorf("preflight: %w", err)
 	}
@@ -201,7 +203,10 @@ func Download(ctx context.Context, cfg Config) (*Result, error) {
 		return nil, err
 	}
 
-	dlID := storage.DownloadID(cfg.URL, finalPath)
+	dlID := cfg.JobID
+	if dlID == "" {
+		dlID = storage.DownloadID(cfg.URL, finalPath)
+	}
 	tempPath := storage.TempPathFor(finalPath)
 	dbPath := storage.JournalPathFor(finalPath)
 
@@ -302,7 +307,19 @@ func Download(ctx context.Context, cfg Config) (*Result, error) {
 			State:         storage.StateActive,
 		})
 	} else {
-		_ = journal.UpdateState(dlID, storage.StateActive)
+		_ = journal.SaveDownload(storage.DownloadRecord{
+			ID:            dlID,
+			URL:           cfg.URL,
+			FinalPath:     finalPath,
+			TempPath:      tempPath,
+			ExpectedSize:  targetSize,
+			BlockSize:     blockSize,
+			ETag:          pre.ETag,
+			LastModified:  pre.LastModified,
+			SupportsRange: true,
+			State:         storage.StateActive,
+			CreatedAt:     existing.CreatedAt,
+		})
 	}
 
 	partFile, err := os.OpenFile(storage.NormalizeLongPath(tempPath), os.O_CREATE|os.O_RDWR, 0o644)
@@ -751,9 +768,12 @@ func (c *coordinator) runLeaseWorker(ctx context.Context, rt *ifaceRuntime, leas
 			c.setFatal(err)
 			return
 		}
+		applyCustomHeaders(req, c.cfg.Headers)
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", startOff, endOff))
 		req.Header.Set("Accept-Encoding", "identity")
-		req.Header.Set("User-Agent", "Nexora/0.2")
+		if req.Header.Get("User-Agent") == "" {
+			req.Header.Set("User-Agent", "Nexora/0.2")
+		}
 		if IsStrongETag(c.pre.ETag) && resolved == c.pre.ResolvedURL {
 			req.Header.Set("If-Range", c.pre.ETag)
 		}
@@ -774,13 +794,25 @@ func (c *coordinator) runLeaseWorker(ctx context.Context, rt *ifaceRuntime, leas
 			continue
 		}
 
-		// Handle IP-bound CDN signed URL 403 by resolving redirects from OriginalURL on this interface.
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusGone {
+			_ = resp.Body.Close()
+			c.setFatal(fmt.Errorf("%w: HTTP %d", ErrLinkExpired, resp.StatusCode))
+			return
+		}
+
+		// Handle IP-bound CDN signed URL 403 by resolving redirects from OriginalURL on this interface;
+		// if re-resolution also returns 401/403/410 (or already re-resolved), treat link as expired.
 		if resp.StatusCode == http.StatusForbidden {
 			_ = resp.Body.Close()
-			if newURL, rErr := ResolveInterfaceURL(ctx, client, c.pre.OriginalURL); rErr == nil && newURL != "" {
+			newURL, rErr := ResolveInterfaceURLWithHeaders(ctx, client, c.pre.OriginalURL, c.cfg.Headers)
+			if rErr == nil && newURL != "" && newURL != resolved {
 				resolved = newURL
 				rt.setResolvedURL(newURL)
 				continue
+			}
+			if errors.Is(rErr, ErrLinkExpired) || newURL == resolved {
+				c.setFatal(fmt.Errorf("%w: HTTP 403", ErrLinkExpired))
+				return
 			}
 			rt.aimd.OnThrottle(time.Now(), 2*time.Second)
 			if c.cfg.Monitor != nil {
@@ -1013,8 +1045,11 @@ func downloadSingleStream(
 	if err != nil {
 		return nil, err
 	}
+	applyCustomHeaders(req, cfg.Headers)
 	req.Header.Set("Accept-Encoding", "identity")
-	req.Header.Set("User-Agent", "Nexora/0.2")
+	if req.Header.Get("User-Agent") == "" {
+		req.Header.Set("User-Agent", "Nexora/0.2")
+	}
 
 	resp, err := primaryRT.client.Do(req)
 	if err != nil {

@@ -18,8 +18,23 @@ import (
 	"github.com/nexora-dl/nexora/internal/engine"
 	"github.com/nexora-dl/nexora/internal/netif"
 	"github.com/nexora-dl/nexora/internal/scheduler"
+	"github.com/nexora-dl/nexora/internal/security"
 	"github.com/nexora-dl/nexora/internal/storage"
 )
+
+// DetectedMedia represents a redacted media stream candidate reported by the
+// browser extension for Phase 3 media workflows.
+type DetectedMedia struct {
+	ID            string            `json:"id"`
+	URL           string            `json:"url"`
+	Filename      string            `json:"filename,omitempty"`
+	MimeType      string            `json:"mime_type,omitempty"`
+	ContentLength int64             `json:"content_length,omitempty"`
+	SourcePageURL string            `json:"source_page_url,omitempty"`
+	TabTitle      string            `json:"tab_title,omitempty"`
+	Headers       map[string]string `json:"headers,omitempty"` // sensitive keys redacted
+	DetectedAt    int64             `json:"detected_at"`
+}
 
 // AddJobRequest defines parameters for creating a queued download job.
 type AddJobRequest struct {
@@ -34,6 +49,8 @@ type AddJobRequest struct {
 	MaxConnsPerIface int                  `json:"max_conns_per_iface,omitempty"`
 	ScheduledOnly    bool                 `json:"scheduled_only,omitempty"`
 	StartPaused      bool                 `json:"start_paused,omitempty"`
+	SourcePageURL    string               `json:"source_page_url,omitempty"`
+	Headers          map[string]string    `json:"headers,omitempty"`
 	ReliabilityScore int                  `json:"reliability_score,omitempty"`
 	ReliabilityGrade string               `json:"reliability_grade,omitempty"`
 	TotalSize        int64                `json:"total_size,omitempty"`
@@ -89,6 +106,7 @@ type Manager struct {
 	settings     Settings
 	jobs         map[string]*Job
 	runs         map[string]*activeRun
+	media        []DetectedMedia
 	ifaceCache   []InterfaceOverview
 	lastProbeAt  time.Time
 	hadActiveRun bool
@@ -322,9 +340,18 @@ func (m *Manager) executeJob(job *Job, ar *activeRun) {
 		m.polite.UpdateConfig(cfg)
 	}
 
+	var hdrs map[string]string
+	if job.HeadersEnc != "" {
+		if dec, decErr := security.UnprotectHeaders(job.HeadersEnc); decErr == nil {
+			hdrs = dec
+		}
+	}
+
 	var lastPersist time.Time
 	res, err := engine.Download(ar.ctx, engine.Config{
+		JobID:                job.ID,
 		URL:                  job.URL,
+		Headers:              hdrs,
 		OutputPath:           job.FinalPath,
 		Interfaces:           specs,
 		ExternalGlobalBucket: m.globalBucket,
@@ -396,6 +423,22 @@ func (m *Manager) finishJobRun(jobID string, ar *activeRun, res *engine.Result, 
 			}
 		}
 
+	case errors.Is(runErr, engine.ErrLinkExpired):
+		j.Status = StatusNeedsRefresh
+		j.Error = runErr.Error()
+		if off, sha, expSize, dlBytes, ok := captureJobSampleHash(j.ID, j.FinalPath, j.TotalSize); ok {
+			if j.TotalSize <= 0 && expSize > 0 {
+				j.TotalSize = expSize
+			}
+			if dlBytes > j.DownloadedBytes {
+				j.DownloadedBytes = dlBytes
+			}
+			if j.SampleSHA256 == "" {
+				j.SampleOffset = off
+				j.SampleSHA256 = sha
+			}
+		}
+
 	case errors.Is(runErr, context.Canceled):
 		if reason == "cancel" {
 			j.Status = StatusCanceled
@@ -411,6 +454,36 @@ func (m *Manager) finishJobRun(jobID string, ar *activeRun, res *engine.Result, 
 
 	_ = m.store.SaveJob(*j)
 	m.mu.Unlock()
+}
+
+func captureJobSampleHash(dlID, finalPath string, totalSize int64) (int64, string, int64, int64, bool) {
+	if finalPath == "" {
+		return 0, "", 0, 0, false
+	}
+	partPath := storage.TempPathFor(finalPath)
+	dbPath := storage.JournalPathFor(finalPath)
+	j, err := storage.OpenJournal(dbPath)
+	if err != nil {
+		return 0, "", 0, 0, false
+	}
+	if totalSize <= 0 {
+		if rec, rErr := j.LoadDownload(dlID); rErr == nil && rec.ExpectedSize > 0 {
+			totalSize = rec.ExpectedSize
+		}
+	}
+	blocks, bErr := j.LoadCompletedBlocks(dlID)
+	_ = j.Close()
+	if bErr != nil || len(blocks) == 0 || totalSize <= 0 {
+		return 0, "", totalSize, 0, false
+	}
+	var dlBytes int64
+	for _, b := range blocks {
+		dlBytes += b.Length
+	}
+	// Prefer block 0 when available; otherwise use the first verified block.
+	off := blocks[0].Offset
+	sha, ok := engine.ComputePartSampleHash(partPath, totalSize, off)
+	return off, sha, totalSize, dlBytes, ok
 }
 
 func (m *Manager) buildSpecsForJob(job *Job) ([]engine.InterfaceSpec, Settings, *Recipe) {
@@ -562,6 +635,15 @@ func (m *Manager) AddJob(req AddJobRequest) (Job, error) {
 		status = StatusPaused
 	}
 
+	var headersEnc string
+	if len(req.Headers) > 0 {
+		enc, encErr := security.ProtectHeaders(req.Headers)
+		if encErr != nil {
+			return Job{}, fmt.Errorf("encrypt request headers: %w", encErr)
+		}
+		headersEnc = enc
+	}
+
 	now := time.Now().Unix()
 	job := Job{
 		ID:               newJobID(),
@@ -579,6 +661,9 @@ func (m *Manager) AddJob(req AddJobRequest) (Job, error) {
 		MeteredCapBytes:  meteredCap,
 		MaxConnsPerIface: maxConns,
 		ScheduledOnly:    schedOnly,
+		SourcePageURL:    strings.TrimSpace(req.SourcePageURL),
+		HeadersEnc:       headersEnc,
+		HasAuthHeaders:   security.HasAuthHeaders(req.Headers),
 		CreatedAt:        now,
 		UpdatedAt:        now,
 	}
@@ -637,6 +722,144 @@ func (m *Manager) ResumeJob(id string) error {
 
 func (m *Manager) RetryJob(id string) error {
 	return m.ResumeJob(id)
+}
+
+// RefreshJob validates newURL (+ optional fresh headers) against an existing
+// job's expected size and 64 KiB sample-block SHA-256, then updates the URL
+// and re-queues the job for seamless resume from its saved SQLite WAL blocks.
+func (m *Manager) RefreshJob(ctx context.Context, id, newURL string, headers map[string]string) (Job, error) {
+	newURL = strings.TrimSpace(newURL)
+	if newURL == "" {
+		return Job{}, fmt.Errorf("refresh URL is required")
+	}
+
+	m.mu.Lock()
+	j, ok := m.jobs[id]
+	if !ok {
+		m.mu.Unlock()
+		return Job{}, fmt.Errorf("job %q not found", id)
+	}
+	ar := m.runs[id]
+	jobSnap := *j
+	m.mu.Unlock()
+
+	if ar != nil {
+		ar.reason = "pause"
+		ar.cancel()
+		<-ar.done
+		m.mu.Lock()
+		if cur, exists := m.jobs[id]; exists {
+			jobSnap = *cur
+		}
+		m.mu.Unlock()
+	}
+
+	// Ensure sample hash is captured if .nexora.part already has verified blocks.
+	sampleOffset := jobSnap.SampleOffset
+	sampleSHA := jobSnap.SampleSHA256
+	expectedSize := jobSnap.TotalSize
+	if sampleSHA == "" || expectedSize <= 0 {
+		if off, sha, expSize, _, ok := captureJobSampleHash(jobSnap.ID, jobSnap.FinalPath, expectedSize); ok {
+			if sampleSHA == "" {
+				sampleOffset = off
+				sampleSHA = sha
+			}
+			if expectedSize <= 0 && expSize > 0 {
+				expectedSize = expSize
+			}
+		}
+	}
+
+	effectiveHeaders := headers
+	if len(effectiveHeaders) == 0 && jobSnap.HeadersEnc != "" {
+		if dec, decErr := security.UnprotectHeaders(jobSnap.HeadersEnc); decErr == nil {
+			effectiveHeaders = dec
+		}
+	}
+
+	active, err := m.discoverFunc()
+	if err != nil || len(active) == 0 {
+		return Job{}, fmt.Errorf("no active physical IPv4 interface available")
+	}
+	var client *http.Client
+	for _, ifc := range active {
+		c, cErr := m.clientFactory(ifc, 12*time.Second)
+		if cErr == nil {
+			client = c
+			break
+		}
+	}
+	if client == nil {
+		return Job{}, fmt.Errorf("failed to initialize HTTP client for refresh verification")
+	}
+	defer client.CloseIdleConnections()
+
+	pre, err := engine.VerifyRefreshedURL(ctx, client, newURL, effectiveHeaders, expectedSize, sampleOffset, sampleSHA)
+	if err != nil {
+		return Job{}, err
+	}
+
+	var nextHeadersEnc = jobSnap.HeadersEnc
+	hasAuth := jobSnap.HasAuthHeaders
+	if len(headers) > 0 {
+		enc, encErr := security.ProtectHeaders(headers)
+		if encErr != nil {
+			return Job{}, fmt.Errorf("encrypt refreshed headers: %w", encErr)
+		}
+		nextHeadersEnc = enc
+		hasAuth = security.HasAuthHeaders(headers)
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	j, ok = m.jobs[id]
+	if !ok {
+		return Job{}, fmt.Errorf("job %q not found", id)
+	}
+	j.URL = newURL
+	j.HeadersEnc = nextHeadersEnc
+	j.HasAuthHeaders = hasAuth
+	j.SampleOffset = sampleOffset
+	j.SampleSHA256 = sampleSHA
+	if j.TotalSize <= 0 && pre.TotalSize > 0 {
+		j.TotalSize = pre.TotalSize
+	}
+	j.Status = StatusQueued
+	j.Error = ""
+	j.UpdatedAt = time.Now().Unix()
+
+	if err := m.store.SaveJob(*j); err != nil {
+		return Job{}, err
+	}
+	return *j, nil
+}
+
+// RecordDetectedMedia stores a redacted media stream entry from the browser.
+func (m *Manager) RecordDetectedMedia(item DetectedMedia) {
+	item.ID = newJobID()
+	item.Headers = security.RedactHeaders(item.Headers)
+	item.DetectedAt = time.Now().Unix()
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	// Deduplicate by URL, keeping most recent at front (max 50).
+	filtered := make([]DetectedMedia, 0, len(m.media)+1)
+	filtered = append(filtered, item)
+	for _, existing := range m.media {
+		if existing.URL != item.URL && len(filtered) < 50 {
+			filtered = append(filtered, existing)
+		}
+	}
+	m.media = filtered
+}
+
+// ListDetectedMedia returns recent redacted media stream detections.
+func (m *Manager) ListDetectedMedia() []DetectedMedia {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]DetectedMedia, len(m.media))
+	copy(out, m.media)
+	return out
 }
 
 func (m *Manager) CancelJob(id string) error {

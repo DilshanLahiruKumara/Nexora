@@ -16,27 +16,33 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/nexora-dl/nexora/internal/engine"
+	"github.com/nexora-dl/nexora/internal/ipc"
 	"github.com/nexora-dl/nexora/internal/queue"
 )
 
 // Config configures the Nexora background daemon server.
 type Config struct {
-	Port    int
-	DataDir string
-	Version string
-	Manager *queue.Manager
-	Token   string // optional; auto-generated if empty
-	OnQuit  func()
+	Port        int
+	DataDir     string
+	Version     string
+	Manager     *queue.Manager
+	Token       string // optional; auto-generated if empty
+	PipeName    string // optional; defaults to ipc.DefaultPipeName()
+	DisablePipe bool
+	OnOpenUI    func()
+	OnQuit      func()
 }
 
 // Server serves the authenticated REST + WebSocket API and embedded React UI
-// strictly on 127.0.0.1.
+// strictly on 127.0.0.1, plus an owner-ACL Windows Named Pipe for browser IPC.
 type Server struct {
 	cfg      Config
 	token    string
 	port     int
 	listener net.Listener
 	httpSrv  *http.Server
+	pipeSrv  *ipc.PipeServer
 	ui       http.Handler
 
 	upgrader websocket.Upgrader
@@ -119,6 +125,7 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("/api/v1/jobs", s.handleJobs)
 	mux.HandleFunc("/api/v1/recipes/", s.handleRecipeDelete)
 	mux.HandleFunc("/api/v1/recipes", s.handleRecipes)
+	mux.HandleFunc("/api/v1/media", s.handleMedia)
 	mux.HandleFunc("/api/v1/settings", s.handleSettings)
 	mux.HandleFunc("/api/v1/events", s.handleWebSocket)
 	mux.Handle("/", s.ui)
@@ -128,7 +135,26 @@ func NewServer(cfg Config) (*Server, error) {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
+	if !cfg.DisablePipe {
+		pipeSrv, pErr := ipc.StartPipeServer(cfg.PipeName, s.handlePipeMessage)
+		if pErr != nil {
+			_ = ln.Close()
+			RemoveDaemonInfo(cfg.DataDir)
+			cancel()
+			return nil, fmt.Errorf("start named pipe server: %w", pErr)
+		}
+		s.pipeSrv = pipeSrv
+	}
+
 	return s, nil
+}
+
+// PipeName returns the bound Named Pipe name (empty if disabled).
+func (s *Server) PipeName() string {
+	if s.pipeSrv == nil {
+		return ""
+	}
+	return s.pipeSrv.PipeName()
 }
 
 // Port returns the bound 127.0.0.1 TCP port.
@@ -163,9 +189,12 @@ func (s *Server) Start() {
 	go s.broadcastLoop()
 }
 
-// Close gracefully shuts down HTTP/WebSocket listeners and removes daemon.json.
+// Close gracefully shuts down HTTP/WebSocket listeners, Named Pipe, and removes daemon.json.
 func (s *Server) Close() error {
 	s.cancel()
+	if s.pipeSrv != nil {
+		_ = s.pipeSrv.Close()
+	}
 	s.wsMu.Lock()
 	for conn := range s.wsClients {
 		_ = conn.Close()
@@ -355,6 +384,26 @@ func (s *Server) handleJobAction(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, err)
 			return
 		}
+	case action == "refresh" && r.Method == http.MethodPost:
+		var body struct {
+			URL     string            `json:"url"`
+			Headers map[string]string `json:"headers,omitempty"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&body); err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		updated, err := s.cfg.Manager.RefreshJob(r.Context(), id, body.URL, body.Headers)
+		if err != nil {
+			if errors.Is(err, engine.ErrRefreshIdentityMismatch) {
+				writeError(w, http.StatusConflict, err)
+				return
+			}
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, updated)
+		return
 	case action == "priority" && r.Method == http.MethodPut:
 		var body struct {
 			Priority int `json:"priority"`
@@ -413,6 +462,117 @@ func (s *Server) handleRecipeDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"media": s.cfg.Manager.ListDetectedMedia()})
+}
+
+func (s *Server) handlePipeMessage(ctx context.Context, msg ipc.Message) ipc.Response {
+	switch msg.Type {
+	case ipc.MsgPing, ipc.MsgStatus:
+		jobs := s.cfg.Manager.ListJobs()
+		activeCnt := 0
+		refreshCnt := 0
+		for _, j := range jobs {
+			if j.Status == queue.StatusActive {
+				activeCnt++
+			} else if j.Status == queue.StatusNeedsRefresh {
+				refreshCnt++
+			}
+		}
+		return ipc.Response{
+			Version:   ipc.ProtocolVersion,
+			RequestID: msg.RequestID,
+			OK:        true,
+			Payload: ipc.MarshalPayload(ipc.StatusPayload{
+				Status:            "ok",
+				Version:           s.cfg.Version,
+				ActiveJobs:        activeCnt,
+				TotalJobs:         len(jobs),
+				NeedsRefreshCount: refreshCnt,
+			}),
+		}
+
+	case ipc.MsgAddDownload:
+		var p ipc.AddDownloadPayload
+		if err := json.Unmarshal(msg.Payload, &p); err != nil {
+			return ipc.Response{Version: ipc.ProtocolVersion, RequestID: msg.RequestID, OK: false, Error: err.Error()}
+		}
+		job, err := s.cfg.Manager.AddJob(queue.AddJobRequest{
+			URL:           p.URL,
+			Filename:      p.Filename,
+			SourcePageURL: p.SourcePageURL,
+			TotalSize:     p.ContentLength,
+			Headers:       p.Headers,
+		})
+		if err != nil {
+			return ipc.Response{Version: ipc.ProtocolVersion, RequestID: msg.RequestID, OK: false, Error: err.Error()}
+		}
+		return ipc.Response{
+			Version:   ipc.ProtocolVersion,
+			RequestID: msg.RequestID,
+			OK:        true,
+			Payload:   ipc.MarshalPayload(map[string]any{"job_id": job.ID, "filename": job.Filename}),
+		}
+
+	case ipc.MsgRefreshJob:
+		var p ipc.RefreshJobPayload
+		if err := json.Unmarshal(msg.Payload, &p); err != nil {
+			return ipc.Response{Version: ipc.ProtocolVersion, RequestID: msg.RequestID, OK: false, Error: err.Error()}
+		}
+		job, err := s.cfg.Manager.RefreshJob(ctx, p.JobID, p.URL, p.Headers)
+		if err != nil {
+			return ipc.Response{Version: ipc.ProtocolVersion, RequestID: msg.RequestID, OK: false, Error: err.Error()}
+		}
+		return ipc.Response{
+			Version:   ipc.ProtocolVersion,
+			RequestID: msg.RequestID,
+			OK:        true,
+			Payload:   ipc.MarshalPayload(map[string]any{"job_id": job.ID, "status": job.Status}),
+		}
+
+	case ipc.MsgOpenUI:
+		if s.cfg.OnOpenUI != nil {
+			go s.cfg.OnOpenUI()
+		} else {
+			go func() { _ = LaunchAppWindow(s.UIURL()) }()
+		}
+		return ipc.Response{
+			Version:   ipc.ProtocolVersion,
+			RequestID: msg.RequestID,
+			OK:        true,
+			Payload:   ipc.MarshalPayload(map[string]any{"port": s.port}),
+		}
+
+	case ipc.MsgMediaDetected:
+		var p ipc.MediaDetectedPayload
+		if err := json.Unmarshal(msg.Payload, &p); err != nil {
+			return ipc.Response{Version: ipc.ProtocolVersion, RequestID: msg.RequestID, OK: false, Error: err.Error()}
+		}
+		s.cfg.Manager.RecordDetectedMedia(queue.DetectedMedia{
+			URL:           p.URL,
+			Filename:      p.Filename,
+			MimeType:      p.MimeType,
+			ContentLength: p.ContentLength,
+			SourcePageURL: p.SourcePageURL,
+			TabTitle:      p.TabTitle,
+			Headers:       p.Headers,
+		})
+		return ipc.Response{Version: ipc.ProtocolVersion, RequestID: msg.RequestID, OK: true}
+
+	default:
+		return ipc.Response{
+			Version:   ipc.ProtocolVersion,
+			RequestID: msg.RequestID,
+			OK:        false,
+			Error:     fmt.Sprintf("unknown message type %q", msg.Type),
+		}
+	}
 }
 
 func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
@@ -510,6 +670,7 @@ func (s *Server) buildTelemetryFrame(ctx context.Context) ([]byte, error) {
 	settings := s.cfg.Manager.GetSettings()
 
 	var totalSpeed float64
+	needsRefreshCount := 0
 	ifaceSpeeds := make(map[string]float64)
 	for _, j := range jobs {
 		if j.Status == queue.StatusActive {
@@ -517,18 +678,22 @@ func (s *Server) buildTelemetryFrame(ctx context.Context) ([]byte, error) {
 			for _, ip := range j.Interfaces {
 				ifaceSpeeds[ip.Name] += ip.SpeedBps
 			}
+		} else if j.Status == queue.StatusNeedsRefresh {
+			needsRefreshCount++
 		}
 	}
 
 	return json.Marshal(map[string]any{
-		"type":             "telemetry",
-		"timestamp":        time.Now().UnixMilli(),
-		"jobs":             jobs,
-		"interfaces":       ifaces,
-		"polite":           polite,
-		"settings":         settings,
-		"total_speed_bps":  totalSpeed,
-		"interface_speeds": ifaceSpeeds,
+		"type":                "telemetry",
+		"timestamp":           time.Now().UnixMilli(),
+		"jobs":                jobs,
+		"interfaces":          ifaces,
+		"polite":              polite,
+		"settings":            settings,
+		"total_speed_bps":     totalSpeed,
+		"interface_speeds":    ifaceSpeeds,
+		"needs_refresh_count": needsRefreshCount,
+		"media":               s.cfg.Manager.ListDetectedMedia(),
 	})
 }
 

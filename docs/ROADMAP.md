@@ -25,15 +25,16 @@
 - 25-cycle crash/torn-write recovery loop, tail-stealing verification, disk-full WAL safety, and 264 MiB sliding-window memory bound verification (< 100 MiB RAM).
 - `nexora bench` multi-NIC & connection-scaling benchmark command with `GetIfEntry2Ex` scorecard.
 
-## Phase 2 — Daily Driver Desktop MVP
+## Phase 2 — Daily Driver Desktop MVP — COMPLETE
 - **Milestone 2.1 (Complete):**
   - Background tray daemon (`nexora daemon`, pure-Go Windows `Shell_NotifyIconW`) + `nexora ui` (Edge WebView2 App Window).
   - `127.0.0.1` session-authenticated REST & WebSocket API (`daemon.json` owner-only Windows DACL, `Origin`/`Host` + Bearer validation).
   - Persistent SQLite WAL job queue, time-window scheduler, auto-categorization, post-queue power hook.
   - **Boost Budget**, **Polite Mode**, **Reliability Score & Recipes**, and embedded **React + TypeScript + Tailwind UI** with **Live Per-Interface X-Ray** block map & multi-line speed graph.
-- **Milestone 2.2 (Next):**
-  - Manifest V3 Browser Extension (Chrome/Edge/Firefox) over HKCU Native Messaging + ACL-secured Windows Named Pipes.
-  - Windows DPAPI credential storage & Expired Link Refresh.
+- **Milestone 2.2 (Complete):**
+  - Chrome Web Store compliant Manifest V3 Browser Extension (`extensions/browser/` building `dist/chrome`, `dist/edge`, `dist/firefox`) with smart download interception, authenticated cookie/header transfer, and passive HTML5 media stream detector.
+  - ACL-secured Windows Named Pipe IPC (`\\.\pipe\nexora-daemon-<sid>`), stdio Native Messaging Host (`nexora --native`), and admin-free `HKCU` registration (`nexora install-native-host` / `uninstall-native-host`).
+  - Windows DPAPI credential encryption (`CryptProtectData` / `CryptUnprotectData`), strict secret redaction, and Expired Download Address Refresh with 64 KiB sample-block SHA-256 verification.
 
 ## Phase 3 — Media, Torrents & Native Packaging (V1)
 - `yt-dlp` extractor-only integration (`-J`/`-g`) feeding Nexora's multi-interface engine.

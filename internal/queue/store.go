@@ -17,12 +17,13 @@ import (
 type JobStatus string
 
 const (
-	StatusQueued    JobStatus = "queued"
-	StatusActive    JobStatus = "active"
-	StatusPaused    JobStatus = "paused"
-	StatusCompleted JobStatus = "completed"
-	StatusFailed    JobStatus = "failed"
-	StatusCanceled  JobStatus = "canceled"
+	StatusQueued       JobStatus = "queued"
+	StatusActive       JobStatus = "active"
+	StatusPaused       JobStatus = "paused"
+	StatusNeedsRefresh JobStatus = "needs_refresh"
+	StatusCompleted    JobStatus = "completed"
+	StatusFailed       JobStatus = "failed"
+	StatusCanceled     JobStatus = "canceled"
 )
 
 // InterfacePref persists user-configured per-interface caps, speed limits, and
@@ -109,6 +110,11 @@ type Job struct {
 	MeteredCapBytes  int64                      `json:"metered_cap_bytes"`
 	MaxConnsPerIface int                        `json:"max_conns_per_iface"`
 	ScheduledOnly    bool                       `json:"scheduled_only"`
+	SourcePageURL    string                     `json:"source_page_url,omitempty"`
+	HeadersEnc       string                     `json:"-"` // DPAPI-encrypted; NEVER exposed in REST/WS/UI
+	HasAuthHeaders   bool                       `json:"has_auth_headers"`
+	SampleOffset     int64                      `json:"sample_offset,omitempty"`
+	SampleSHA256     string                     `json:"sample_sha256,omitempty"`
 	SHA256           string                     `json:"sha256,omitempty"`
 	Error            string                     `json:"error,omitempty"`
 	CreatedAt        int64                      `json:"created_at"`
@@ -170,6 +176,11 @@ CREATE TABLE IF NOT EXISTS jobs (
 	metered_cap_bytes INTEGER NOT NULL DEFAULT 0,
 	max_conns         INTEGER NOT NULL DEFAULT 8,
 	scheduled_only    INTEGER NOT NULL DEFAULT 0,
+	source_page_url   TEXT NOT NULL DEFAULT '',
+	headers_enc       TEXT NOT NULL DEFAULT '',
+	has_auth_headers  INTEGER NOT NULL DEFAULT 0,
+	sample_offset     INTEGER NOT NULL DEFAULT 0,
+	sample_sha256     TEXT NOT NULL DEFAULT '',
 	sha256            TEXT NOT NULL DEFAULT '',
 	error             TEXT NOT NULL DEFAULT '',
 	created_at        INTEGER NOT NULL,
@@ -197,11 +208,52 @@ CREATE TABLE IF NOT EXISTS settings (
 	}
 
 	s := &Store{db: db, dbPath: dbPath}
+	if err := s.ensureJobColumns(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	if err := s.seedBuiltinRecipes(); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
 	return s, nil
+}
+
+func (s *Store) ensureJobColumns() error {
+	existing := make(map[string]bool)
+	rows, err := s.db.Query(`PRAGMA table_info(jobs);`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, typ string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err == nil {
+			existing[name] = true
+		}
+	}
+
+	migrations := []struct {
+		col string
+		ddl string
+	}{
+		{"source_page_url", `ALTER TABLE jobs ADD COLUMN source_page_url TEXT NOT NULL DEFAULT '';`},
+		{"headers_enc", `ALTER TABLE jobs ADD COLUMN headers_enc TEXT NOT NULL DEFAULT '';`},
+		{"has_auth_headers", `ALTER TABLE jobs ADD COLUMN has_auth_headers INTEGER NOT NULL DEFAULT 0;`},
+		{"sample_offset", `ALTER TABLE jobs ADD COLUMN sample_offset INTEGER NOT NULL DEFAULT 0;`},
+		{"sample_sha256", `ALTER TABLE jobs ADD COLUMN sample_sha256 TEXT NOT NULL DEFAULT '';`},
+	}
+	for _, m := range migrations {
+		if !existing[m.col] {
+			if _, err := s.db.Exec(m.ddl); err != nil {
+				return fmt.Errorf("migrate jobs.%s: %w", m.col, err)
+			}
+		}
+	}
+	return nil
 }
 
 func (s *Store) Close() error {
@@ -245,9 +297,10 @@ INSERT INTO jobs (
 	id, url, filename, final_path, category, recipe_id, status, priority,
 	total_size, downloaded_bytes, resumed_bytes, speed_bps, eta_seconds,
 	total_steals, single_stream, reliability_score, reliability_grade,
-	budget_mode, metered_cap_bytes, max_conns, scheduled_only, sha256,
-	error, created_at, updated_at, completed_at, ifaces_json, xray_json
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	budget_mode, metered_cap_bytes, max_conns, scheduled_only,
+	source_page_url, headers_enc, has_auth_headers, sample_offset, sample_sha256,
+	sha256, error, created_at, updated_at, completed_at, ifaces_json, xray_json
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
 	url = excluded.url,
 	filename = excluded.filename,
@@ -269,6 +322,11 @@ ON CONFLICT(id) DO UPDATE SET
 	metered_cap_bytes = excluded.metered_cap_bytes,
 	max_conns = excluded.max_conns,
 	scheduled_only = excluded.scheduled_only,
+	source_page_url = excluded.source_page_url,
+	headers_enc = excluded.headers_enc,
+	has_auth_headers = excluded.has_auth_headers,
+	sample_offset = excluded.sample_offset,
+	sample_sha256 = excluded.sample_sha256,
 	sha256 = excluded.sha256,
 	error = excluded.error,
 	updated_at = excluded.updated_at,
@@ -279,8 +337,9 @@ ON CONFLICT(id) DO UPDATE SET
 		j.ID, j.URL, j.Filename, j.FinalPath, j.Category, j.RecipeID, string(j.Status), j.Priority,
 		j.TotalSize, j.DownloadedBytes, j.ResumedBytes, j.SpeedBps, j.ETASeconds,
 		j.TotalSteals, boolToInt(j.SingleStream), j.ReliabilityScore, j.ReliabilityGrade,
-		string(j.BudgetMode), j.MeteredCapBytes, j.MaxConnsPerIface, boolToInt(j.ScheduledOnly), j.SHA256,
-		j.Error, j.CreatedAt, j.UpdatedAt, j.CompletedAt, string(ifacesJSON), string(xrayJSON),
+		string(j.BudgetMode), j.MeteredCapBytes, j.MaxConnsPerIface, boolToInt(j.ScheduledOnly),
+		j.SourcePageURL, j.HeadersEnc, boolToInt(j.HasAuthHeaders), j.SampleOffset, j.SampleSHA256,
+		j.SHA256, j.Error, j.CreatedAt, j.UpdatedAt, j.CompletedAt, string(ifacesJSON), string(xrayJSON),
 	)
 	return err
 }
@@ -290,8 +349,9 @@ func (s *Store) LoadJobs() ([]Job, error) {
 SELECT id, url, filename, final_path, category, recipe_id, status, priority,
        total_size, downloaded_bytes, resumed_bytes, speed_bps, eta_seconds,
        total_steals, single_stream, reliability_score, reliability_grade,
-       budget_mode, metered_cap_bytes, max_conns, scheduled_only, sha256,
-       error, created_at, updated_at, completed_at, ifaces_json, xray_json
+       budget_mode, metered_cap_bytes, max_conns, scheduled_only,
+       source_page_url, headers_enc, has_auth_headers, sample_offset, sample_sha256,
+       sha256, error, created_at, updated_at, completed_at, ifaces_json, xray_json
 FROM jobs
 ORDER BY priority DESC, created_at ASC;`)
 	if err != nil {
@@ -303,13 +363,14 @@ ORDER BY priority DESC, created_at ASC;`)
 	for rows.Next() {
 		var j Job
 		var statusStr, budgetStr, ifacesJSON, xrayJSON string
-		var singleStream, schedOnly int
+		var singleStream, schedOnly, hasAuth int
 		if err := rows.Scan(
 			&j.ID, &j.URL, &j.Filename, &j.FinalPath, &j.Category, &j.RecipeID, &statusStr, &j.Priority,
 			&j.TotalSize, &j.DownloadedBytes, &j.ResumedBytes, &j.SpeedBps, &j.ETASeconds,
 			&j.TotalSteals, &singleStream, &j.ReliabilityScore, &j.ReliabilityGrade,
-			&budgetStr, &j.MeteredCapBytes, &j.MaxConnsPerIface, &schedOnly, &j.SHA256,
-			&j.Error, &j.CreatedAt, &j.UpdatedAt, &j.CompletedAt, &ifacesJSON, &xrayJSON,
+			&budgetStr, &j.MeteredCapBytes, &j.MaxConnsPerIface, &schedOnly,
+			&j.SourcePageURL, &j.HeadersEnc, &hasAuth, &j.SampleOffset, &j.SampleSHA256,
+			&j.SHA256, &j.Error, &j.CreatedAt, &j.UpdatedAt, &j.CompletedAt, &ifacesJSON, &xrayJSON,
 		); err != nil {
 			return nil, err
 		}
@@ -317,6 +378,7 @@ ORDER BY priority DESC, created_at ASC;`)
 		j.BudgetMode = scheduler.BudgetMode(budgetStr)
 		j.SingleStream = singleStream != 0
 		j.ScheduledOnly = schedOnly != 0
+		j.HasAuthHeaders = hasAuth != 0
 		_ = json.Unmarshal([]byte(ifacesJSON), &j.Interfaces)
 		_ = json.Unmarshal([]byte(xrayJSON), &j.BlockMap)
 		out = append(out, j)

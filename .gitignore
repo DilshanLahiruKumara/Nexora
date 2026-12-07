@@ -15,8 +15,10 @@ coverage.out
 *.db-wal
 *.db-shm
 
-# Web UI dependencies (built bundle in internal/daemon/webui is embedded)
+# Web UI & Browser Extension dependencies/builds
 web/node_modules/
+extensions/browser/node_modules/
+extensions/browser/dist/
 
 # OS / IDE metadata
 .DS_Store

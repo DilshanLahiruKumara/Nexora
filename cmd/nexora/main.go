@@ -17,7 +17,7 @@ import (
 	"github.com/nexora-dl/nexora/internal/netif"
 )
 
-const version = "0.4.0-milestone2.1"
+const version = "0.5.0-phase2-complete"
 
 type probeReport struct {
 	Version  string              `json:"version"`
@@ -49,6 +49,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runDaemon(args[1:], stdout, stderr)
 	case "ui":
 		return runUI(args[1:], stdout, stderr)
+	case "--native", "native-host":
+		return runNativeHost(args[1:], os.Stdin, stdout, stderr)
+	case "install-native-host":
+		return runInstallNativeHost(args[1:], stdout, stderr)
+	case "uninstall-native-host":
+		return runUninstallNativeHost(args[1:], stdout, stderr)
 	case "version", "--version", "-v":
 		fmt.Fprintf(stdout, "nexora %s\n", version)
 		return 0
@@ -69,14 +75,17 @@ Usage:
   nexora <command> [flags]
 
 Commands:
-  ui          Start background daemon (if needed) and open the Nexora Desktop UI
-  daemon      Run authenticated localhost background daemon & system tray
-  probe       Discover active physical IPv4 interfaces and verify bound egress
-  download    Download a URL across active interfaces with crash-safe resume
-  bench       Benchmark single/multi-interface throughput & aggregation efficiency
-  testserver  Run a local zero-disk synthetic HTTP Range & Chaos test server
-  version     Print version information
-  help        Show this help message
+  ui                     Start background daemon (if needed) and open the Nexora Desktop UI
+  daemon                 Run authenticated localhost background daemon & system tray
+  install-native-host    Register HKCU Native Messaging Host for Chrome/Edge/Firefox
+  uninstall-native-host  Remove HKCU Native Messaging Host registration & wrapper
+  native-host (--native) Run stdio-to-Named-Pipe Native Messaging host (used by browsers)
+  probe                  Discover active physical IPv4 interfaces and verify bound egress
+  download               Download a URL across active interfaces with crash-safe resume
+  bench                  Benchmark single/multi-interface throughput & aggregation efficiency
+  testserver             Run a local zero-disk synthetic HTTP Range & Chaos test server
+  version                Print version information
+  help                   Show this help message
 
 Probe Flags:
   --all              Also display filtered/ignored virtual, VPN, and down adapters

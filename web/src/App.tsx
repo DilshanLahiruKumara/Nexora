@@ -15,6 +15,7 @@ import {
   ChevronUp,
   Zap,
   ShieldCheck,
+  RefreshCw,
 } from 'lucide-react';
 import { api, bootstrapSessionToken, connectTelemetryWS } from './api';
 import { formatBytes, formatETA, formatSpeed } from './format';
@@ -29,6 +30,7 @@ import {
 import { SpeedGraph, SpeedPoint } from './components/SpeedGraph';
 import { XRayBlockMap } from './components/XRayBlockMap';
 import { AddDownloadModal } from './components/AddDownloadModal';
+import { RefreshAddressModal } from './components/RefreshAddressModal';
 import { InterfacesView } from './components/InterfacesView';
 import { SettingsRecipesView } from './components/SettingsRecipesView';
 
@@ -51,6 +53,7 @@ export const App: React.FC = () => {
 
   const [expandedJobId, setExpandedJobId] = useState<string | null>(null);
   const [addOpen, setAddOpen] = useState(false);
+  const [refreshJob, setRefreshJob] = useState<Job | null>(null);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark);
@@ -139,7 +142,7 @@ export const App: React.FC = () => {
     return jobs.filter((j) => {
       if (filter !== 'all') {
         if (filter === 'failed') {
-          if (j.status !== 'failed' && j.status !== 'canceled') return false;
+          if (j.status !== 'failed' && j.status !== 'canceled' && j.status !== 'needs_refresh') return false;
         } else if (j.status !== filter) {
           return false;
         }
@@ -163,6 +166,7 @@ export const App: React.FC = () => {
       active: 'bg-cyan-500/15 text-cyan-400 border-cyan-500/30',
       queued: 'bg-sky-500/15 text-sky-400 border-sky-500/30',
       paused: 'bg-amber-500/15 text-amber-400 border-amber-500/30',
+      needs_refresh: 'bg-amber-500/20 text-amber-300 border-amber-500/40',
       completed: 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30',
       failed: 'bg-rose-500/15 text-rose-400 border-rose-500/30',
       canceled: 'bg-slate-500/15 text-slate-400 border-slate-500/30',
@@ -339,8 +343,8 @@ export const App: React.FC = () => {
                           <div className="min-w-0 flex-1">
                             <div className="flex flex-wrap items-center gap-2">
                               <span className="font-semibold text-sm truncate">{job.filename}</span>
-                              <span className={`text-[11px] px-2 py-0.5 rounded-full border capitalize ${statusBadge(job.status)}`}>
-                                {job.status}
+                              <span className={`text-[11px] px-2 py-0.5 rounded-full border ${job.status === 'needs_refresh' ? '' : 'capitalize'} ${statusBadge(job.status)}`}>
+                                {job.status === 'needs_refresh' ? 'Link Expired — Refresh Address' : job.status}
                               </span>
                               <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-300">
                                 {job.category}
@@ -378,6 +382,17 @@ export const App: React.FC = () => {
                                 className="p-2 rounded-xl hover:bg-slate-200 dark:hover:bg-slate-800 text-emerald-400"
                               >
                                 <Play className="w-4 h-4" />
+                              </button>
+                            )}
+                            {job.status === 'needs_refresh' && (
+                              <button
+                                type="button"
+                                onClick={() => setRefreshJob(job)}
+                                title="Refresh Expired Address"
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 text-xs font-medium"
+                              >
+                                <RefreshCw className="w-3.5 h-3.5" />
+                                Refresh Address
                               </button>
                             )}
                             {job.status === 'failed' && (
@@ -419,6 +434,8 @@ export const App: React.FC = () => {
                               className={`h-full transition-all duration-300 ${
                                 job.status === 'completed'
                                   ? 'bg-emerald-500'
+                                  : job.status === 'needs_refresh'
+                                  ? 'bg-amber-500'
                                   : job.status === 'failed'
                                   ? 'bg-rose-500'
                                   : 'bg-gradient-to-r from-cyan-500 to-blue-500'
@@ -482,6 +499,15 @@ export const App: React.FC = () => {
         defaultDir={settings?.download_dir || ''}
         onClose={() => setAddOpen(false)}
         onAdded={loadInitial}
+      />
+
+      <RefreshAddressModal
+        job={refreshJob}
+        onClose={() => setRefreshJob(null)}
+        onRefreshed={() => {
+          setRefreshJob(null);
+          loadInitial();
+        }}
       />
     </div>
   );

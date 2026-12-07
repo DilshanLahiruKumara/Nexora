@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Nexora Download Manager</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div class="container">
+      <header class="header">
+        <div class="brand">
+          <img src="icons/icon-48.png" alt="Nexora" class="logo" />
+          <div>
+            <div class="title">Nexora</div>
+            <div class="subtitle">Multi-Net Download Manager</div>
+          </div>
+        </div>
+        <span id="status-pill" class="pill pill-checking">Checking...</span>
+      </header>
+
+      <section id="status-error" class="alert hidden"></section>
+
+      <section class="card row-between">
+        <div>
+          <div class="label">Auto-Intercept Downloads</div>
+          <div class="hint">Hand off browser downloads (&ge; 1 MiB &amp; archives) to Nexora</div>
+        </div>
+        <label class="switch">
+          <input id="toggle-intercept" type="checkbox" checked />
+          <span class="slider"></span>
+        </label>
+      </section>
+
+      <section class="card stats-grid">
+        <div class="stat">
+          <div class="stat-val" id="stat-active">0</div>
+          <div class="stat-label">Active Jobs</div>
+        </div>
+        <div class="stat">
+          <div class="stat-val" id="stat-total">0</div>
+          <div class="stat-label">Total Jobs</div>
+        </div>
+        <div class="stat">
+          <div class="stat-val" id="stat-refresh">0</div>
+          <div class="stat-label">Needs Refresh</div>
+        </div>
+      </section>
+
+      <section class="media-section">
+        <div class="section-header">
+          <span>Detected Tab Media</span>
+          <span id="media-count" class="badge">0</span>
+        </div>
+        <div id="media-list" class="media-list">
+          <div class="empty">No HTML5 media streams detected on this tab yet.</div>
+        </div>
+      </section>
+
+      <footer class="footer">
+        <button id="btn-open-ui" class="btn-primary">Open Nexora Desktop UI</button>
+      </footer>
+    </div>
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>

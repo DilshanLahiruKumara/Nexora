@@ -61,6 +61,11 @@ export const api = {
     }),
   jobAction: (id: string, action: 'pause' | 'resume' | 'retry' | 'cancel') =>
     apiFetch<Job>(`/api/v1/jobs/${encodeURIComponent(id)}/${action}`, { method: 'POST' }),
+  refreshJob: (id: string, url: string) =>
+    apiFetch<Job>(`/api/v1/jobs/${encodeURIComponent(id)}/refresh`, {
+      method: 'POST',
+      body: JSON.stringify({ url }),
+    }),
   deleteJob: (id: string, deleteFile: boolean) =>
     apiFetch<{ ok: boolean }>(`/api/v1/jobs/${encodeURIComponent(id)}?delete_file=${deleteFile}`, {
       method: 'DELETE',
