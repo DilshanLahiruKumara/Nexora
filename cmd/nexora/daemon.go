@@ -139,6 +139,17 @@ func runDaemon(args []string, stdout, stderr io.Writer) int {
 
 	<-sigCtx.Done()
 	fmt.Fprintln(stdout, "Shutting down Nexora daemon cleanly...")
+	if tray != nil {
+		tray.RemoveIconOnly()
+	}
+	// Hard 3s failsafe guarantees clean termination even if an OS handle stalls.
+	failsafe := time.AfterFunc(3*time.Second, func() {
+		if tray != nil {
+			tray.RemoveIconOnly()
+		}
+		os.Exit(0)
+	})
+	defer failsafe.Stop()
 	return 0
 }
 

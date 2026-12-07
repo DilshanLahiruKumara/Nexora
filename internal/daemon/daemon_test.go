@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -842,5 +843,103 @@ func TestDaemonIDMParityBatchTorrentsCategoriesQueues(t *testing.T) {
 	rMag.Body.Close()
 	if rMag.StatusCode != http.StatusOK {
 		t.Fatalf("POST /api/v1/torrents/probe status=%d", rMag.StatusCode)
+	}
+}
+
+func TestDaemonGracefulShutdownWithin3Seconds(t *testing.T) {
+	dir := t.TempDir()
+	store, err := queue.OpenStore(filepath.Join(dir, "queue.db"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer store.Close()
+
+	mgr, err := queue.NewManager(queue.ManagerOptions{
+		Store:       store,
+		FallbackDir: filepath.Join(dir, "downloads"),
+		DiscoverFunc: func() ([]netif.Interface, error) {
+			return []netif.Interface{{GUID: "{G}", IfIndex: 1, FriendlyName: "Eth", LocalIPv4: net.IPv4(192, 168, 1, 10), IsUp: true}}, nil
+		},
+		ProbeFunc: func(_ context.Context, ifaces []netif.Interface, _ time.Duration) []dialer.ProbeResult {
+			return []dialer.ProbeResult{{Interface: ifaces[0], PublicIP: "198.51.100.2", RTTMs: 5}}
+		},
+		RTTProber: staticProber{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	quitCh := make(chan struct{}, 1)
+	dataDir := filepath.Join(dir, "data")
+	pipeName := fmt.Sprintf(`\\.\pipe\nexora-daemon-shut-%d`, time.Now().UnixNano())
+
+	srv, err := NewServer(Config{
+		Port:     0,
+		PipeName: pipeName,
+		DataDir:  dataDir,
+		Version:  "1.0.1-test",
+		Manager:  mgr,
+		OnQuit: func() {
+			select {
+			case quitCh <- struct{}{}:
+			default:
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	srv.Start()
+
+	// Hold open BOTH a Named Pipe client (simulating idle Chrome Native Host) AND a WebSocket client.
+	pipeConn, err := ipc.DialPipe(context.Background(), pipeName, 3*time.Second)
+	if err != nil {
+		_ = srv.Close()
+		t.Fatalf("DialPipe: %v", err)
+	}
+	defer pipeConn.Close()
+
+	wsURL := fmt.Sprintf("ws://127.0.0.1:%d/api/v1/events?token=%s", srv.Port(), srv.Token())
+	wsConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		_ = srv.Close()
+		t.Fatalf("WebSocket dial: %v", err)
+	}
+	defer wsConn.Close()
+
+	// Trigger authenticated POST /api/v1/shutdown.
+	req, _ := http.NewRequest(http.MethodPost, srv.BaseURL()+"/api/v1/shutdown", nil)
+	req.Header.Set("Authorization", "Bearer "+srv.Token())
+	httpClient := &http.Client{Timeout: 3 * time.Second}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		_ = srv.Close()
+		t.Fatalf("POST /api/v1/shutdown: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_ = srv.Close()
+		t.Fatalf("expected 200 on shutdown, got %d", resp.StatusCode)
+	}
+
+	select {
+	case <-quitCh:
+	case <-time.After(1 * time.Second):
+		_ = srv.Close()
+		t.Fatalf("OnQuit callback did not fire within 1s")
+	}
+
+	start := time.Now()
+	if err := srv.Close(); err != nil {
+		t.Logf("srv.Close returned: %v", err)
+	}
+	mgr.Close()
+	elapsed := time.Since(start)
+	if elapsed >= 3*time.Second {
+		t.Fatalf("daemon shutdown took %s (>= 3s budget)", elapsed)
+	}
+	if _, statErr := os.Stat(InfoPath(dataDir)); !os.IsNotExist(statErr) {
+		t.Fatalf("expected daemon.json to be removed after clean shutdown")
 	}
 }

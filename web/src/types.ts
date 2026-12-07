@@ -265,7 +265,38 @@ export interface Settings {
   post_queue_action: 'none' | 'exit_daemon' | 'sleep' | 'shutdown';
   allow_power_actions: boolean;
   run_on_startup?: boolean;
+  routing_mode?: RoutingMode;
+  proxy_url?: string;
+  proxy_username?: string;
+  proxy_password?: string;
+  has_proxy_password?: boolean;
   interface_prefs: Record<string, InterfacePref>;
+}
+
+export type RoutingMode = 'auto' | 'direct_multi_nic' | 'system_vpn' | 'custom_proxy';
+
+export interface RoutingStatus {
+  configured_mode: RoutingMode;
+  effective_mode: RoutingMode;
+  reason: string;
+  vpn_adapter_name?: string;
+  system_proxy_url?: string;
+  active_nic_count: number;
+  exit_ip?: string;
+}
+
+export interface RoutingTestResponse {
+  ok: boolean;
+  routing_mode: RoutingMode;
+  effective_mode?: RoutingMode;
+  reason?: string;
+  vpn_adapter_name?: string;
+  active_nic_count?: number;
+  public_ip?: string;
+  rtt_ms?: number;
+  endpoint?: string;
+  active_system_proxy?: string;
+  error?: string;
 }
 
 export interface ReliabilityCheck {
@@ -374,6 +405,7 @@ export interface TelemetryFrame {
   timestamp: number;
   jobs: Job[];
   interfaces: InterfaceOverview[];
+  routing_status?: RoutingStatus;
   polite: PoliteTelemetry;
   settings: Settings;
   total_speed_bps: number;

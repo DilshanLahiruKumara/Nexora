@@ -41,6 +41,7 @@ type SegmentRunConfig struct {
 	Budget               scheduler.BoostBudgetPolicy
 	MaxConnsPerIface     int
 	UseChromeTLS         bool
+	Routing              dialer.RoutingConfig
 	ComputeSHA256        bool
 	ClientFactory        engine.ClientFactory
 	OnProgress           func(engine.ProgressSnapshot)
@@ -90,9 +91,11 @@ func RunSegmentedDownload(ctx context.Context, cfg SegmentRunConfig) (*SegmentRu
 	}
 	if cfg.ClientFactory == nil {
 		useChrome := cfg.UseChromeTLS
+		routingCfg := cfg.Routing
 		cfg.ClientFactory = func(ifc netif.Interface, timeout time.Duration) (*http.Client, error) {
-			return dialer.NewBoundDownloadHTTPClientWithOptions(ifc, timeout, dialer.ClientOptions{
+			return dialer.NewRoutedDownloadHTTPClient(ifc, timeout, dialer.ClientOptions{
 				UseChromeTLS: useChrome,
+				Routing:      routingCfg,
 			})
 		}
 	}

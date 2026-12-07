@@ -7,6 +7,9 @@ import {
   MediaInfo,
   PreflightResponse,
   Recipe,
+  RoutingMode,
+  RoutingStatus,
+  RoutingTestResponse,
   Settings,
   TelemetryFrame,
   ToolsStatusReport,
@@ -78,9 +81,20 @@ export const api = {
       method: 'DELETE',
     }),
   pauseAll: () => apiFetch<{ ok: boolean }>('/api/v1/jobs/pause-all', { method: 'POST' }),
-  getInterfaces: () => apiFetch<{ interfaces: InterfaceOverview[] }>('/api/v1/interfaces'),
+  getInterfaces: () =>
+    apiFetch<{ interfaces: InterfaceOverview[]; routing_status?: RoutingStatus }>('/api/v1/interfaces'),
   probeInterfaces: () =>
-    apiFetch<{ interfaces: InterfaceOverview[] }>('/api/v1/interfaces/probe', { method: 'POST' }),
+    apiFetch<{ interfaces: InterfaceOverview[]; routing_status?: RoutingStatus }>('/api/v1/interfaces/probe', { method: 'POST' }),
+  testRouting: (payload: {
+    routing_mode: RoutingMode;
+    proxy_url?: string;
+    proxy_username?: string;
+    proxy_password?: string;
+  }) =>
+    apiFetch<RoutingTestResponse>('/api/v1/routing/test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   getRecipes: () => apiFetch<{ recipes: Recipe[] }>('/api/v1/recipes'),
   saveRecipe: (r: Recipe) =>
     apiFetch<Recipe>('/api/v1/recipes', { method: 'PUT', body: JSON.stringify(r) }),

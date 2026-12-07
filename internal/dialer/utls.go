@@ -13,10 +13,12 @@ import (
 	"github.com/nexora-dl/nexora/internal/netif"
 )
 
-// ClientOptions configures optional transport hardening on bound HTTP/1.1 clients.
+// ClientOptions configures optional transport hardening and routing modes on
+// HTTP/1.1 download clients.
 type ClientOptions struct {
 	UseChromeTLS       bool
 	InsecureSkipVerify bool
+	Routing            RoutingConfig
 }
 
 // NewBoundDownloadHTTPClientWithOptions creates a bound HTTP/1.1-only *http.Client

@@ -41,6 +41,9 @@ type PipeServer struct {
 	handler   Handler
 	stopEvent windows.Handle
 
+	connsMu sync.Mutex
+	conns   map[*pipeConn]struct{}
+
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
@@ -79,6 +82,7 @@ func StartPipeServer(pipeName string, handler Handler) (*PipeServer, error) {
 		pipeName:  pipeName,
 		handler:   handler,
 		stopEvent: stopEv,
+		conns:     make(map[*pipeConn]struct{}),
 		ctx:       ctx,
 		cancel:    cancel,
 	}
@@ -93,14 +97,35 @@ func (s *PipeServer) PipeName() string {
 	return s.pipeName
 }
 
-// Close stops accepting new connections and waits for active handlers to exit.
+// Close stops accepting new connections, cancels any blocked overlapped I/O,
+// and waits briefly for active handlers to exit without deadlocking daemon quit.
 func (s *PipeServer) Close() error {
 	s.once.Do(func() {
 		s.cancel()
 		if s.stopEvent != 0 {
 			_ = windows.SetEvent(s.stopEvent)
 		}
-		s.wg.Wait()
+
+		s.connsMu.Lock()
+		active := make([]*pipeConn, 0, len(s.conns))
+		for c := range s.conns {
+			active = append(active, c)
+		}
+		s.connsMu.Unlock()
+		for _, c := range active {
+			c.Cancel()
+		}
+
+		done := make(chan struct{})
+		go func() {
+			s.wg.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(1500 * time.Millisecond):
+		}
+
 		if s.stopEvent != 0 {
 			_ = windows.CloseHandle(s.stopEvent)
 			s.stopEvent = 0
@@ -181,7 +206,13 @@ func (s *PipeServer) serveConn(h windows.Handle) {
 		_ = windows.CloseHandle(h)
 		return
 	}
+	s.connsMu.Lock()
+	s.conns[conn] = struct{}{}
+	s.connsMu.Unlock()
 	defer func() {
+		s.connsMu.Lock()
+		delete(s.conns, conn)
+		s.connsMu.Unlock()
 		_ = windows.FlushFileBuffers(h)
 		_ = windows.DisconnectNamedPipe(h)
 		_ = conn.Close()
@@ -312,7 +343,7 @@ func (c *pipeConn) Read(p []byte) (int, error) {
 		err = windows.GetOverlappedResult(c.h, &ov, &done, true)
 	}
 	if err != nil {
-		if errors.Is(err, windows.ERROR_BROKEN_PIPE) || errors.Is(err, windows.ERROR_HANDLE_EOF) {
+		if errors.Is(err, windows.ERROR_BROKEN_PIPE) || errors.Is(err, windows.ERROR_HANDLE_EOF) || errors.Is(err, windows.ERROR_OPERATION_ABORTED) {
 			return int(done), io.EOF
 		}
 		return int(done), err
@@ -340,6 +371,17 @@ func (c *pipeConn) Write(p []byte) (int, error) {
 	return int(done), nil
 }
 
+func (c *pipeConn) Cancel() {
+	c.closeMu.Lock()
+	h := c.h
+	closed := c.closed
+	c.closeMu.Unlock()
+	if !closed && h != 0 && h != windows.InvalidHandle {
+		_ = windows.CancelIoEx(h, nil)
+	}
+	_ = c.Close()
+}
+
 func (c *pipeConn) Close() error {
 	c.closeMu.Lock()
 	defer c.closeMu.Unlock()
@@ -348,6 +390,7 @@ func (c *pipeConn) Close() error {
 	}
 	c.closed = true
 	if c.h != 0 && c.h != windows.InvalidHandle {
+		_ = windows.CancelIoEx(c.h, nil)
 		_ = windows.CloseHandle(c.h)
 		c.h = windows.InvalidHandle
 	}

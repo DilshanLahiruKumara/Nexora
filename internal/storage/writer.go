@@ -16,38 +16,51 @@ const (
 	defaultWriterQueueCap  = 12
 )
 
-// BufferPool recycles fixed-capacity byte slices so engine RAM stays bounded.
+// BufferPool recycles fixed-capacity byte slices via a bounded free-list so
+// active downloads retain recycled slabs across GC cycles and keep engine RAM bounded.
 type BufferPool struct {
 	size int
-	pool sync.Pool
+	free chan []byte
 }
 
-// NewBufferPool creates a pool yielding buffers of size bytes.
+// NewBufferPool creates a bounded pool yielding buffers of size bytes.
 func NewBufferPool(size int) *BufferPool {
 	if size <= 0 {
 		size = 1024 * 1024
 	}
-	bp := &BufferPool{size: size}
-	bp.pool.New = func() any {
-		b := make([]byte, bp.size)
-		return &b
+	maxRecycled := (48 * 1024 * 1024) / size
+	if maxRecycled < 4 {
+		maxRecycled = 4
 	}
-	return bp
+	if maxRecycled > 24 {
+		maxRecycled = 24
+	}
+	return &BufferPool{
+		size: size,
+		free: make(chan []byte, maxRecycled),
+	}
 }
 
 // Get returns a buffer sliced to its full capacity.
 func (p *BufferPool) Get() []byte {
-	ptr := p.pool.Get().(*[]byte)
-	return (*ptr)[:cap(*ptr)]
+	select {
+	case b := <-p.free:
+		return b[:cap(b)]
+	default:
+		return make([]byte, p.size)
+	}
 }
 
-// Put returns a buffer to the pool if its capacity matches.
+// Put returns a buffer to the bounded free-list if its capacity matches.
 func (p *BufferPool) Put(b []byte) {
 	if cap(b) != p.size {
 		return
 	}
 	full := b[:cap(b)]
-	p.pool.Put(&full)
+	select {
+	case p.free <- full:
+	default:
+	}
 }
 
 // BlockWrite represents one complete downloaded block ready for sequential

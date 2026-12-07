@@ -112,3 +112,32 @@ func UnprotectHeaders(encoded string) (map[string]string, error) {
 	}
 	return out, nil
 }
+
+// ProtectString encrypts a UTF-8 secret with the current Windows user's DPAPI
+// key and returns a base64 ciphertext string safe for SQLite storage.
+func ProtectString(plaintext string) (string, error) {
+	if plaintext == "" {
+		return "", nil
+	}
+	enc, err := Protect([]byte(plaintext))
+	if err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(enc), nil
+}
+
+// UnprotectString decodes a base64 DPAPI ciphertext string back to plaintext.
+func UnprotectString(encoded string) (string, error) {
+	if encoded == "" {
+		return "", nil
+	}
+	cipherBytes, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return "", fmt.Errorf("decode secret base64: %w", err)
+	}
+	plain, err := Unprotect(cipherBytes)
+	if err != nil {
+		return "", err
+	}
+	return string(plain), nil
+}

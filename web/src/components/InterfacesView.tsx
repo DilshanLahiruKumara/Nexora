@@ -1,12 +1,14 @@
 import React, { useState } from 'react';
-import { RefreshCw, Wifi, Usb, Network, ShieldCheck } from 'lucide-react';
+import { RefreshCw, Wifi, Usb, Network, ShieldCheck, Shield, Globe } from 'lucide-react';
 import { api } from '../api';
 import { formatBytes } from '../format';
-import { InterfaceOverview, InterfacePref, Settings } from '../types';
+import { InterfaceOverview, InterfacePref, RoutingStatus, Settings } from '../types';
+import { RoutingModeCard } from './RoutingModeCard';
 
 interface Props {
   interfaces: InterfaceOverview[];
   settings: Settings | null;
+  routingStatus?: RoutingStatus | null;
   onRefresh: () => void;
   onSettingsSaved: (s: Settings) => void;
 }
@@ -14,6 +16,7 @@ interface Props {
 export const InterfacesView: React.FC<Props> = ({
   interfaces,
   settings,
+  routingStatus,
   onRefresh,
   onSettingsSaved,
 }) => {
@@ -48,6 +51,8 @@ export const InterfacesView: React.FC<Props> = ({
   };
 
   const renderIcon = (kind: string) => {
+    if (kind === 'vpn') return <Shield className="w-5 h-5 text-emerald-400" />;
+    if (kind === 'proxy') return <Globe className="w-5 h-5 text-violet-400" />;
     if (kind === 'wifi') return <Wifi className="w-5 h-5 text-cyan-400" />;
     if (kind === 'usb_tether' || kind === 'cellular') return <Usb className="w-5 h-5 text-amber-400" />;
     return <Network className="w-5 h-5 text-emerald-400" />;
@@ -72,6 +77,13 @@ export const InterfacesView: React.FC<Props> = ({
           {probing ? 'Probing...' : 'Re-Probe Interfaces'}
         </button>
       </div>
+
+      <RoutingModeCard
+        settings={settings}
+        routingStatus={routingStatus}
+        onSettingsSaved={onSettingsSaved}
+        onAfterChange={onRefresh}
+      />
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         {interfaces.map((ov) => {
@@ -190,7 +202,10 @@ export const InterfacesView: React.FC<Props> = ({
         })}
       </div>
 
-      {interfaces.length < 2 && (
+      {(routingStatus?.effective_mode === 'direct_multi_nic' ||
+        settings?.routing_mode === 'direct_multi_nic' ||
+        routingStatus?.reason === 'single_nic_os_default') &&
+        interfaces.length < 2 && (
         <div className="flex items-start gap-2.5 rounded-xl border border-cyan-500/30 bg-cyan-500/10 p-3.5 text-xs text-cyan-700 dark:text-cyan-300">
           <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5" />
           <span>

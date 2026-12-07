@@ -88,6 +88,7 @@ type ExtractOptions struct {
 	URL          string
 	PlaylistMode bool
 	Headers      map[string]string
+	ProxyURL     string
 	BinaryPath   string // optional override (primarily for tests)
 	Timeout      time.Duration
 }
@@ -95,6 +96,7 @@ type ExtractOptions struct {
 // ProbeOptions configures unified media probing.
 type ProbeOptions struct {
 	PlaylistMode bool
+	ProxyURL     string
 	YtDlpPath    string
 }
 
@@ -434,6 +436,9 @@ func ExtractWithYtDlp(ctx context.Context, opts ExtractOptions) (*MediaInfo, err
 	defer cancel()
 
 	args := []string{"--dump-single-json", "--no-warnings", "--no-check-formats"}
+	if strings.TrimSpace(opts.ProxyURL) != "" {
+		args = append(args, "--proxy", strings.TrimSpace(opts.ProxyURL))
+	}
 	if opts.PlaylistMode {
 		args = append(args, "--flat-playlist")
 	} else {
@@ -586,6 +591,7 @@ func ProbeMedia(ctx context.Context, client *http.Client, rawURL string, headers
 		URL:          cleanURL,
 		PlaylistMode: opts.PlaylistMode,
 		Headers:      headers,
+		ProxyURL:     opts.ProxyURL,
 		BinaryPath:   opts.YtDlpPath,
 	})
 }

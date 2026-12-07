@@ -62,6 +62,7 @@ type Config struct {
 	WriteHook          func(offset int64, data []byte) error
 	ComputeSHA256      bool
 	UseChromeTLS       bool
+	Routing            dialer.RoutingConfig
 	ClientFactory      ClientFactory
 	Monitor            netif.Monitor
 	OnProgress         func(ProgressSnapshot)
@@ -189,11 +190,13 @@ func Download(ctx context.Context, cfg Config) (*Result, error) {
 		cfg.SlidingWindowBytes = scheduler.DefaultSlidingWindowBytes
 	}
 	customFactory := cfg.ClientFactory != nil
+	routingCfg := cfg.Routing
 	if !customFactory {
 		useChromeTLS := cfg.UseChromeTLS
 		cfg.ClientFactory = func(ifc netif.Interface, timeout time.Duration) (*http.Client, error) {
-			return dialer.NewBoundDownloadHTTPClientWithOptions(ifc, timeout, dialer.ClientOptions{
+			return dialer.NewRoutedDownloadHTTPClient(ifc, timeout, dialer.ClientOptions{
 				UseChromeTLS: useChromeTLS,
+				Routing:      routingCfg,
 			})
 		}
 	}
@@ -218,13 +221,14 @@ func Download(ctx context.Context, cfg Config) (*Result, error) {
 
 	pre, err := PreflightWithHeaders(ctx, primaryRT.client, cfg.URL, cfg.Headers)
 	if err != nil && !customFactory && !cfg.UseChromeTLS && errors.Is(err, ErrLinkExpired) && strings.Contains(err.Error(), "HTTP 403") {
-		if chromeClient, cErr := dialer.NewBoundDownloadHTTPClientWithOptions(primaryRT.spec.Interface, headerTimeout, dialer.ClientOptions{UseChromeTLS: true}); cErr == nil {
+		if chromeClient, cErr := dialer.NewRoutedDownloadHTTPClient(primaryRT.spec.Interface, headerTimeout, dialer.ClientOptions{UseChromeTLS: true, Routing: routingCfg}); cErr == nil {
 			if retryPre, rErr := PreflightWithHeaders(ctx, chromeClient, cfg.URL, cfg.Headers); rErr == nil {
 				closeAllClientIdles(runtimes)
 				cfg.UseChromeTLS = true
 				cfg.ClientFactory = func(ifc netif.Interface, timeout time.Duration) (*http.Client, error) {
-					return dialer.NewBoundDownloadHTTPClientWithOptions(ifc, timeout, dialer.ClientOptions{
+					return dialer.NewRoutedDownloadHTTPClient(ifc, timeout, dialer.ClientOptions{
 						UseChromeTLS: true,
+						Routing:      routingCfg,
 					})
 				}
 				if newRTs, newPrimary, bErr := buildRuntimes(ctx, cfg); bErr == nil {
@@ -374,7 +378,14 @@ func Download(ctx context.Context, cfg Config) (*Result, error) {
 		return nil, fmt.Errorf("open part file %q: %w", tempPath, err)
 	}
 
-	writer := storage.NewCoalescingWriter(dlID, partFile, journal, 12)
+	writerQueueCap := int((16 * 1024 * 1024) / blockSize)
+	if writerQueueCap < 4 {
+		writerQueueCap = 4
+	}
+	if writerQueueCap > 12 {
+		writerQueueCap = 12
+	}
+	writer := storage.NewCoalescingWriter(dlID, partFile, journal, writerQueueCap)
 	if cfg.CheckpointBytes > 0 {
 		writer.SetCheckpointBytes(cfg.CheckpointBytes)
 	}

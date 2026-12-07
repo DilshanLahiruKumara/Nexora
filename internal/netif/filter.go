@@ -208,3 +208,94 @@ func HasDisconnectedWiFi(all []Interface) bool {
 	}
 	return false
 }
+
+var nonVPNVirtualKeywords = []string{
+	"vmware",
+	"virtualbox",
+	"vbox",
+	"hyper-v",
+	"vethernet",
+	"wsl",
+	"docker",
+	"loopback",
+	"teredo",
+	"isatap",
+	"bluetooth",
+	"npcap",
+	"miniport",
+}
+
+var vpnKeywords = []string{
+	"wintun",
+	"wireguard",
+	"tap-windows",
+	"openvpn",
+	"tailscale",
+	"zerotier",
+	"sing-box",
+	"sing-tun",
+	"clash",
+	"xray",
+	"v2ray",
+	"nordlynx",
+	"mullvad",
+	"protonvpn",
+	"warp",
+	"cloudflare",
+	"expressvpn",
+	"surfshark",
+	"cyberghost",
+	"cisco anyconnect",
+	"globalprotect",
+	"fortinet",
+	"fortissl",
+	"mihomo",
+	"nekoray",
+	"v2rayn",
+	"hiddify",
+	"outline",
+	"amnezia",
+}
+
+// IsActiveVPNAdapter reports whether ifc is an operationally UP virtual VPN or
+// TUN adapter with an assigned IPv4 address or default gateway, explicitly
+// excluding hypervisor/local virtual switches such as Docker, WSL, or Hyper-V.
+func IsActiveVPNAdapter(ifc Interface) bool {
+	if !ifc.IsUp || (ifc.LocalIPv4 == nil && len(ifc.Gateways) == 0) {
+		return false
+	}
+	if ifc.IfType == IfTypeSoftwareLoopback {
+		return false
+	}
+
+	nameLower := strings.ToLower(strings.TrimSpace(ifc.FriendlyName))
+	descLower := strings.ToLower(strings.TrimSpace(ifc.Description))
+	combined := nameLower + " " + descLower
+
+	for _, kw := range nonVPNVirtualKeywords {
+		if strings.Contains(combined, kw) {
+			return false
+		}
+	}
+
+	if ifc.IfType == IfTypeTunnel || isTunnelAlias(nameLower) {
+		return true
+	}
+	for _, kw := range vpnKeywords {
+		if strings.Contains(combined, kw) {
+			return true
+		}
+	}
+	return containsWord(combined, "vpn")
+}
+
+// DetectActiveVPNAdapter scans discovered adapters and returns the first active
+// VPN/TUN adapter when present.
+func DetectActiveVPNAdapter(all []Interface) (Interface, bool) {
+	for _, ifc := range all {
+		if IsActiveVPNAdapter(ifc) {
+			return ifc, true
+		}
+	}
+	return Interface{}, false
+}

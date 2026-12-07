@@ -18,7 +18,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-var version = "1.0.0"
+var version = "1.0.1"
 
 const (
 	windowTitle   = "Nexora — Multi-Network Download Manager"

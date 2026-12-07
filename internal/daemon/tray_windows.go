@@ -5,12 +5,14 @@ package daemon
 import (
 	"runtime"
 	"sync"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
 const (
+	wmNull        = 0x0000
 	wmClose       = 0x0010
 	wmDestroy     = 0x0002
 	wmCommand     = 0x0111
@@ -29,6 +31,7 @@ const (
 	mfString    = 0x00000000
 	mfSeparator = 0x00000800
 	tpmRightBtn = 0x0002
+	tpmNonotify = 0x0080
 	tpmReturn   = 0x0100
 
 	cmdOpenUI = 1001
@@ -125,13 +128,16 @@ var (
 
 // TrayController manages a pure-Go Windows system tray icon on a locked OS thread.
 type TrayController struct {
-	cb     TrayCallbacks
-	hwnd   uintptr
-	doneCh chan struct{}
-	once   sync.Once
+	cb          TrayCallbacks
+	hwnd        uintptr
+	doneCh      chan struct{}
+	once        sync.Once
+	iconMu      sync.Mutex
+	nid         notifyIconDataW
+	iconRemoved bool
 }
 
-// StartTray spawns the hidden Win32 message window + Shell_NotifyIconW tray icon.
+// StartTray spawns the hidden Win32 window + Shell_NotifyIconW tray icon.
 func StartTray(cb TrayCallbacks) *TrayController {
 	tc := &TrayController{
 		cb:     cb,
@@ -143,17 +149,62 @@ func StartTray(cb TrayCallbacks) *TrayController {
 	return tc
 }
 
-// Close removes the tray icon and stops the Win32 message loop cleanly.
+// RemoveIconOnly immediately deletes the tray notification icon idempotently.
+func (t *TrayController) RemoveIconOnly() {
+	if t == nil {
+		return
+	}
+	t.iconMu.Lock()
+	if !t.iconRemoved && t.nid.cbSize != 0 && t.nid.hWnd != 0 {
+		nidCopy := t.nid
+		t.iconRemoved = true
+		t.iconMu.Unlock()
+		_, _, _ = procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nidCopy)))
+		return
+	}
+	t.iconMu.Unlock()
+}
+
+// Close removes the tray icon and stops the Win32 message loop cleanly (bounded).
 func (t *TrayController) Close() {
 	if t == nil {
 		return
 	}
 	t.once.Do(func() {
+		t.RemoveIconOnly()
 		if t.hwnd != 0 {
 			_, _, _ = procPostMessageW.Call(t.hwnd, wmClose, 0, 0)
 		}
-		<-t.doneCh
+		select {
+		case <-t.doneCh:
+		case <-time.After(1500 * time.Millisecond):
+		}
 	})
+}
+
+func (t *TrayController) dispatchCommand(hwnd uintptr, id int) {
+	switch id {
+	case cmdOpenUI:
+		if t.cb.OnOpenUI != nil {
+			go t.cb.OnOpenUI()
+		}
+	case cmdPause:
+		if t.cb.OnPauseAll != nil {
+			go t.cb.OnPauseAll()
+		}
+	case cmdPolite:
+		if t.cb.OnTogglePolite != nil {
+			go t.cb.OnTogglePolite()
+		}
+	case cmdQuit:
+		t.RemoveIconOnly()
+		if hwnd != 0 {
+			_, _, _ = procDestroyWindow.Call(hwnd)
+		}
+		if t.cb.OnQuit != nil {
+			go t.cb.OnQuit()
+		}
+	}
 }
 
 func initTrayWndProc() {
@@ -185,27 +236,16 @@ func initTrayWndProc() {
 				tc := trayRegistry[hwnd]
 				trayRegistryMu.Unlock()
 				if tc != nil {
-					switch id {
-					case cmdOpenUI:
-						if tc.cb.OnOpenUI != nil {
-							go tc.cb.OnOpenUI()
-						}
-					case cmdPause:
-						if tc.cb.OnPauseAll != nil {
-							go tc.cb.OnPauseAll()
-						}
-					case cmdPolite:
-						if tc.cb.OnTogglePolite != nil {
-							go tc.cb.OnTogglePolite()
-						}
-					case cmdQuit:
-						if tc.cb.OnQuit != nil {
-							go tc.cb.OnQuit()
-						}
-					}
+					tc.dispatchCommand(hwnd, id)
 				}
 				return 0
 			case wmClose:
+				trayRegistryMu.Lock()
+				tc := trayRegistry[hwnd]
+				trayRegistryMu.Unlock()
+				if tc != nil {
+					tc.RemoveIconOnly()
+				}
 				_, _, _ = procDestroyWindow.Call(hwnd)
 				return 0
 			case wmDestroy:
@@ -234,7 +274,12 @@ func (t *TrayController) showContextMenu(hwnd uintptr) {
 	var pt point
 	_, _, _ = procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
 	_, _, _ = procSetForegroundWin.Call(hwnd)
-	_, _, _ = procTrackPopupMenu.Call(menu, tpmRightBtn|tpmReturn, uintptr(pt.x), uintptr(pt.y), 0, hwnd, 0)
+	// TPM_RETURNCMD returns the clicked command ID directly instead of posting WM_COMMAND.
+	cmd, _, _ := procTrackPopupMenu.Call(menu, tpmRightBtn|tpmReturn|tpmNonotify, uintptr(pt.x), uintptr(pt.y), 0, hwnd, 0)
+	_, _, _ = procPostMessageW.Call(hwnd, wmNull, 0, 0)
+	if cmd != 0 {
+		t.dispatchCommand(hwnd, int(cmd))
+	}
 }
 
 func appendMenuText(menu uintptr, id uintptr, label string) {
@@ -284,13 +329,14 @@ func (t *TrayController) run(ready chan struct{}) {
 	}
 	_, _, _ = procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
 
-	const hwndMessage = ^uintptr(2) // HWND_MESSAGE (-3)
+	// Hidden top-level window (not HWND_MESSAGE) so SetForegroundWindow and
+	// TrackPopupMenu external-click dismissal follow Win32 KB135788 cleanly.
 	hwnd, _, _ := procCreateWindowExW.Call(
 		0,
 		uintptr(unsafe.Pointer(className)),
 		uintptr(unsafe.Pointer(className)),
 		0, 0, 0, 0, 0,
-		hwndMessage, 0, uintptr(mod), 0,
+		0, 0, uintptr(mod), 0,
 	)
 	t.hwnd = hwnd
 	if hwnd == 0 {
@@ -313,6 +359,9 @@ func (t *TrayController) run(ready chan struct{}) {
 	if tip, err := windows.UTF16FromString("Nexora Download Manager"); err == nil {
 		copy(nid.szTip[:], tip)
 	}
+	t.iconMu.Lock()
+	t.nid = nid
+	t.iconMu.Unlock()
 	_, _, _ = procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))
 	close(ready)
 
@@ -326,7 +375,7 @@ func (t *TrayController) run(ready chan struct{}) {
 		_, _, _ = procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
 	}
 
-	_, _, _ = procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
+	t.RemoveIconOnly()
 	trayRegistryMu.Lock()
 	delete(trayRegistry, hwnd)
 	trayRegistryMu.Unlock()

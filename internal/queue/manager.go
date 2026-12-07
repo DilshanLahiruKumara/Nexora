@@ -142,17 +142,19 @@ type InterfaceOverview struct {
 
 // ManagerOptions configures a persistent queue Manager.
 type ManagerOptions struct {
-	Store         *Store
-	ClientFactory engine.ClientFactory
-	DiscoverFunc  func() ([]netif.Interface, error)
-	ProbeFunc     func(context.Context, []netif.Interface, time.Duration) []dialer.ProbeResult
-	RTTProber     netif.RTTProber
-	PowerExecutor PowerActionExecutor
-	OpenPathFunc  func(mode, targetPath string) error
-	OnExitDaemon  func()
-	Monitor       netif.Monitor
-	NowFunc       func() time.Time
-	FallbackDir   string
+	Store           *Store
+	ClientFactory   engine.ClientFactory
+	DiscoverFunc    func() ([]netif.Interface, error)
+	DiscoverAllFunc func() ([]netif.Interface, error)
+	SysProxyFunc    func() string
+	ProbeFunc       func(context.Context, []netif.Interface, time.Duration) []dialer.ProbeResult
+	RTTProber       netif.RTTProber
+	PowerExecutor   PowerActionExecutor
+	OpenPathFunc    func(mode, targetPath string) error
+	OnExitDaemon    func()
+	Monitor         netif.Monitor
+	NowFunc         func() time.Time
+	FallbackDir     string
 }
 
 type activeRun struct {
@@ -166,10 +168,13 @@ type activeRun struct {
 // Manager orchestrates persistent download jobs, recipes, schedules, Polite
 // Mode, Boost Budget, and live telemetry.
 type Manager struct {
-	store         *Store
-	clientFactory engine.ClientFactory
-	discoverFunc  func() ([]netif.Interface, error)
-	probeFunc     func(context.Context, []netif.Interface, time.Duration) []dialer.ProbeResult
+	store               *Store
+	clientFactory       engine.ClientFactory
+	customClientFactory bool
+	discoverFunc        func() ([]netif.Interface, error)
+	discoverAllFunc     func() ([]netif.Interface, error)
+	sysProxyFunc        func() string
+	probeFunc           func(context.Context, []netif.Interface, time.Duration) []dialer.ProbeResult
 	powerExec     PowerActionExecutor
 	openPathFunc  func(mode, targetPath string) error
 	onExitDaemon  func()
@@ -201,11 +206,27 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 	if opts.Store == nil {
 		return nil, fmt.Errorf("queue.NewManager: Store is required")
 	}
+	customClientFactory := opts.ClientFactory != nil
 	if opts.ClientFactory == nil {
 		opts.ClientFactory = dialer.NewBoundDownloadHTTPClient
 	}
+	discoverCustom := opts.DiscoverFunc != nil
 	if opts.DiscoverFunc == nil {
 		opts.DiscoverFunc = netif.DiscoverActiveIPv4
+	}
+	if opts.DiscoverAllFunc == nil {
+		if discoverCustom {
+			opts.DiscoverAllFunc = opts.DiscoverFunc
+		} else {
+			opts.DiscoverAllFunc = netif.DiscoverAllIPv4
+		}
+	}
+	if opts.SysProxyFunc == nil {
+		if discoverCustom {
+			opts.SysProxyFunc = func() string { return "" }
+		} else {
+			opts.SysProxyFunc = dialer.EffectiveSystemProxyURL
+		}
 	}
 	if opts.ProbeFunc == nil {
 		opts.ProbeFunc = dialer.ProbeAll
@@ -232,10 +253,13 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 	polite.Start(ctx)
 
 	m := &Manager{
-		store:         opts.Store,
-		clientFactory: opts.ClientFactory,
-		discoverFunc:  opts.DiscoverFunc,
-		probeFunc:     opts.ProbeFunc,
+		store:               opts.Store,
+		clientFactory:       opts.ClientFactory,
+		customClientFactory: customClientFactory,
+		discoverFunc:        opts.DiscoverFunc,
+		discoverAllFunc:     opts.DiscoverAllFunc,
+		sysProxyFunc:        opts.SysProxyFunc,
+		probeFunc:           opts.ProbeFunc,
 		powerExec:     opts.PowerExecutor,
 		openPathFunc:  opts.OpenPathFunc,
 		onExitDaemon:  opts.OnExitDaemon,
@@ -493,6 +517,13 @@ func (m *Manager) executeJob(job *Job, ar *activeRun) {
 		return
 	}
 
+	routing, _ := m.resolveEffectiveRouting()
+	clientFn := m.routingClientFactory(routing, job.UseChromeTLS)
+	var mon netif.Monitor
+	if routing.Mode == dialer.RoutingDirectMultiNIC {
+		mon = m.monitor
+	}
+
 	var lastPersist time.Time
 	res, err := engine.Download(ar.ctx, engine.Config{
 		JobID:                job.ID,
@@ -506,8 +537,9 @@ func (m *Manager) executeJob(job *Job, ar *activeRun) {
 		MaxConnsPerIface:     maxConns,
 		ComputeSHA256:        true,
 		UseChromeTLS:         job.UseChromeTLS,
-		ClientFactory:        m.clientFactory,
-		Monitor:              m.monitor,
+		Routing:              routing,
+		ClientFactory:        clientFn,
+		Monitor:              mon,
 		OnProgress: func(snap engine.ProgressSnapshot) {
 			m.mu.Lock()
 			j, ok := m.jobs[job.ID]
@@ -649,11 +681,149 @@ func captureJobSampleHash(dlID, finalPath string, totalSize int64) (int64, strin
 	return off, sha, totalSize, dlBytes, ok
 }
 
-func (m *Manager) buildSpecsForJob(job *Job) ([]engine.InterfaceSpec, Settings, *Recipe) {
-	active, err := m.discoverFunc()
-	if err != nil {
-		return nil, Settings{}, nil
+func (m *Manager) currentRoutingConfig() dialer.RoutingConfig {
+	st := m.GetSettings()
+	var pw string
+	if st.ProxyPasswordEnc != "" {
+		if dec, err := security.UnprotectString(st.ProxyPasswordEnc); err == nil {
+			pw = dec
+		}
 	}
+	return dialer.RoutingConfig{
+		Mode:          dialer.NormalizeRoutingMode(st.RoutingMode),
+		ProxyURL:      strings.TrimSpace(st.ProxyURL),
+		ProxyUsername: strings.TrimSpace(st.ProxyUsername),
+		ProxyPassword: pw,
+	}
+}
+
+func (m *Manager) routingClientFactory(routing dialer.RoutingConfig, useChromeTLS bool) engine.ClientFactory {
+	if m.customClientFactory {
+		return m.clientFactory
+	}
+	return func(ifc netif.Interface, timeout time.Duration) (*http.Client, error) {
+		return dialer.NewRoutedDownloadHTTPClient(ifc, timeout, dialer.ClientOptions{
+			UseChromeTLS: useChromeTLS,
+			Routing:      routing,
+		})
+	}
+}
+
+func (m *Manager) resolveEffectiveRouting() (dialer.RoutingConfig, dialer.AutoRoutingDecision) {
+	cfg := m.currentRoutingConfig()
+	mode := dialer.NormalizeRoutingMode(cfg.Mode)
+	switch mode {
+	case dialer.RoutingCustomProxy:
+		return cfg, dialer.AutoRoutingDecision{
+			ConfiguredMode: dialer.RoutingCustomProxy,
+			EffectiveMode:  dialer.RoutingCustomProxy,
+			Reason:         "custom_proxy",
+		}
+	case dialer.RoutingSystemVPN:
+		return cfg, dialer.AutoRoutingDecision{
+			ConfiguredMode: dialer.RoutingSystemVPN,
+			EffectiveMode:  dialer.RoutingSystemVPN,
+			Reason:         "manual_vpn",
+			SystemProxyURL: dialer.SanitizedProxyDisplay(m.sysProxyFunc()),
+		}
+	case dialer.RoutingDirectMultiNIC:
+		active, _ := m.discoverFunc()
+		return cfg, dialer.AutoRoutingDecision{
+			ConfiguredMode: dialer.RoutingDirectMultiNIC,
+			EffectiveMode:  dialer.RoutingDirectMultiNIC,
+			Reason:         "manual_direct",
+			ActiveNICCount: len(active),
+		}
+	default:
+		all, _ := m.discoverAllFunc()
+		active, _ := m.discoverFunc()
+		dec := dialer.ResolveAutoRouting(all, active, m.sysProxyFunc())
+		resolvedCfg := cfg
+		resolvedCfg.Mode = dec.EffectiveMode
+		return resolvedCfg, dec
+	}
+}
+
+// RoutingStatus returns the live resolved routing mode, reason, and cached Exit IP.
+func (m *Manager) RoutingStatus(_ context.Context) dialer.AutoRoutingDecision {
+	_, dec := m.resolveEffectiveRouting()
+	m.mu.Lock()
+	for _, ov := range m.ifaceCache {
+		if ov.PublicIP != "" {
+			dec.ExitIP = ov.PublicIP
+			break
+		}
+	}
+	m.mu.Unlock()
+	return dec
+}
+
+// TestRouting verifies outbound Exit Public IP & RTT for cfg (or active settings
+// when cfg is nil) without leaking traffic over physical direct interfaces.
+func (m *Manager) TestRouting(ctx context.Context, override *dialer.RoutingConfig) (dialer.ProbeResult, dialer.AutoRoutingDecision) {
+	cfg := m.currentRoutingConfig()
+	if override != nil {
+		mode := dialer.NormalizeRoutingMode(override.Mode)
+		cfg.Mode = mode
+		if override.ProxyURL != "" || mode == dialer.RoutingCustomProxy {
+			urlChanged := override.ProxyURL != "" && strings.TrimSpace(override.ProxyURL) != cfg.ProxyURL
+			if urlChanged {
+				cfg.ProxyPassword = ""
+			}
+			if override.ProxyURL != "" {
+				cfg.ProxyURL = strings.TrimSpace(override.ProxyURL)
+			}
+			if override.ProxyUsername != "" {
+				cfg.ProxyUsername = strings.TrimSpace(override.ProxyUsername)
+			} else if urlChanged {
+				cfg.ProxyUsername = ""
+			}
+			if override.ProxyPassword != "" {
+				cfg.ProxyPassword = override.ProxyPassword
+			}
+		}
+	}
+
+	var dec dialer.AutoRoutingDecision
+	switch dialer.NormalizeRoutingMode(cfg.Mode) {
+	case dialer.RoutingAuto:
+		all, _ := m.discoverAllFunc()
+		active, _ := m.discoverFunc()
+		dec = dialer.ResolveAutoRouting(all, active, m.sysProxyFunc())
+		cfg.Mode = dec.EffectiveMode
+	case dialer.RoutingDirectMultiNIC:
+		active, _ := m.discoverFunc()
+		dec = dialer.AutoRoutingDecision{ConfiguredMode: dialer.RoutingDirectMultiNIC, EffectiveMode: dialer.RoutingDirectMultiNIC, Reason: "manual_direct", ActiveNICCount: len(active)}
+	case dialer.RoutingSystemVPN:
+		dec = dialer.AutoRoutingDecision{ConfiguredMode: dialer.RoutingSystemVPN, EffectiveMode: dialer.RoutingSystemVPN, Reason: "manual_vpn", SystemProxyURL: dialer.SanitizedProxyDisplay(m.sysProxyFunc())}
+	case dialer.RoutingCustomProxy:
+		dec = dialer.AutoRoutingDecision{ConfiguredMode: dialer.RoutingCustomProxy, EffectiveMode: dialer.RoutingCustomProxy, Reason: "custom_proxy"}
+	}
+
+	if cfg.Mode == dialer.RoutingDirectMultiNIC {
+		active, err := m.discoverFunc()
+		if err != nil || len(active) == 0 {
+			return dialer.ProbeResult{
+				Interface: dialer.VirtualRoutingInterfaceForDecision(cfg, dec),
+				Error:     "no active physical IPv4 interface available",
+			}, dec
+		}
+		results := m.probeFunc(ctx, active[:1], 5*time.Second)
+		if len(results) > 0 {
+			dec.ExitIP = results[0].PublicIP
+			return results[0], dec
+		}
+		return dialer.ProbeResult{Interface: active[0], Error: "probe returned no results"}, dec
+	}
+	res := dialer.ProbeRouting(ctx, cfg, 6*time.Second)
+	dec.ExitIP = res.PublicIP
+	return res, dec
+}
+
+func (m *Manager) buildSpecsForJob(job *Job) ([]engine.InterfaceSpec, Settings, *Recipe) {
+	m.mu.Lock()
+	st := m.settings
+	m.mu.Unlock()
 
 	var matchedRecipe *Recipe
 	if job.RecipeID != "" {
@@ -668,9 +838,30 @@ func (m *Manager) buildSpecsForJob(job *Job) ([]engine.InterfaceSpec, Settings, 
 		}
 	}
 
-	m.mu.Lock()
-	st := m.settings
-	m.mu.Unlock()
+	routing, dec := m.resolveEffectiveRouting()
+	if routing.Mode != dialer.RoutingDirectMultiNIC && dec.Reason != "single_nic_os_default" {
+		virt := dialer.VirtualRoutingInterfaceForDecision(routing, dec)
+		pref := st.InterfacePrefs[virt.StableID()]
+		return []engine.InterfaceSpec{{
+			Interface:            virt,
+			CapBytes:             pref.CapBytes,
+			RateLimitBytesPerSec: pref.RateLimitBps,
+		}}, st, matchedRecipe
+	}
+
+	active, err := m.discoverFunc()
+	if err != nil || len(active) == 0 {
+		if dec.Reason == "single_nic_os_default" {
+			virt := dialer.VirtualRoutingInterfaceForDecision(routing, dec)
+			pref := st.InterfacePrefs[virt.StableID()]
+			return []engine.InterfaceSpec{{
+				Interface:            virt,
+				CapBytes:             pref.CapBytes,
+				RateLimitBytesPerSec: pref.RateLimitBps,
+			}}, st, matchedRecipe
+		}
+		return nil, Settings{}, nil
+	}
 
 	var specs []engine.InterfaceSpec
 	for _, ifc := range active {
@@ -688,28 +879,44 @@ func (m *Manager) buildSpecsForJob(job *Job) ([]engine.InterfaceSpec, Settings, 
 	return specs, st, matchedRecipe
 }
 
-// Preflight analyzes rawURL using the best active bound interface client and
+// Preflight analyzes rawURL using the best active bound or routed HTTP client and
 // returns ReliabilityReport plus auto-categorized destination metadata.
 func (m *Manager) Preflight(ctx context.Context, rawURL string) (*engine.ReliabilityReport, string, error) {
-	active, err := m.discoverFunc()
-	if err != nil || len(active) == 0 {
-		return nil, CategoryOther, fmt.Errorf("no active physical IPv4 interface available")
-	}
+	routing, dec := m.resolveEffectiveRouting()
+	cf := m.routingClientFactory(routing, false)
 
 	var client *http.Client
-	for _, ifc := range active {
-		c, cErr := m.clientFactory(ifc, 12*time.Second)
-		if cErr == nil {
-			client = c
-			break
+	if routing.Mode != dialer.RoutingDirectMultiNIC {
+		c, cErr := cf(dialer.VirtualRoutingInterfaceForDecision(routing, dec), 12*time.Second)
+		if cErr != nil {
+			return nil, CategoryOther, fmt.Errorf("failed to initialize routed HTTP client: %w", cErr)
 		}
-	}
-	if client == nil {
-		return nil, CategoryOther, fmt.Errorf("failed to initialize HTTP client for preflight")
+		client = c
+	} else {
+		active, err := m.discoverFunc()
+		if err != nil || len(active) == 0 {
+			return nil, CategoryOther, fmt.Errorf("no active physical IPv4 interface available")
+		}
+		for _, ifc := range active {
+			c, cErr := cf(ifc, 12*time.Second)
+			if cErr == nil {
+				client = c
+				break
+			}
+		}
+		if client == nil {
+			return nil, CategoryOther, fmt.Errorf("failed to initialize HTTP client for preflight")
+		}
 	}
 	defer client.CloseIdleConnections()
 
-	rep, err := engine.AnalyzeReliability(ctx, client, rawURL, len(active))
+	ifaceCount := 1
+	if routing.Mode == dialer.RoutingDirectMultiNIC {
+		if active, err := m.discoverFunc(); err == nil && len(active) > 0 {
+			ifaceCount = len(active)
+		}
+	}
+	rep, err := engine.AnalyzeReliability(ctx, client, rawURL, ifaceCount)
 	if err != nil {
 		return nil, CategoryOther, err
 	}
@@ -1218,6 +1425,29 @@ func (m *Manager) UpdateSettings(next Settings) (Settings, error) {
 	}
 	next.Polite = next.Polite.Normalize()
 	next.Budget = next.Budget.Normalize()
+	next.RoutingMode = dialer.NormalizeRoutingMode(next.RoutingMode)
+	next.ProxyURL = strings.TrimSpace(next.ProxyURL)
+	next.ProxyUsername = strings.TrimSpace(next.ProxyUsername)
+
+	prev := m.GetSettings()
+	if next.ProxyPassword != "" {
+		enc, err := security.ProtectString(next.ProxyPassword)
+		if err != nil {
+			return Settings{}, fmt.Errorf("encrypt proxy password: %w", err)
+		}
+		next.ProxyPasswordEnc = enc
+		next.ProxyPassword = ""
+	} else if next.ProxyURL == "" {
+		next.ProxyPasswordEnc = ""
+	} else if next.ProxyPasswordEnc == "" {
+		next.ProxyPasswordEnc = prev.ProxyPasswordEnc
+	}
+	next.HasProxyPassword = next.ProxyPasswordEnc != ""
+
+	routingChanged := prev.RoutingMode != next.RoutingMode ||
+		prev.ProxyURL != next.ProxyURL ||
+		prev.ProxyUsername != next.ProxyUsername ||
+		prev.ProxyPasswordEnc != next.ProxyPasswordEnc
 
 	if err := m.store.SaveSettings(next); err != nil {
 		return Settings{}, err
@@ -1225,6 +1455,10 @@ func (m *Manager) UpdateSettings(next Settings) (Settings, error) {
 
 	m.mu.Lock()
 	m.settings = next
+	if routingChanged {
+		m.ifaceCache = nil
+		m.lastProbeAt = time.Time{}
+	}
 	m.mu.Unlock()
 
 	if !next.Polite.Enabled {
@@ -1248,18 +1482,98 @@ func (m *Manager) PoliteTelemetry() netif.PoliteTelemetry {
 // InterfacesSnapshot returns discovered interfaces enriched with live OS byte
 // counters, user preferences, and cached/fresh public IP probe metrics.
 func (m *Manager) InterfacesSnapshot(ctx context.Context, reprobe bool) ([]InterfaceOverview, error) {
+	routing, dec := m.resolveEffectiveRouting()
+	if routing.Mode != dialer.RoutingDirectMultiNIC && dec.Reason != "single_nic_os_default" {
+		virt := dialer.VirtualRoutingInterfaceForDecision(routing, dec)
+		id := virt.StableID()
+
+		m.mu.Lock()
+		st := m.settings
+		needProbe := reprobe || len(m.ifaceCache) != 1 || m.ifaceCache[0].StableID != id || m.ifaceCache[0].Interface.FriendlyName != virt.FriendlyName || time.Since(m.lastProbeAt) > 60*time.Second
+		var cached InterfaceOverview
+		var hasCached bool
+		if len(m.ifaceCache) == 1 && m.ifaceCache[0].StableID == id {
+			cached = m.ifaceCache[0]
+			hasCached = true
+		}
+		m.mu.Unlock()
+
+		pref, ok := st.InterfacePrefs[id]
+		if !ok {
+			pref = InterfacePref{Enabled: true}
+		}
+		ov := InterfaceOverview{
+			Interface: virt,
+			StableID:  id,
+			Pref:      pref,
+		}
+		if needProbe {
+			pCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+			pr := dialer.ProbeRouting(pCtx, routing, 5*time.Second)
+			cancel()
+			ov.PublicIP = pr.PublicIP
+			ov.RTTMs = pr.RTTMs
+			ov.ProbeError = pr.Error
+			m.mu.Lock()
+			m.ifaceCache = []InterfaceOverview{ov}
+			m.lastProbeAt = time.Now()
+			m.mu.Unlock()
+		} else if hasCached {
+			ov.PublicIP = cached.PublicIP
+			ov.RTTMs = cached.RTTMs
+			ov.ProbeError = cached.ProbeError
+		}
+		return []InterfaceOverview{ov}, nil
+	}
+
 	active, err := m.discoverFunc()
 	if err != nil {
 		return nil, err
 	}
+	if len(active) == 0 && dec.Reason == "single_nic_os_default" {
+		virt := dialer.VirtualRoutingInterfaceForDecision(routing, dec)
+		id := virt.StableID()
+		m.mu.Lock()
+		needProbe := reprobe || len(m.ifaceCache) != 1 || m.ifaceCache[0].StableID != id || time.Since(m.lastProbeAt) > 60*time.Second
+		var cached InterfaceOverview
+		if len(m.ifaceCache) == 1 && m.ifaceCache[0].StableID == id {
+			cached = m.ifaceCache[0]
+		}
+		m.mu.Unlock()
+		ov := InterfaceOverview{Interface: virt, StableID: id, Pref: InterfacePref{Enabled: true}}
+		if needProbe {
+			pCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+			pr := dialer.ProbeRouting(pCtx, routing, 5*time.Second)
+			cancel()
+			ov.PublicIP = pr.PublicIP
+			ov.RTTMs = pr.RTTMs
+			ov.ProbeError = pr.Error
+			m.mu.Lock()
+			m.ifaceCache = []InterfaceOverview{ov}
+			m.lastProbeAt = time.Now()
+			m.mu.Unlock()
+		} else {
+			ov.PublicIP = cached.PublicIP
+			ov.RTTMs = cached.RTTMs
+			ov.ProbeError = cached.ProbeError
+		}
+		return []InterfaceOverview{ov}, nil
+	}
 
 	m.mu.Lock()
 	st := m.settings
-	needProbe := reprobe || len(m.ifaceCache) == 0 || time.Since(m.lastProbeAt) > 60*time.Second
 	cachedByID := make(map[string]InterfaceOverview, len(m.ifaceCache))
 	for _, c := range m.ifaceCache {
 		cachedByID[c.StableID] = c
 	}
+	missingCached := len(active) > 0 && len(m.ifaceCache) != len(active)
+	for _, ifc := range active {
+		if _, ok := cachedByID[ifc.StableID()]; !ok {
+			missingCached = true
+			break
+		}
+	}
+	needProbe := reprobe || missingCached || len(m.ifaceCache) == 0 || time.Since(m.lastProbeAt) > 60*time.Second
 	m.mu.Unlock()
 
 	var probeByID map[string]dialer.ProbeResult
@@ -1319,25 +1633,36 @@ func newJobID() string {
 // ProbeMedia inspects a media page URL, .m3u8 playlist, or .mpd manifest
 // over an active bound interface without starting a download.
 func (m *Manager) ProbeMedia(ctx context.Context, rawURL string, headers map[string]string, playlist bool) (*media.MediaInfo, error) {
-	active, err := m.discoverFunc()
-	if err != nil || len(active) == 0 {
-		return nil, fmt.Errorf("no active physical IPv4 interface available")
-	}
+	routing, dec := m.resolveEffectiveRouting()
+	cf := m.routingClientFactory(routing, false)
 	var client *http.Client
-	for _, ifc := range active {
-		c, cErr := m.clientFactory(ifc, 15*time.Second)
-		if cErr == nil {
-			client = c
-			break
+	if routing.Mode != dialer.RoutingDirectMultiNIC {
+		c, cErr := cf(dialer.VirtualRoutingInterfaceForDecision(routing, dec), 15*time.Second)
+		if cErr != nil {
+			return nil, fmt.Errorf("failed to initialize routed HTTP client for media probe: %w", cErr)
 		}
-	}
-	if client == nil {
-		return nil, fmt.Errorf("failed to initialize HTTP client for media probe")
+		client = c
+	} else {
+		active, err := m.discoverFunc()
+		if err != nil || len(active) == 0 {
+			return nil, fmt.Errorf("no active physical IPv4 interface available")
+		}
+		for _, ifc := range active {
+			c, cErr := cf(ifc, 15*time.Second)
+			if cErr == nil {
+				client = c
+				break
+			}
+		}
+		if client == nil {
+			return nil, fmt.Errorf("failed to initialize HTTP client for media probe")
+		}
 	}
 	defer client.CloseIdleConnections()
 
 	return media.ProbeMedia(ctx, client, rawURL, headers, media.ProbeOptions{
 		PlaylistMode: playlist,
+		ProxyURL:     dialer.EffectiveProxyURLForExternalTools(routing),
 	})
 }
 
@@ -1589,6 +1914,13 @@ func (m *Manager) executeMediaJob(
 		m.mu.Unlock()
 	}
 
+	routing, _ := m.resolveEffectiveRouting()
+	cf := m.routingClientFactory(routing, job.UseChromeTLS)
+	var mon netif.Monitor
+	if routing.Mode == dialer.RoutingDirectMultiNIC {
+		mon = m.monitor
+	}
+
 	runMediaTrack := func(trackID, trackURL, protocol, outTarget string) (int64, int64, error) {
 		trackHdrs := make(map[string]string, len(hdrs))
 		for k, v := range hdrs {
@@ -1596,7 +1928,7 @@ func (m *Manager) executeMediaJob(
 		}
 
 		if protocol == "m3u8_native" || strings.HasSuffix(strings.ToLower(strings.Split(trackURL, "?")[0]), ".m3u8") {
-			client, cErr := m.clientFactory(specs[0].Interface, 15*time.Second)
+			client, cErr := cf(specs[0].Interface, 15*time.Second)
 			if cErr != nil {
 				return 0, 0, cErr
 			}
@@ -1606,7 +1938,7 @@ func (m *Manager) executeMediaJob(
 				return 0, 0, pErr
 			}
 			if pl.IsMaster && len(pl.Variants) > 0 {
-				client2, c2Err := m.clientFactory(specs[0].Interface, 15*time.Second)
+				client2, c2Err := cf(specs[0].Interface, 15*time.Second)
 				if c2Err != nil {
 					return 0, 0, c2Err
 				}
@@ -1628,7 +1960,8 @@ func (m *Manager) executeMediaJob(
 				Budget:               budget,
 				MaxConnsPerIface:     maxConns,
 				UseChromeTLS:         job.UseChromeTLS,
-				ClientFactory:        m.clientFactory,
+				Routing:              routing,
+				ClientFactory:        cf,
 				OnProgress:           emitProg,
 			})
 			if sErr != nil {
@@ -1638,7 +1971,7 @@ func (m *Manager) executeMediaJob(
 		}
 
 		if protocol == "http_dash_segments" || strings.HasSuffix(strings.ToLower(strings.Split(trackURL, "?")[0]), ".mpd") {
-			client, cErr := m.clientFactory(specs[0].Interface, 15*time.Second)
+			client, cErr := cf(specs[0].Interface, 15*time.Second)
 			if cErr != nil {
 				return 0, 0, cErr
 			}
@@ -1670,7 +2003,8 @@ func (m *Manager) executeMediaJob(
 				Budget:               budget,
 				MaxConnsPerIface:     maxConns,
 				UseChromeTLS:         job.UseChromeTLS,
-				ClientFactory:        m.clientFactory,
+				Routing:              routing,
+				ClientFactory:        cf,
 				OnProgress:           emitProg,
 			})
 			if sErr != nil {
@@ -1689,8 +2023,9 @@ func (m *Manager) executeMediaJob(
 			Budget:               budget,
 			MaxConnsPerIface:     maxConns,
 			UseChromeTLS:         job.UseChromeTLS,
-			ClientFactory:        m.clientFactory,
-			Monitor:              m.monitor,
+			Routing:              routing,
+			ClientFactory:        cf,
+			Monitor:              mon,
 			OnProgress:           emitProg,
 		})
 		if dErr != nil {

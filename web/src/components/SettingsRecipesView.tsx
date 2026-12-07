@@ -1,13 +1,15 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Gauge, Clock, Sliders, Sparkles, Save } from 'lucide-react';
 import { api } from '../api';
 import { formatSpeed } from '../format';
-import { BudgetMode, PoliteTelemetry, Recipe, Settings } from '../types';
+import { BudgetMode, PoliteTelemetry, Recipe, RoutingStatus, Settings } from '../types';
+import { RoutingModeCard } from './RoutingModeCard';
 
 interface Props {
   settings: Settings;
   recipes: Recipe[];
   polite: PoliteTelemetry | null;
+  routingStatus?: RoutingStatus | null;
   onSettingsSaved: (s: Settings) => void;
   onRecipesChanged: () => void;
 }
@@ -16,12 +18,23 @@ export const SettingsRecipesView: React.FC<Props> = ({
   settings,
   recipes,
   polite,
+  routingStatus,
   onSettingsSaved,
   onRecipesChanged,
 }) => {
   const [draft, setDraft] = useState<Settings>(settings);
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
+
+  useEffect(() => {
+    setDraft((prev) => ({
+      ...prev,
+      routing_mode: settings.routing_mode,
+      proxy_url: settings.proxy_url,
+      proxy_username: settings.proxy_username,
+      has_proxy_password: settings.has_proxy_password,
+    }));
+  }, [settings.routing_mode, settings.proxy_url, settings.proxy_username, settings.has_proxy_password]);
 
   const handleSave = async () => {
     setSaving(true);
@@ -80,6 +93,12 @@ export const SettingsRecipesView: React.FC<Props> = ({
           {savedNotice ? 'Saved!' : saving ? 'Saving...' : 'Save Settings'}
         </button>
       </div>
+
+      <RoutingModeCard
+        settings={settings}
+        routingStatus={routingStatus}
+        onSettingsSaved={onSettingsSaved}
+      />
 
       {/* Recipes Grid */}
       <div className="space-y-2.5">

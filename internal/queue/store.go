@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/nexora-dl/nexora/internal/dialer"
 	"github.com/nexora-dl/nexora/internal/engine"
 	"github.com/nexora-dl/nexora/internal/netif"
 	"github.com/nexora-dl/nexora/internal/scheduler"
@@ -50,7 +51,23 @@ type Settings struct {
 	PostQueueAction         PostQueueAction             `json:"post_queue_action"`
 	AllowPowerActions       bool                        `json:"allow_power_actions"`
 	RunOnStartup            bool                        `json:"run_on_startup"`
+	RoutingMode             dialer.RoutingMode          `json:"routing_mode"`
+	ProxyURL                string                      `json:"proxy_url,omitempty"`
+	ProxyUsername           string                      `json:"proxy_username,omitempty"`
+	ProxyPasswordEnc        string                      `json:"proxy_password_enc,omitempty"`
+	ProxyPassword           string                      `json:"proxy_password,omitempty"`
+	HasProxyPassword        bool                        `json:"has_proxy_password,omitempty"`
 	InterfacePrefs          map[string]InterfacePref    `json:"interface_prefs"`
+}
+
+// SanitizeSettingsForAPI clears any encrypted/plaintext proxy secrets while
+// setting HasProxyPassword for UI visibility.
+func SanitizeSettingsForAPI(st Settings) Settings {
+	st.HasProxyPassword = st.ProxyPasswordEnc != ""
+	st.ProxyPassword = ""
+	st.ProxyPasswordEnc = ""
+	st.RoutingMode = dialer.NormalizeRoutingMode(st.RoutingMode)
+	return st
 }
 
 // DefaultSettings returns safe production defaults.
@@ -86,6 +103,7 @@ func DefaultSettings(downloadDir string) Settings {
 			EndHHMM:   "08:00",
 		},
 		PostQueueAction: ActionNone,
+		RoutingMode:     dialer.RoutingAuto,
 		InterfacePrefs:  make(map[string]InterfacePref),
 	}
 }

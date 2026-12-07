@@ -38,6 +38,7 @@ import {
   PendingConfirmation,
   PoliteTelemetry,
   Recipe,
+  RoutingStatus,
   Settings,
   TorrentSnapshot,
 } from './types';
@@ -78,6 +79,7 @@ export const App: React.FC = () => {
   const [categories, setCategories] = useState<CategoryRule[]>([]);
   const [pendingConfs, setPendingConfs] = useState<PendingConfirmation[]>([]);
   const [interfaces, setInterfaces] = useState<InterfaceOverview[]>([]);
+  const [routingStatus, setRoutingStatus] = useState<RoutingStatus | null>(null);
   const [recipes, setRecipes] = useState<Recipe[]>([]);
   const [settings, setSettings] = useState<Settings | null>(null);
   const [polite, setPolite] = useState<PoliteTelemetry | null>(null);
@@ -106,6 +108,7 @@ export const App: React.FC = () => {
       ]);
       setJobs(jRes.jobs || []);
       setInterfaces(iRes.interfaces || []);
+      if (iRes.routing_status) setRoutingStatus(iRes.routing_status);
       setRecipes(rRes.recipes || []);
       setSettings(sRes);
       setDetectedMedia(mRes.media || []);
@@ -123,6 +126,7 @@ export const App: React.FC = () => {
       (frame) => {
         setJobs(frame.jobs || []);
         setInterfaces(frame.interfaces || []);
+        if (frame.routing_status) setRoutingStatus(frame.routing_status);
         setPolite(frame.polite || null);
         setSettings(frame.settings || null);
         if (frame.media) setDetectedMedia(frame.media);
@@ -446,6 +450,53 @@ export const App: React.FC = () => {
               {wsConnected ? 'Live' : 'Reconnecting'}
             </span>
           </div>
+          {(() => {
+            const mode = settings?.routing_mode || 'auto';
+            const exitIP = routingStatus?.exit_ip || interfaces[0]?.public_ip;
+            const reason = routingStatus?.reason;
+            const isTunneled =
+              mode === 'system_vpn' ||
+              mode === 'custom_proxy' ||
+              (mode === 'auto' && (reason === 'vpn_adapter' || reason === 'system_proxy'));
+
+            let label = 'Auto (Direct)';
+            if (mode === 'auto') {
+              if (reason === 'vpn_adapter' || reason === 'system_proxy') {
+                label = `Auto (VPN / Proxy) • ${exitIP || 'Probing...'}`;
+              } else if (reason === 'multi_nic') {
+                const count = routingStatus?.active_nic_count || interfaces.length || 2;
+                label = `Auto (Multi-NIC • ${count} NICs)`;
+              } else {
+                label = exitIP ? `Auto (Direct) • ${exitIP}` : 'Auto (Direct)';
+              }
+            } else if (mode === 'custom_proxy') {
+              label = `Custom Proxy • ${exitIP || 'Probing...'}`;
+            } else if (mode === 'system_vpn') {
+              label = `VPN / Proxy • ${exitIP || 'Probing...'}`;
+            } else {
+              label = `Direct Multi-NIC${interfaces.length > 1 ? ` • ${interfaces.length} NICs` : ''}`;
+            }
+
+            return (
+              <button
+                type="button"
+                onClick={() => setTab('interfaces')}
+                title="Click to configure Routing Mode or verify Exit IP"
+                className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border text-[11px] font-medium transition ${
+                  isTunneled
+                    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-500 dark:text-emerald-300 hover:bg-emerald-500/20'
+                    : 'bg-cyan-500/10 border-cyan-500/25 text-cyan-600 dark:text-cyan-300 hover:bg-cyan-500/20'
+                }`}
+              >
+                <span className="truncate">{label}</span>
+                <span
+                  className={`w-2 h-2 rounded-full shrink-0 ${
+                    isTunneled ? 'bg-emerald-400' : 'bg-cyan-400'
+                  }`}
+                />
+              </button>
+            );
+          })()}
           <div className="flex items-center justify-between text-slate-500">
             <span>Polite Mode</span>
             <span className={polite?.enabled ? 'text-amber-400 font-medium' : ''}>
@@ -700,6 +751,7 @@ export const App: React.FC = () => {
             <InterfacesView
               interfaces={interfaces}
               settings={settings}
+              routingStatus={routingStatus}
               onRefresh={loadInitial}
               onSettingsSaved={setSettings}
             />
@@ -714,6 +766,7 @@ export const App: React.FC = () => {
               settings={settings}
               recipes={recipes}
               polite={polite}
+              routingStatus={routingStatus}
               onSettingsSaved={setSettings}
               onRecipesChanged={loadInitial}
             />

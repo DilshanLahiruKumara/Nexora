@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/nexora-dl/nexora/internal/dialer"
 	"github.com/nexora-dl/nexora/internal/engine"
 	"github.com/nexora-dl/nexora/internal/ipc"
 	"github.com/nexora-dl/nexora/internal/media"
@@ -121,8 +122,10 @@ func NewServer(cfg Config) (*Server, error) {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/health", s.handleHealth)
+	mux.HandleFunc("/api/v1/shutdown", s.handleShutdown)
 	mux.HandleFunc("/api/v1/interfaces", s.handleInterfaces)
 	mux.HandleFunc("/api/v1/interfaces/probe", s.handleInterfacesProbe)
+	mux.HandleFunc("/api/v1/routing/test", s.handleRoutingTest)
 	mux.HandleFunc("/api/v1/preflight", s.handlePreflight)
 	mux.HandleFunc("/api/v1/jobs/pause-all", s.handlePauseAll)
 	mux.HandleFunc("/api/v1/jobs/", s.handleJobAction)
@@ -217,11 +220,22 @@ func (s *Server) Close() error {
 	}
 	s.wsMu.Unlock()
 
-	shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	shutCtx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer cancel()
 	err := s.httpSrv.Shutdown(shutCtx)
+	// Ensure any active WebSocket/streaming connections unblock immediately.
+	_ = s.httpSrv.Close()
 	RemoveDaemonInfo(s.cfg.DataDir)
-	s.wg.Wait()
+
+	done := make(chan struct{})
+	go func() {
+		s.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(1500 * time.Millisecond):
+	}
 	return err
 }
 
@@ -260,6 +274,25 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) handleShutdown(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	if f, ok := w.(http.Flusher); ok {
+		f.Flush()
+	}
+	if s.cfg.OnQuit != nil {
+		go func() {
+			time.Sleep(40 * time.Millisecond)
+			s.cfg.OnQuit()
+		}()
+	} else {
+		go func() { _ = s.Close() }()
+	}
+}
+
 func (s *Server) handleInterfaces(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -270,7 +303,10 @@ func (s *Server) handleInterfaces(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"interfaces": ifaces})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"interfaces":     ifaces,
+		"routing_status": s.cfg.Manager.RoutingStatus(r.Context()),
+	})
 }
 
 func (s *Server) handleInterfacesProbe(w http.ResponseWriter, r *http.Request) {
@@ -283,7 +319,52 @@ func (s *Server) handleInterfacesProbe(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"interfaces": ifaces})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"interfaces":     ifaces,
+		"routing_status": s.cfg.Manager.RoutingStatus(r.Context()),
+	})
+}
+
+func (s *Server) handleRoutingTest(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var body struct {
+		RoutingMode   dialer.RoutingMode `json:"routing_mode"`
+		ProxyURL      string             `json:"proxy_url"`
+		ProxyUsername string             `json:"proxy_username"`
+		ProxyPassword string             `json:"proxy_password"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	mode := dialer.NormalizeRoutingMode(body.RoutingMode)
+	override := dialer.RoutingConfig{
+		Mode:          mode,
+		ProxyURL:      strings.TrimSpace(body.ProxyURL),
+		ProxyUsername: strings.TrimSpace(body.ProxyUsername),
+		ProxyPassword: body.ProxyPassword,
+	}
+	res, dec := s.cfg.Manager.TestRouting(r.Context(), &override)
+	sysProxy := dec.SystemProxyURL
+	if sysProxy == "" && (mode == dialer.RoutingSystemVPN || dec.EffectiveMode == dialer.RoutingSystemVPN) {
+		sysProxy = dialer.SanitizedProxyDisplay(dialer.EffectiveSystemProxyURL())
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                  res.Error == "" && res.PublicIP != "",
+		"routing_mode":        mode,
+		"effective_mode":      dec.EffectiveMode,
+		"reason":              dec.Reason,
+		"vpn_adapter_name":    dec.VPNAdapterName,
+		"active_nic_count":    dec.ActiveNICCount,
+		"public_ip":           res.PublicIP,
+		"rtt_ms":              res.RTTMs,
+		"endpoint":            res.Endpoint,
+		"active_system_proxy": sysProxy,
+		"error":               res.Error,
+	})
 }
 
 func (s *Server) handlePreflight(w http.ResponseWriter, r *http.Request) {
@@ -1022,7 +1103,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		if !isTestBinary {
 			st.RunOnStartup = IsRunOnStartupEnabled()
 		}
-		writeJSON(w, http.StatusOK, st)
+		writeJSON(w, http.StatusOK, queue.SanitizeSettingsForAPI(st))
 	case http.MethodPut:
 		var st queue.Settings
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&st); err != nil {
@@ -1040,7 +1121,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		writeJSON(w, http.StatusOK, updated)
+		writeJSON(w, http.StatusOK, queue.SanitizeSettingsForAPI(updated))
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
@@ -1117,7 +1198,7 @@ func (s *Server) buildTelemetryFrame(ctx context.Context) ([]byte, error) {
 	jobs := s.cfg.Manager.ListJobs()
 	ifaces, _ := s.cfg.Manager.InterfacesSnapshot(ctx, false)
 	polite := s.cfg.Manager.PoliteTelemetry()
-	settings := s.cfg.Manager.GetSettings()
+	settings := queue.SanitizeSettingsForAPI(s.cfg.Manager.GetSettings())
 
 	var totalSpeed float64
 	needsRefreshCount := 0
@@ -1151,6 +1232,7 @@ func (s *Server) buildTelemetryFrame(ctx context.Context) ([]byte, error) {
 		"timestamp":             time.Now().UnixMilli(),
 		"jobs":                  jobs,
 		"interfaces":            ifaces,
+		"routing_status":        s.cfg.Manager.RoutingStatus(ctx),
 		"polite":                polite,
 		"settings":              settings,
 		"total_speed_bps":       totalSpeed,
