@@ -545,6 +545,10 @@ func (m *Manager) executeJob(job *Job, ar *activeRun) {
 			m.mu.Lock()
 			j, ok := m.jobs[job.ID]
 			if ok && j.Status == StatusActive {
+				if snap.FinalPath != "" && j.FinalPath != snap.FinalPath {
+					j.FinalPath = snap.FinalPath
+					j.Filename = filepath.Base(snap.FinalPath)
+				}
 				if snap.TotalSize > 0 {
 					j.TotalSize = snap.TotalSize
 				}
@@ -963,10 +967,7 @@ func (m *Manager) AddJob(req AddJobRequest) (Job, error) {
 		}
 	}
 
-	filename := storage.SanitizeFilename(req.Filename)
-	if req.Filename == "" {
-		filename = storage.ResolveFilename(req.URL, "")
-	}
+	filename := storage.ResolveFilenameWithHint(req.URL, "", req.Filename)
 	catRules, _ := m.store.LoadCategories()
 	cat := req.Category
 	var rememberedDir string
@@ -2395,10 +2396,7 @@ func (m *Manager) ReorderQueueJobs(queueID string, jobIDs []string) error {
 // QueuePendingConfirmation parks a browser-intercepted download until the user
 // confirms it in the IDM-style Download File Info modal.
 func (m *Manager) QueuePendingConfirmation(req AddJobRequest) PendingConfirmation {
-	filename := storage.SanitizeFilename(req.Filename)
-	if req.Filename == "" {
-		filename = storage.ResolveFilename(req.URL, "")
-	}
+	filename := storage.ResolveFilenameWithHint(req.URL, "", req.Filename)
 	rules, _ := m.store.LoadCategories()
 	cat, _ := CategorizeWithRules(filename, req.URL, "", rules)
 
@@ -2433,8 +2431,12 @@ func (m *Manager) QueuePendingConfirmation(req AddJobRequest) PendingConfirmatio
 		if rep.TotalSize > 0 {
 			cur.EstimatedSize = rep.TotalSize
 		}
-		if cur.SuggestedName == "" && rep.Filename != "" {
+		if rep.Filename != "" && !storage.LooksLikeOpaqueFilename(rep.Filename) &&
+			(cur.SuggestedName == "" || storage.LooksLikeOpaqueFilename(cur.SuggestedName)) {
 			cur.SuggestedName = rep.Filename
+			if cat != "" {
+				cur.SuggestedCat = cat
+			}
 		}
 		if (cur.SuggestedCat == "" || cur.SuggestedCat == CategoryOther) && cat != "" {
 			cur.SuggestedCat = cat

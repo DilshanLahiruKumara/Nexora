@@ -53,9 +53,73 @@ export function extractExtension(filenameOrUrl: string): string {
   return '';
 }
 
+const UUID_OR_HEX_RE = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{24,})$/i;
+
+export function looksLikeOpaqueFilename(name: string): boolean {
+  const cleaned = name.replace(/\\/g, '/').split('/').pop()?.trim() || '';
+  if (!cleaned || cleaned === '.' || cleaned === '..') return true;
+  const lower = cleaned.toLowerCase();
+  if (lower === 'download.bin' || lower === 'download') return true;
+  const ext = extractExtension(cleaned);
+  if (!ext) return true;
+  const stem = cleaned.slice(0, cleaned.length - ext.length);
+  return UUID_OR_HEX_RE.test(stem);
+}
+
+export function extractFilenameFromContentDisposition(cd: string): string {
+  const trimmed = cd.trim();
+  if (!trimmed) return '';
+  const parts = trimmed.split(';');
+  let fallback = '';
+  for (const rawPart of parts) {
+    const part = rawPart.trim();
+    const lower = part.toLowerCase();
+    if (lower.startsWith('filename*=')) {
+      let val = part.slice('filename*='.length).trim().replace(/^["']|["']$/g, '');
+      const idx = val.indexOf("''");
+      if (idx >= 0) val = val.slice(idx + 2);
+      try {
+        const decoded = decodeURIComponent(val).trim();
+        if (decoded) return decoded;
+      } catch {
+        if (val) return val;
+      }
+    } else if (lower.startsWith('filename=') && !fallback) {
+      let val = part.slice('filename='.length).trim().replace(/^["']|["']$/g, '');
+      if (val) {
+        try {
+          fallback = val.includes('%') ? decodeURIComponent(val).trim() : val;
+        } catch {
+          fallback = val;
+        }
+      }
+    }
+  }
+  return fallback;
+}
+
 export function extractFilenameFromUrl(rawUrl: string): string {
   try {
     const u = new URL(rawUrl);
+    const lowerParams = new Map<string, string>();
+    u.searchParams.forEach((v, k) => {
+      const kl = k.trim().toLowerCase();
+      if (v && !lowerParams.has(kl)) lowerParams.set(kl, v);
+    });
+
+    const rcd = lowerParams.get('response-content-disposition');
+    if (rcd) {
+      const fromCD = extractFilenameFromContentDisposition(rcd);
+      if (fromCD) return fromCD;
+    }
+
+    for (const key of ['filename', 'file', 'name']) {
+      const val = lowerParams.get(key)?.trim().replace(/^["']|["']$/g, '');
+      if (val && !/^https?:\/\//i.test(val)) {
+        return val;
+      }
+    }
+
     const parts = u.pathname.split('/').filter(Boolean);
     const last = parts[parts.length - 1];
     if (last) return decodeURIComponent(last);
@@ -63,6 +127,20 @@ export function extractFilenameFromUrl(rawUrl: string): string {
     // fallback below
   }
   return '';
+}
+
+export function resolveBestDownloadFilename(rawUrl: string, browserFilename?: string): string {
+  const fromQueryUrl = extractFilenameFromUrl(rawUrl);
+  const browserBase = browserFilename ? browserFilename.split(/[\\/]/).pop()?.trim() || '' : '';
+  if (fromQueryUrl && !looksLikeOpaqueFilename(fromQueryUrl)) {
+    if (!browserBase || looksLikeOpaqueFilename(browserBase)) {
+      return fromQueryUrl;
+    }
+  }
+  if (browserBase && !looksLikeOpaqueFilename(browserBase)) {
+    return browserBase;
+  }
+  return fromQueryUrl || browserBase;
 }
 
 export function isSupportedHttpUrl(rawUrl: string): boolean {

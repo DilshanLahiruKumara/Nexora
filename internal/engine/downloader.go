@@ -1420,7 +1420,25 @@ func closeAllClientIdles(rts []*ifaceRuntime) {
 
 func resolveOutputPath(explicitPath, outputDir, suggestedName string) (string, error) {
 	if explicitPath != "" {
-		return filepath.Abs(explicitPath)
+		absExplicit, err := filepath.Abs(explicitPath)
+		if err != nil {
+			return "", err
+		}
+		// If queued with an opaque UUID/extensionless name before redirect headers arrived,
+		// upgrade to the resolved real filename cleanly as long as no partial state exists yet.
+		if suggestedName != "" &&
+			storage.LooksLikeOpaqueFilename(filepath.Base(absExplicit)) &&
+			!storage.LooksLikeOpaqueFilename(suggestedName) {
+			partPath := storage.TempPathFor(absExplicit)
+			dbPath := storage.JournalPathFor(absExplicit)
+			_, errPart := os.Stat(partPath)
+			_, errDB := os.Stat(dbPath)
+			_, errFinal := os.Stat(absExplicit)
+			if os.IsNotExist(errPart) && os.IsNotExist(errDB) && os.IsNotExist(errFinal) {
+				return filepath.Abs(filepath.Join(filepath.Dir(absExplicit), storage.SanitizeFilename(suggestedName)))
+			}
+		}
+		return absExplicit, nil
 	}
 	dir := outputDir
 	if dir == "" {

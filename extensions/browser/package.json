@@ -1,6 +1,6 @@
 {
   "name": "nexora-browser-extension",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "private": true,
   "description": "Nexora Download Manager & Media Detector Manifest V3 Extension",
   "type": "module",

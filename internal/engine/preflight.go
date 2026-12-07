@@ -90,7 +90,7 @@ func PreflightWithHeaders(ctx context.Context, client *http.Client, rawURL strin
 		} else if total > 0 {
 			info.TotalSize = total
 		}
-		info.SuggestedFilename = storage.ResolveFilename(resolved, info.ContentDisposition)
+		info.SuggestedFilename = resolveBestPreflightFilename(rawURL, resolved, info.ContentDisposition)
 		return info, nil
 
 	case http.StatusOK:
@@ -99,7 +99,7 @@ func PreflightWithHeaders(ctx context.Context, client *http.Client, rawURL strin
 		if resp.ContentLength >= 0 {
 			info.TotalSize = resp.ContentLength
 		}
-		info.SuggestedFilename = storage.ResolveFilename(resolved, info.ContentDisposition)
+		info.SuggestedFilename = resolveBestPreflightFilename(rawURL, resolved, info.ContentDisposition)
 		return info, nil
 
 	case http.StatusRequestedRangeNotSatisfiable, http.StatusMethodNotAllowed, http.StatusNotImplemented:
@@ -157,8 +157,18 @@ func preflightHEAD(ctx context.Context, client *http.Client, rawURL string, head
 		ETag:               strings.TrimSpace(resp.Header.Get("ETag")),
 		LastModified:       strings.TrimSpace(resp.Header.Get("Last-Modified")),
 		ContentDisposition: cd,
-		SuggestedFilename:  storage.ResolveFilename(resolved, cd),
+		SuggestedFilename:  resolveBestPreflightFilename(rawURL, resolved, cd),
 	}, nil
+}
+
+func resolveBestPreflightFilename(rawURL, resolvedURL, cd string) string {
+	best := storage.ResolveFilename(resolvedURL, cd)
+	if storage.LooksLikeOpaqueFilename(best) && rawURL != "" && rawURL != resolvedURL {
+		if orig := storage.ResolveFilename(rawURL, cd); !storage.LooksLikeOpaqueFilename(orig) {
+			return orig
+		}
+	}
+	return best
 }
 
 // ResolveInterfaceURL resolves redirects independently on a specific interface

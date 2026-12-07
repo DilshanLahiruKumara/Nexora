@@ -162,6 +162,30 @@ func TestResolveFilenameRFC6266AndSanitize(t *testing.T) {
 			cd:   "",
 			want: "ubuntu 24.04.iso",
 		},
+		{
+			name: "github release response-content-disposition overrides uuid path",
+			url:  "https://release-assets.githubusercontent.com/github-production-release-asset/12345/0f08bf78-f20b-4f98-be75-193f4dc74c4f?X-Amz-Signature=deadbeef&response-content-disposition=attachment%3B%20filename%3Dnexora-v1.2.0-windows-amd64-portable.zip",
+			cd:   "",
+			want: "nexora-v1.2.0-windows-amd64-portable.zip",
+		},
+		{
+			name: "query filename fallback",
+			url:  "https://cdn.example.com/download/blob-9999?filename=setup-installer.exe",
+			cd:   "",
+			want: "setup-installer.exe",
+		},
+		{
+			name: "query file fallback",
+			url:  "https://cdn.example.com/dl?file=archive%20v2.tar.gz",
+			cd:   "",
+			want: "archive v2.tar.gz",
+		},
+		{
+			name: "header overrides query and uuid path",
+			url:  "https://release-assets.githubusercontent.com/0f08bf78-f20b-4f98-be75-193f4dc74c4f?filename=query.zip",
+			cd:   `attachment; filename="header-wins.zip"`,
+			want: "header-wins.zip",
+		},
 	}
 
 	for _, tc := range tests {
@@ -170,6 +194,21 @@ func TestResolveFilenameRFC6266AndSanitize(t *testing.T) {
 				t.Fatalf("ResolveFilename(%q, %q) = %q, want %q", tc.url, tc.cd, got, tc.want)
 			}
 		})
+	}
+
+	// Browser hint priority tests
+	ghURL := "https://release-assets.githubusercontent.com/asset/0f08bf78-f20b-4f98-be75-193f4dc74c4f?response-content-disposition=attachment%3B%20filename%3Dnexora-v1.2.0-windows-amd64-portable.zip"
+	if got := ResolveFilenameWithHint(ghURL, "", "0f08bf78-f20b-4f98-be75-193f4dc74c4f"); got != "nexora-v1.2.0-windows-amd64-portable.zip" {
+		t.Fatalf("ResolveFilenameWithHint github opaque hint = %q", got)
+	}
+	if got := ResolveFilenameWithHint("https://cdn.example.com/0f08bf78-f20b-4f98-be75-193f4dc74c4f", "", "browser-suggested.mkv"); got != "browser-suggested.mkv" {
+		t.Fatalf("ResolveFilenameWithHint browser hint fallback = %q", got)
+	}
+	if !LooksLikeOpaqueFilename("0f08bf78-f20b-4f98-be75-193f4dc74c4f") || !LooksLikeOpaqueFilename("download.bin") {
+		t.Fatalf("expected UUID and download.bin to be detected as opaque filenames")
+	}
+	if LooksLikeOpaqueFilename("nexora-v1.2.0-windows-amd64-portable.zip") {
+		t.Fatalf("did not expect real zip filename to be flagged opaque")
 	}
 }
 

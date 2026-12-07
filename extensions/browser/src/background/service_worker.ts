@@ -3,6 +3,7 @@ import {
   extractFilenameFromUrl,
   isSupportedHttpUrl,
   loadInterceptionSettings,
+  resolveBestDownloadFilename,
   saveInterceptionSettings,
   shouldInterceptDownload,
 } from '../shared/interception';
@@ -205,7 +206,7 @@ chrome.downloads.onCreated.addListener((item) => {
     try {
       await syncCaptureRules(false);
       const settings = await loadInterceptionSettings();
-      const filename = item.filename || extractFilenameFromUrl(targetUrl);
+      const filename = resolveBestDownloadFilename(targetUrl, item.filename);
       if (!shouldInterceptDownload(targetUrl, filename, item.fileSize, item.mime || '', settings)) {
         return;
       }
@@ -220,7 +221,7 @@ chrome.downloads.onCreated.addListener((item) => {
       const headers = await collectRequestHeaders(targetUrl, item.referrer);
       const resp = await sendAddDownload({
         url: targetUrl,
-        filename: filename ? filename.split(/[\\/]/).pop() : undefined,
+        filename: filename || undefined,
         source_page_url: item.referrer || undefined,
         content_length: item.fileSize > 0 ? item.fileSize : undefined,
         mime_type: item.mime || undefined,
@@ -262,10 +263,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         ]);
         const tabId = activeTabs[0]?.id ?? -1;
         const media = tabId >= 0 ? Array.from(tabMedia.get(tabId)?.values() || []) : [];
+        const rawProgress = progressResp?.payload?.items || [];
+        const activeProgress =
+          (pingResp?.payload?.active_jobs ?? 0) === 0
+            ? []
+            : rawProgress.filter(
+                (it) => it.status === 'active' || it.status === 'queued' || it.status === 'muxing'
+              );
         sendResponse({
           settings,
           daemon: pingResp,
-          progress: progressResp?.payload?.items || [],
+          progress: activeProgress,
           media: media.sort((a, b) => b.detected_at - a.detected_at),
         });
         return;

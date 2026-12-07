@@ -105,3 +105,31 @@ func TestSettingsCaptureRulesPersistence(t *testing.T) {
 		t.Fatalf("unexpected persisted ExcludedSites: %v", reloaded.ExcludedSites)
 	}
 }
+
+func TestQueuePendingConfirmationRedirectedGitHubAssetFilename(t *testing.T) {
+	dir := t.TempDir()
+	st, err := OpenStore(filepath.Join(dir, "queue.db"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer st.Close()
+
+	mgr, err := NewManager(ManagerOptions{Store: st})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	ghURL := "https://release-assets.githubusercontent.com/github-production-release-asset/12345/0f08bf78-f20b-4f98-be75-193f4dc74c4f?response-content-disposition=attachment%3B%20filename%3Dnexora-v1.2.0-windows-amd64-portable.zip"
+	pc := mgr.QueuePendingConfirmation(AddJobRequest{
+		URL:      ghURL,
+		Filename: "0f08bf78-f20b-4f98-be75-193f4dc74c4f",
+	})
+
+	if pc.SuggestedName != "nexora-v1.2.0-windows-amd64-portable.zip" {
+		t.Fatalf("SuggestedName = %q, want nexora-v1.2.0-windows-amd64-portable.zip", pc.SuggestedName)
+	}
+	if pc.SuggestedCat != CategoryArchives {
+		t.Fatalf("SuggestedCat = %q, want %q", pc.SuggestedCat, CategoryArchives)
+	}
+}

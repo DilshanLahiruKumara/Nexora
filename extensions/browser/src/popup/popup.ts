@@ -49,113 +49,149 @@ async function render(): Promise<void> {
     drawerArrow.classList.toggle('chevron-open', !hidden);
   });
 
-  const state = (await chrome.runtime.sendMessage({ action: 'getPopupState' })) as PopupStateResponse;
-  const s = state?.settings;
-
-  const bindToggle = (el: HTMLInputElement, key: keyof InterceptionSettings, defVal: boolean) => {
-    el.checked = s?.[key] !== undefined ? Boolean(s[key]) : defVal;
-    el.addEventListener('change', () => {
-      chrome.runtime.sendMessage({ action: 'updateSettings', patch: { [key]: el.checked } });
-    });
-  };
-
-  bindToggle(toggleIntercept, 'enabled', true);
-  bindToggle(toggleVideoPanel, 'videoFloatingPanel', true);
-  bindToggle(toggleBatchBtn, 'batchSelectionButton', true);
-  bindToggle(toggleMiniProgress, 'miniProgressOverlay', false);
-
-  if (state?.daemon?.ok && state.daemon.payload) {
-    statusPill.textContent = 'Connected';
-    statusPill.className = 'pill pill-ok';
-    statusError.classList.add('hidden');
-    statActive.textContent = String(state.daemon.payload.active_jobs ?? 0);
-    statCompleted.textContent = String(state.daemon.payload.completed_jobs ?? 0);
-    statRoute.textContent = state.daemon.payload.routing_label || 'Smart Auto';
-  } else {
-    statusPill.textContent = 'Offline';
-    statusPill.className = 'pill pill-offline';
-    statusError.textContent =
-      state?.daemon?.error ||
-      'Native host offline. Check Settings -> Browser Integration Status or run: nexora install-native-host --auto';
-    statusError.classList.remove('hidden');
-  }
-
-  const activeItems = state?.progress || [];
-  if (activeItems.length > 0) {
-    const first = activeItems[0];
-    const pct =
-      first.total_size > 0
-        ? Math.min(100, (first.downloaded_bytes / first.total_size) * 100)
-        : 0;
-    liveCard.classList.remove('hidden');
-    liveName.textContent = first.filename;
-    livePct.textContent = `${pct.toFixed(0)}% • ${formatSize(first.speed_bps)}/s`;
-    liveBar.style.width = `${pct}%`;
-  } else {
-    liveCard.classList.add('hidden');
-  }
-
-  const items = state?.media || [];
-  mediaCount.textContent = String(items.length);
-  mediaList.innerHTML = '';
-
-  if (items.length === 0) {
-    const empty = document.createElement('div');
-    empty.className = 'empty';
-    empty.textContent = 'No HTML5 media streams detected on this tab yet.';
-    mediaList.appendChild(empty);
-  } else {
-    for (const item of items) {
-      const row = document.createElement('div');
-      row.className = 'media-item';
-
-      const info = document.createElement('div');
-      info.className = 'media-info';
-
-      const name = document.createElement('div');
-      name.className = 'media-name';
-      name.textContent = item.filename || item.url;
-      name.title = item.url;
-
-      const chips = document.createElement('div');
-      chips.className = 'media-chips';
-      const fmtChip = document.createElement('span');
-      fmtChip.className = 'chip';
-      fmtChip.textContent = (item.mime_type || 'media').split('/').pop() || 'stream';
-      const szChip = document.createElement('span');
-      szChip.className = 'chip';
-      szChip.textContent = formatSize(item.content_length);
-      chips.appendChild(fmtChip);
-      chips.appendChild(szChip);
-
-      info.appendChild(name);
-      info.appendChild(chips);
-
-      const btn = document.createElement('button');
-      btn.className = 'btn-send';
-      btn.textContent = 'Download';
-      btn.addEventListener('click', async () => {
-        btn.disabled = true;
-        btn.textContent = 'Sending...';
-        const res = (await chrome.runtime.sendMessage({
-          action: 'downloadMediaItem',
-          item,
-        })) as IpcResponse;
-        btn.textContent = res?.ok ? 'Sent' : 'Retry';
-        if (!res?.ok) btn.disabled = false;
-      });
-
-      row.appendChild(info);
-      row.appendChild(btn);
-      mediaList.appendChild(row);
-    }
-  }
-
   openUIBtn.addEventListener('click', async () => {
     openUIBtn.disabled = true;
     await chrome.runtime.sendMessage({ action: 'openUI' });
     openUIBtn.disabled = false;
   });
+
+  let togglesInitialized = false;
+  let lastMediaSignature = '';
+
+  const applyState = (state: PopupStateResponse | undefined) => {
+    const s = state?.settings;
+
+    const bindToggle = (el: HTMLInputElement, key: keyof InterceptionSettings, defVal: boolean) => {
+      el.checked = s?.[key] !== undefined ? Boolean(s[key]) : defVal;
+      if (!togglesInitialized) {
+        el.addEventListener('change', () => {
+          chrome.runtime.sendMessage({ action: 'updateSettings', patch: { [key]: el.checked } });
+        });
+      }
+    };
+
+    bindToggle(toggleIntercept, 'enabled', true);
+    bindToggle(toggleVideoPanel, 'videoFloatingPanel', true);
+    bindToggle(toggleBatchBtn, 'batchSelectionButton', true);
+    bindToggle(toggleMiniProgress, 'miniProgressOverlay', false);
+    togglesInitialized = true;
+
+    const activeJobsCount = state?.daemon?.payload?.active_jobs ?? 0;
+
+    if (state?.daemon?.ok && state.daemon.payload) {
+      statusPill.textContent = 'Connected';
+      statusPill.className = 'pill pill-ok';
+      statusError.classList.add('hidden');
+      statActive.textContent = String(activeJobsCount);
+      statCompleted.textContent = String(state.daemon.payload.completed_jobs ?? 0);
+      statRoute.textContent = state.daemon.payload.routing_label || 'Smart Auto';
+    } else {
+      statusPill.textContent = 'Offline';
+      statusPill.className = 'pill pill-offline';
+      statusError.textContent =
+        state?.daemon?.error ||
+        'Native host offline. Check Settings -> Browser Integration Status or run: nexora install-native-host --auto';
+      statusError.classList.remove('hidden');
+    }
+
+    // Strictly drop completed/failed/cancelled items and hide card immediately once active count is 0.
+    const activeItems =
+      activeJobsCount > 0
+        ? (state?.progress || []).filter(
+            (it) => it.status === 'active' || it.status === 'queued' || it.status === 'muxing'
+          )
+        : [];
+
+    if (activeItems.length > 0) {
+      const first = activeItems[0];
+      const pct =
+        first.total_size > 0
+          ? Math.min(100, (first.downloaded_bytes / first.total_size) * 100)
+          : 0;
+      liveCard.classList.remove('hidden');
+      liveName.textContent = first.filename;
+      livePct.textContent = `${pct.toFixed(0)}% • ${formatSize(first.speed_bps)}/s`;
+      liveBar.style.width = `${pct}%`;
+    } else {
+      liveCard.classList.add('hidden');
+      liveBar.style.width = '0%';
+    }
+
+    const items = state?.media || [];
+    const sig = items.map((i) => i.id).join('|');
+    if (sig !== lastMediaSignature || mediaList.children.length === 0) {
+      lastMediaSignature = sig;
+      mediaCount.textContent = String(items.length);
+      mediaList.innerHTML = '';
+
+      if (items.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'empty';
+        empty.textContent = 'No HTML5 media streams detected on this tab yet.';
+        mediaList.appendChild(empty);
+      } else {
+        for (const item of items) {
+          const row = document.createElement('div');
+          row.className = 'media-item';
+
+          const info = document.createElement('div');
+          info.className = 'media-info';
+
+          const name = document.createElement('div');
+          name.className = 'media-name';
+          name.textContent = item.filename || item.url;
+          name.title = item.url;
+
+          const chips = document.createElement('div');
+          chips.className = 'media-chips';
+          const fmtChip = document.createElement('span');
+          fmtChip.className = 'chip';
+          fmtChip.textContent = (item.mime_type || 'media').split('/').pop() || 'stream';
+          const szChip = document.createElement('span');
+          szChip.className = 'chip';
+          szChip.textContent = formatSize(item.content_length);
+          chips.appendChild(fmtChip);
+          chips.appendChild(szChip);
+
+          info.appendChild(name);
+          info.appendChild(chips);
+
+          const btn = document.createElement('button');
+          btn.className = 'btn-send';
+          btn.textContent = 'Download';
+          btn.addEventListener('click', async () => {
+            btn.disabled = true;
+            btn.textContent = 'Sending...';
+            const res = (await chrome.runtime.sendMessage({
+              action: 'downloadMediaItem',
+              item,
+            })) as IpcResponse;
+            btn.textContent = res?.ok ? 'Sent' : 'Retry';
+            if (!res?.ok) btn.disabled = false;
+          });
+
+          row.appendChild(info);
+          row.appendChild(btn);
+          mediaList.appendChild(row);
+        }
+      }
+    }
+  };
+
+  const refreshState = async () => {
+    try {
+      const state = (await chrome.runtime.sendMessage({ action: 'getPopupState' })) as PopupStateResponse;
+      applyState(state);
+    } catch {
+      // ignore transient disconnect
+    }
+  };
+
+  await refreshState();
+  const pollTimer = window.setInterval(() => {
+    refreshState().catch(() => {});
+  }, 1000);
+  window.addEventListener('unload', () => window.clearInterval(pollTimer));
 }
 
 document.addEventListener('DOMContentLoaded', () => {

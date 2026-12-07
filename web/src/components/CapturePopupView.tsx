@@ -95,6 +95,8 @@ export const CapturePopupView: React.FC<Props> = ({
   const [submitting, setSubmitting] = useState(false);
   const [errMsg, setErrMsg] = useState('');
   const initializedRef = useRef(false);
+  const userEditedNameRef = useRef(false);
+  const userEditedCatRef = useRef(false);
 
   useEffect(() => {
     nativeSetTitle('Download File Info — Nexora');
@@ -112,6 +114,13 @@ export const CapturePopupView: React.FC<Props> = ({
           setFilename(res.suggested_name || res.request.filename || 'download');
           setCategory(res.suggested_category || 'Other');
           setDescription(res.request.source_page_url || '');
+        } else {
+          if (!userEditedNameRef.current && res.suggested_name) {
+            setFilename(res.suggested_name);
+          }
+          if (!userEditedCatRef.current && res.suggested_category) {
+            setCategory(res.suggested_category);
+          }
         }
       } catch {
         // ignore if already confirmed or unavailable
@@ -133,6 +142,13 @@ export const CapturePopupView: React.FC<Props> = ({
       setFilename(pendingFromWS.suggested_name || pendingFromWS.request.filename || 'download');
       setCategory(pendingFromWS.suggested_category || 'Other');
       setDescription(pendingFromWS.request.source_page_url || '');
+    } else {
+      if (!userEditedNameRef.current && pendingFromWS.suggested_name) {
+        setFilename(pendingFromWS.suggested_name);
+      }
+      if (!userEditedCatRef.current && pendingFromWS.suggested_category) {
+        setCategory(pendingFromWS.suggested_category);
+      }
     }
   }, [pendingFromWS]);
 
@@ -291,7 +307,10 @@ export const CapturePopupView: React.FC<Props> = ({
               <input
                 type="text"
                 value={filename}
-                onChange={(e) => setFilename(e.target.value)}
+                onChange={(e) => {
+                  userEditedNameRef.current = true;
+                  setFilename(e.target.value);
+                }}
                 className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800 focus:border-cyan-500/60 focus:outline-none text-slate-100"
               />
             </div>
@@ -300,7 +319,10 @@ export const CapturePopupView: React.FC<Props> = ({
               <div className="flex items-center gap-1">
                 <select
                   value={category}
-                  onChange={(e) => setCategory(e.target.value)}
+                  onChange={(e) => {
+                    userEditedCatRef.current = true;
+                    setCategory(e.target.value);
+                  }}
                   className="flex-1 min-w-0 px-2 py-1.5 rounded-lg bg-slate-900 border border-slate-800 focus:border-cyan-500/60 focus:outline-none text-slate-100"
                 >
                   {categories.map((c) => (

@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -14,33 +15,166 @@ var windowsReservedNames = map[string]struct{}{
 	"LPT1": {}, "LPT2": {}, "LPT3": {}, "LPT4": {}, "LPT5": {}, "LPT6": {}, "LPT7": {}, "LPT8": {}, "LPT9": {},
 }
 
-// ResolveFilename chooses and sanitizes a safe local filename from an HTTP
-// Content-Disposition header (supporting RFC 6266 filename*=) or URL path.
-func ResolveFilename(rawURL, contentDisposition string) string {
-	var candidate string
+var (
+	uuidRegex = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	hexRegex  = regexp.MustCompile(`(?i)^[0-9a-f]{24,}$`)
+)
 
-	if contentDisposition != "" {
-		if _, params, err := mime.ParseMediaType(contentDisposition); err == nil {
-			if fn := strings.TrimSpace(params["filename"]); fn != "" {
-				candidate = fn
+// ExtractFilenameFromContentDisposition extracts a filename from HTTP
+// Content-Disposition headers, supporting RFC 5987 filename*=UTF-8''... and
+// quoted/unquoted filename= parameters.
+func ExtractFilenameFromContentDisposition(cd string) string {
+	cd = strings.TrimSpace(cd)
+	if cd == "" {
+		return ""
+	}
+	if _, params, err := mime.ParseMediaType(cd); err == nil {
+		if fn := strings.TrimSpace(params["filename"]); fn != "" {
+			return fn
+		}
+	}
+
+	// Fallback scanner when CDNs emit unquoted values containing spaces/special chars.
+	parts := strings.Split(cd, ";")
+	var quotedFallback string
+	for _, rawPart := range parts {
+		part := strings.TrimSpace(rawPart)
+		lower := strings.ToLower(part)
+		if strings.HasPrefix(lower, "filename*=") {
+			val := strings.TrimSpace(part[len("filename*="):])
+			val = strings.Trim(val, `"'`)
+			// Format: UTF-8''encoded-name
+			if idx := strings.Index(val, "''"); idx >= 0 {
+				val = val[idx+2:]
+			}
+			if decoded, err := url.PathUnescape(val); err == nil && strings.TrimSpace(decoded) != "" {
+				return strings.TrimSpace(decoded)
+			}
+			if val != "" {
+				return val
+			}
+		} else if strings.HasPrefix(lower, "filename=") && quotedFallback == "" {
+			val := strings.TrimSpace(part[len("filename="):])
+			val = strings.Trim(val, `"'`)
+			if val != "" {
+				if decoded, err := url.PathUnescape(val); err == nil && strings.Contains(val, "%") {
+					quotedFallback = strings.TrimSpace(decoded)
+				} else {
+					quotedFallback = val
+				}
+			}
+		}
+	}
+	return quotedFallback
+}
+
+// ExtractFilenameFromURLQuery inspects signed/redirected CDN URL query parameters
+// such as response-content-disposition, filename, file, and name.
+func ExtractFilenameFromURLQuery(rawURL string) string {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return ""
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	q := u.Query()
+	if len(q) == 0 {
+		return ""
+	}
+
+	// Normalize keys case-insensitively while preserving first value.
+	lowerQuery := make(map[string]string, len(q))
+	for k, vals := range q {
+		if len(vals) > 0 && strings.TrimSpace(vals[0]) != "" {
+			kl := strings.ToLower(strings.TrimSpace(k))
+			if _, exists := lowerQuery[kl]; !exists {
+				lowerQuery[kl] = vals[0]
 			}
 		}
 	}
 
-	if candidate == "" && rawURL != "" {
+	if rcd := lowerQuery["response-content-disposition"]; rcd != "" {
+		if fn := ExtractFilenameFromContentDisposition(rcd); fn != "" {
+			return fn
+		}
+	}
+
+	for _, key := range []string{"filename", "file", "name"} {
+		if val := strings.TrimSpace(lowerQuery[key]); val != "" {
+			val = strings.Trim(val, `"'`)
+			if val != "" && !strings.HasPrefix(strings.ToLower(val), "http") {
+				return val
+			}
+		}
+	}
+	return ""
+}
+
+// LooksLikeOpaqueFilename returns true when name is empty, generic ("download.bin"),
+// extensionless, a UUID (e.g. GitHub release asset object ID), or a long hex hash.
+func LooksLikeOpaqueFilename(name string) bool {
+	cleaned := strings.TrimSpace(strings.ReplaceAll(name, "\\", "/"))
+	cleaned = path.Base(cleaned)
+	if cleaned == "" || cleaned == "." || cleaned == ".." || cleaned == "/" {
+		return true
+	}
+	if strings.EqualFold(cleaned, "download.bin") || strings.EqualFold(cleaned, "download") {
+		return true
+	}
+	ext := filepath.Ext(cleaned)
+	if ext == "" {
+		return true
+	}
+	stem := strings.TrimSuffix(cleaned, ext)
+	return uuidRegex.MatchString(stem) || hexRegex.MatchString(stem)
+}
+
+// ResolveFilename chooses and sanitizes a safe local filename using strict priority:
+//  1. HTTP Content-Disposition header
+//  2. URL query parameters (response-content-disposition, filename, file, name)
+//  3. URL path basename
+func ResolveFilename(rawURL, contentDisposition string) string {
+	return ResolveFilenameWithHint(rawURL, contentDisposition, "")
+}
+
+// ResolveFilenameWithHint chooses and sanitizes a safe local filename using strict priority:
+//  1. HTTP Content-Disposition header
+//  2. URL query parameters (response-content-disposition, filename, file, name)
+//  3. Browser-supplied suggested filename (browserHint)
+//  4. Final URL path basename
+func ResolveFilenameWithHint(rawURL, contentDisposition, browserHint string) string {
+	if fn := ExtractFilenameFromContentDisposition(contentDisposition); fn != "" {
+		return SanitizeFilename(fn)
+	}
+	if fn := ExtractFilenameFromURLQuery(rawURL); fn != "" {
+		return SanitizeFilename(fn)
+	}
+
+	var urlPathCandidate string
+	if rawURL != "" {
 		if u, err := url.Parse(rawURL); err == nil {
 			base := path.Base(strings.TrimSpace(u.Path))
 			if base != "" && base != "." && base != "/" {
 				if unescaped, err := url.PathUnescape(base); err == nil && unescaped != "" {
-					candidate = unescaped
+					urlPathCandidate = unescaped
 				} else {
-					candidate = base
+					urlPathCandidate = base
 				}
 			}
 		}
 	}
 
-	return SanitizeFilename(candidate)
+	hint := strings.TrimSpace(strings.ReplaceAll(browserHint, "\\", "/"))
+	hintBase := path.Base(hint)
+	if hintBase != "" && hintBase != "." && hintBase != ".." && hintBase != "/" {
+		if !LooksLikeOpaqueFilename(hintBase) || LooksLikeOpaqueFilename(urlPathCandidate) {
+			return SanitizeFilename(hintBase)
+		}
+	}
+
+	return SanitizeFilename(urlPathCandidate)
 }
 
 // SanitizeFilename strips directory traversal, Windows-illegal characters,
