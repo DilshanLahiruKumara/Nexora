@@ -1,4 +1,12 @@
-export type JobStatus = 'queued' | 'active' | 'paused' | 'needs_refresh' | 'completed' | 'failed' | 'canceled';
+export type JobStatus =
+  | 'queued'
+  | 'active'
+  | 'muxing'
+  | 'paused'
+  | 'needs_refresh'
+  | 'completed'
+  | 'failed'
+  | 'canceled';
 
 export type BudgetMode = 'primary_only' | 'tail_rescue' | 'full_aggregate';
 
@@ -48,6 +56,10 @@ export interface Job {
   scheduled_only: boolean;
   source_page_url?: string;
   has_auth_headers?: boolean;
+  mux_progress?: number;
+  media_kind?: string;
+  convert_preset?: string;
+  use_chrome_tls?: boolean;
   sha256?: string;
   error?: string;
   created_at: number;
@@ -173,6 +185,82 @@ export interface PreflightResponse {
   download_dir: string;
 }
 
+export interface DetectedMedia {
+  id: string;
+  url: string;
+  filename?: string;
+  mime_type?: string;
+  content_length?: number;
+  source_page_url?: string;
+  tab_title?: string;
+  detected_at: number;
+}
+
+export interface MediaFormat {
+  format_id: string;
+  ext: string;
+  url: string;
+  protocol?: string;
+  width?: number;
+  height?: number;
+  fps?: number;
+  vcodec?: string;
+  acodec?: string;
+  tbr_kbps?: number;
+  filesize?: number;
+  filesize_approx?: number;
+  has_video: boolean;
+  has_audio: boolean;
+  label: string;
+}
+
+export interface SubtitleTrack {
+  lang: string;
+  ext: string;
+  url: string;
+  name?: string;
+}
+
+export interface PlaylistEntry {
+  id: string;
+  title: string;
+  url: string;
+  duration?: number;
+}
+
+export interface MediaInfo {
+  id?: string;
+  title: string;
+  extractor: string;
+  webpage_url: string;
+  direct_kind: string;
+  uploader?: string;
+  duration?: number;
+  thumbnail?: string;
+  is_live?: boolean;
+  has_drm?: boolean;
+  formats: MediaFormat[];
+  subtitles?: SubtitleTrack[];
+  playlist_count?: number;
+  entries?: PlaylistEntry[];
+}
+
+export interface ToolStatus {
+  name: string;
+  available: boolean;
+  path?: string;
+  source?: string;
+  version?: string;
+  error?: string;
+}
+
+export interface ToolsStatusReport {
+  local_bin_dir: string;
+  winget_hint: string;
+  tools: ToolStatus[];
+  ready: boolean;
+}
+
 export interface TelemetryFrame {
   type: string;
   timestamp: number;
@@ -182,4 +270,5 @@ export interface TelemetryFrame {
   settings: Settings;
   total_speed_bps: number;
   interface_speeds: Record<string, number>;
+  media?: DetectedMedia[];
 }

@@ -3,6 +3,8 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -19,6 +21,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/nexora-dl/nexora/internal/dialer"
 	"github.com/nexora-dl/nexora/internal/ipc"
+	"github.com/nexora-dl/nexora/internal/media"
 	"github.com/nexora-dl/nexora/internal/netif"
 	"github.com/nexora-dl/nexora/internal/queue"
 	"github.com/nexora-dl/nexora/internal/testserver"
@@ -517,5 +520,145 @@ func serveDaemonSynthRangeCutoff(w http.ResponseWriter, _ *http.Request, seed ui
 			fl.Flush()
 		}
 		panic(http.ErrAbortHandler)
+	}
+}
+
+func TestDaemonMediaProbeDownloadAndToolsStatus(t *testing.T) {
+	const segCount = 4
+	segs := make([][]byte, segCount)
+	h := sha256.New()
+	for i := 0; i < segCount; i++ {
+		d := bytes.Repeat([]byte{byte('M' + i)}, 32*1024)
+		segs[i] = d
+		h.Write(d)
+	}
+	wantSHA := hex.EncodeToString(h.Sum(nil))
+
+	hlsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/clip/stream.m3u8":
+			_, _ = fmt.Fprintf(w, "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:2.0,\n/clip/s0.ts\n#EXTINF:2.0,\n/clip/s1.ts\n#EXTINF:2.0,\n/clip/s2.ts\n#EXTINF:2.0,\n/clip/s3.ts\n#EXT-X-ENDLIST\n")
+		case strings.HasPrefix(r.URL.Path, "/clip/s"):
+			idxStr := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/clip/s"), ".ts")
+			idx, _ := strconv.Atoi(idxStr)
+			_, _ = w.Write(segs[idx])
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer hlsSrv.Close()
+
+	dir := t.TempDir()
+	store, err := queue.OpenStore(filepath.Join(dir, "queue.db"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer store.Close()
+
+	fakeIface := netif.Interface{
+		GUID:         "{DAEMON-MEDIA-IF}",
+		IfIndex:      12,
+		FriendlyName: "MediaNIC",
+		Kind:         netif.KindEthernet,
+		LocalIPv4:    net.IPv4(127, 0, 0, 1),
+	}
+
+	mgr, err := queue.NewManager(queue.ManagerOptions{
+		Store:       store,
+		FallbackDir: filepath.Join(dir, "downloads"),
+		ClientFactory: func(_ netif.Interface, _ time.Duration) (*http.Client, error) {
+			return hlsSrv.Client(), nil
+		},
+		DiscoverFunc: func() ([]netif.Interface, error) {
+			return []netif.Interface{fakeIface}, nil
+		},
+		ProbeFunc: func(_ context.Context, ifaces []netif.Interface, _ time.Duration) []dialer.ProbeResult {
+			return []dialer.ProbeResult{{Interface: ifaces[0], PublicIP: "203.0.113.33", RTTMs: 7}}
+		},
+		RTTProber: staticProber{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	srv, err := NewServer(Config{
+		Port:        0,
+		DisablePipe: true,
+		DataDir:     filepath.Join(dir, "data"),
+		Version:     "test-media",
+		Manager:     mgr,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	srv.Start()
+	defer srv.Close()
+
+	client := &http.Client{Timeout: 8 * time.Second}
+
+	// 1. GET /api/v1/tools/status
+	reqTools, _ := http.NewRequest(http.MethodGet, srv.BaseURL()+"/api/v1/tools/status", nil)
+	reqTools.Header.Set("Authorization", "Bearer "+srv.Token())
+	respTools, err := client.Do(reqTools)
+	if err != nil || respTools.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/tools/status failed: resp=%v err=%v", respTools, err)
+	}
+	var toolsRep media.ToolsStatusReport
+	_ = json.NewDecoder(respTools.Body).Decode(&toolsRep)
+	respTools.Body.Close()
+	if len(toolsRep.Tools) != 3 {
+		t.Fatalf("expected 3 tool statuses (yt-dlp, ffmpeg, ffprobe), got %+v", toolsRep)
+	}
+
+	// 2. POST /api/v1/media/probe on native .m3u8 URL
+	probeBody, _ := json.Marshal(map[string]any{"url": hlsSrv.URL + "/clip/stream.m3u8"})
+	reqProbe, _ := http.NewRequest(http.MethodPost, srv.BaseURL()+"/api/v1/media/probe", bytes.NewReader(probeBody))
+	reqProbe.Header.Set("Authorization", "Bearer "+srv.Token())
+	reqProbe.Header.Set("Content-Type", "application/json")
+	respProbe, err := client.Do(reqProbe)
+	if err != nil || respProbe.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/v1/media/probe failed: resp=%v err=%v", respProbe, err)
+	}
+	var info media.MediaInfo
+	_ = json.NewDecoder(respProbe.Body).Decode(&info)
+	respProbe.Body.Close()
+	if info.DirectKind != "hls" || len(info.Formats) == 0 {
+		t.Fatalf("expected direct_kind=hls with formats, got %+v", info)
+	}
+
+	// 3. POST /api/v1/media/download -> completes with exact SHA-256
+	dlBody, _ := json.Marshal(map[string]any{
+		"url":            hlsSrv.URL + "/clip/stream.m3u8",
+		"title":          "daemon-hls-clip",
+		"convert_preset": "original",
+	})
+	reqDL, _ := http.NewRequest(http.MethodPost, srv.BaseURL()+"/api/v1/media/download", bytes.NewReader(dlBody))
+	reqDL.Header.Set("Authorization", "Bearer "+srv.Token())
+	reqDL.Header.Set("Content-Type", "application/json")
+	respDL, err := client.Do(reqDL)
+	if err != nil || respDL.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/v1/media/download failed: resp=%v err=%v", respDL, err)
+	}
+	var created queue.Job
+	_ = json.NewDecoder(respDL.Body).Decode(&created)
+	respDL.Body.Close()
+
+	deadline := time.Now().Add(8 * time.Second)
+	var done queue.Job
+	for time.Now().Before(deadline) {
+		j, ok := mgr.GetJob(created.ID)
+		if ok && j.Status == queue.StatusCompleted {
+			done = j
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	if done.Status != queue.StatusCompleted {
+		j, _ := mgr.GetJob(created.ID)
+		t.Fatalf("media job did not complete: %+v", j)
+	}
+	if done.SHA256 != wantSHA {
+		t.Fatalf("media job SHA-256 mismatch: got %s want %s", done.SHA256, wantSHA)
 	}
 }

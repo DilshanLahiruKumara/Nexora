@@ -1,10 +1,13 @@
 import {
+  DetectedMedia,
   InterfaceOverview,
   Job,
+  MediaInfo,
   PreflightResponse,
   Recipe,
   Settings,
   TelemetryFrame,
+  ToolsStatusReport,
 } from './types';
 
 const TOKEN_STORAGE_KEY = 'nexora_session_token';
@@ -82,6 +85,18 @@ export const api = {
   getSettings: () => apiFetch<Settings>('/api/v1/settings'),
   saveSettings: (s: Settings) =>
     apiFetch<Settings>('/api/v1/settings', { method: 'PUT', body: JSON.stringify(s) }),
+  getToolsStatus: () => apiFetch<ToolsStatusReport>('/api/v1/tools/status'),
+  getDetectedMedia: () => apiFetch<{ media: DetectedMedia[] }>('/api/v1/media'),
+  probeMedia: (url: string, playlistMode = false) =>
+    apiFetch<MediaInfo>('/api/v1/media/probe', {
+      method: 'POST',
+      body: JSON.stringify({ url, playlist_mode: playlistMode }),
+    }),
+  addMediaJob: (payload: Record<string, unknown>) =>
+    apiFetch<Job>('/api/v1/media/download', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 };
 
 export function connectTelemetryWS(

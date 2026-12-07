@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useRef } from 'react';
 import { formatSpeed, colorForInterface } from '../format';
 import { PoliteTelemetry } from '../types';
 
@@ -21,11 +21,28 @@ export const SpeedGraph: React.FC<Props> = ({ points, ifaceNames, polite }) => {
   const padX = 8;
   const padY = 14;
 
-  const maxSpeed = Math.max(
-    1024 * 1024,
-    ...points.map((p) => p.totalBps),
-    ...points.flatMap((p) => Object.values(p.perIface))
-  );
+  const smoothedMaxRef = useRef<number>(1024 * 1024);
+
+  // Outlier-resistant rolling visible peak: uses the 2nd-highest value when >= 6
+  // samples exist so a 1-frame burst does not squash the steady throughput curve,
+  // combined with the recent 15-sample window and gentle downward EWMA decay.
+  const allSpeeds = points.flatMap((p) => [p.totalBps, ...Object.values(p.perIface)]);
+  const recentSpeeds = points.slice(-15).flatMap((p) => [p.totalBps, ...Object.values(p.perIface)]);
+  const sortedVisible = [...allSpeeds].sort((a, b) => b - a);
+  const robustVisiblePeak = sortedVisible.length >= 6 ? sortedVisible[1] : (sortedVisible[0] ?? 0);
+  const recentPeak = recentSpeeds.length > 0 ? Math.max(...recentSpeeds) : 0;
+  const targetCeiling = Math.max(512 * 1024, Math.max(robustVisiblePeak, recentPeak) * 1.15);
+
+  const prevCeiling = smoothedMaxRef.current;
+  const maxSpeed =
+    targetCeiling > prevCeiling
+      ? targetCeiling * 0.55 + prevCeiling * 0.45
+      : targetCeiling * 0.2 + prevCeiling * 0.8;
+
+  useEffect(() => {
+    smoothedMaxRef.current = maxSpeed;
+  }, [maxSpeed]);
+
   const maxRTT = Math.max(100, ...points.map((p) => p.rttMs));
 
   const buildPath = (values: number[], ceiling: number) => {
@@ -65,7 +82,7 @@ export const SpeedGraph: React.FC<Props> = ({ points, ifaceNames, polite }) => {
               {formatSpeed(latest?.totalBps ?? 0)}
             </span>
             <span className="text-xs text-slate-500 dark:text-slate-400">
-              Peak scale: {formatSpeed(maxSpeed)}
+              Scale: {formatSpeed(maxSpeed)}
             </span>
           </div>
         </div>

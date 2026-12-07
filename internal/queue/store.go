@@ -19,6 +19,7 @@ type JobStatus string
 const (
 	StatusQueued       JobStatus = "queued"
 	StatusActive       JobStatus = "active"
+	StatusMuxing       JobStatus = "muxing"
 	StatusPaused       JobStatus = "paused"
 	StatusNeedsRefresh JobStatus = "needs_refresh"
 	StatusCompleted    JobStatus = "completed"
@@ -115,6 +116,11 @@ type Job struct {
 	HasAuthHeaders   bool                       `json:"has_auth_headers"`
 	SampleOffset     int64                      `json:"sample_offset,omitempty"`
 	SampleSHA256     string                     `json:"sample_sha256,omitempty"`
+	MuxProgress      float64                    `json:"mux_progress,omitempty"`
+	MediaKind        string                     `json:"media_kind,omitempty"`
+	ConvertPreset    string                     `json:"convert_preset,omitempty"`
+	UseChromeTLS     bool                       `json:"use_chrome_tls,omitempty"`
+	MediaSpecJSON    string                     `json:"-"` // persisted media spec for HLS/DASH/AV jobs
 	SHA256           string                     `json:"sha256,omitempty"`
 	Error            string                     `json:"error,omitempty"`
 	CreatedAt        int64                      `json:"created_at"`
@@ -181,6 +187,11 @@ CREATE TABLE IF NOT EXISTS jobs (
 	has_auth_headers  INTEGER NOT NULL DEFAULT 0,
 	sample_offset     INTEGER NOT NULL DEFAULT 0,
 	sample_sha256     TEXT NOT NULL DEFAULT '',
+	mux_progress      REAL NOT NULL DEFAULT 0,
+	media_kind        TEXT NOT NULL DEFAULT '',
+	convert_preset    TEXT NOT NULL DEFAULT '',
+	use_chrome_tls    INTEGER NOT NULL DEFAULT 0,
+	media_spec_json   TEXT NOT NULL DEFAULT '',
 	sha256            TEXT NOT NULL DEFAULT '',
 	error             TEXT NOT NULL DEFAULT '',
 	created_at        INTEGER NOT NULL,
@@ -245,6 +256,11 @@ func (s *Store) ensureJobColumns() error {
 		{"has_auth_headers", `ALTER TABLE jobs ADD COLUMN has_auth_headers INTEGER NOT NULL DEFAULT 0;`},
 		{"sample_offset", `ALTER TABLE jobs ADD COLUMN sample_offset INTEGER NOT NULL DEFAULT 0;`},
 		{"sample_sha256", `ALTER TABLE jobs ADD COLUMN sample_sha256 TEXT NOT NULL DEFAULT '';`},
+		{"mux_progress", `ALTER TABLE jobs ADD COLUMN mux_progress REAL NOT NULL DEFAULT 0;`},
+		{"media_kind", `ALTER TABLE jobs ADD COLUMN media_kind TEXT NOT NULL DEFAULT '';`},
+		{"convert_preset", `ALTER TABLE jobs ADD COLUMN convert_preset TEXT NOT NULL DEFAULT '';`},
+		{"use_chrome_tls", `ALTER TABLE jobs ADD COLUMN use_chrome_tls INTEGER NOT NULL DEFAULT 0;`},
+		{"media_spec_json", `ALTER TABLE jobs ADD COLUMN media_spec_json TEXT NOT NULL DEFAULT '';`},
 	}
 	for _, m := range migrations {
 		if !existing[m.col] {
@@ -299,8 +315,9 @@ INSERT INTO jobs (
 	total_steals, single_stream, reliability_score, reliability_grade,
 	budget_mode, metered_cap_bytes, max_conns, scheduled_only,
 	source_page_url, headers_enc, has_auth_headers, sample_offset, sample_sha256,
+	mux_progress, media_kind, convert_preset, use_chrome_tls, media_spec_json,
 	sha256, error, created_at, updated_at, completed_at, ifaces_json, xray_json
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
 	url = excluded.url,
 	filename = excluded.filename,
@@ -327,6 +344,11 @@ ON CONFLICT(id) DO UPDATE SET
 	has_auth_headers = excluded.has_auth_headers,
 	sample_offset = excluded.sample_offset,
 	sample_sha256 = excluded.sample_sha256,
+	mux_progress = excluded.mux_progress,
+	media_kind = excluded.media_kind,
+	convert_preset = excluded.convert_preset,
+	use_chrome_tls = excluded.use_chrome_tls,
+	media_spec_json = excluded.media_spec_json,
 	sha256 = excluded.sha256,
 	error = excluded.error,
 	updated_at = excluded.updated_at,
@@ -339,6 +361,7 @@ ON CONFLICT(id) DO UPDATE SET
 		j.TotalSteals, boolToInt(j.SingleStream), j.ReliabilityScore, j.ReliabilityGrade,
 		string(j.BudgetMode), j.MeteredCapBytes, j.MaxConnsPerIface, boolToInt(j.ScheduledOnly),
 		j.SourcePageURL, j.HeadersEnc, boolToInt(j.HasAuthHeaders), j.SampleOffset, j.SampleSHA256,
+		j.MuxProgress, j.MediaKind, j.ConvertPreset, boolToInt(j.UseChromeTLS), j.MediaSpecJSON,
 		j.SHA256, j.Error, j.CreatedAt, j.UpdatedAt, j.CompletedAt, string(ifacesJSON), string(xrayJSON),
 	)
 	return err
@@ -351,6 +374,7 @@ SELECT id, url, filename, final_path, category, recipe_id, status, priority,
        total_steals, single_stream, reliability_score, reliability_grade,
        budget_mode, metered_cap_bytes, max_conns, scheduled_only,
        source_page_url, headers_enc, has_auth_headers, sample_offset, sample_sha256,
+       mux_progress, media_kind, convert_preset, use_chrome_tls, media_spec_json,
        sha256, error, created_at, updated_at, completed_at, ifaces_json, xray_json
 FROM jobs
 ORDER BY priority DESC, created_at ASC;`)
@@ -363,13 +387,14 @@ ORDER BY priority DESC, created_at ASC;`)
 	for rows.Next() {
 		var j Job
 		var statusStr, budgetStr, ifacesJSON, xrayJSON string
-		var singleStream, schedOnly, hasAuth int
+		var singleStream, schedOnly, hasAuth, useChromeTLS int
 		if err := rows.Scan(
 			&j.ID, &j.URL, &j.Filename, &j.FinalPath, &j.Category, &j.RecipeID, &statusStr, &j.Priority,
 			&j.TotalSize, &j.DownloadedBytes, &j.ResumedBytes, &j.SpeedBps, &j.ETASeconds,
 			&j.TotalSteals, &singleStream, &j.ReliabilityScore, &j.ReliabilityGrade,
 			&budgetStr, &j.MeteredCapBytes, &j.MaxConnsPerIface, &schedOnly,
 			&j.SourcePageURL, &j.HeadersEnc, &hasAuth, &j.SampleOffset, &j.SampleSHA256,
+			&j.MuxProgress, &j.MediaKind, &j.ConvertPreset, &useChromeTLS, &j.MediaSpecJSON,
 			&j.SHA256, &j.Error, &j.CreatedAt, &j.UpdatedAt, &j.CompletedAt, &ifacesJSON, &xrayJSON,
 		); err != nil {
 			return nil, err
@@ -379,6 +404,7 @@ ORDER BY priority DESC, created_at ASC;`)
 		j.SingleStream = singleStream != 0
 		j.ScheduledOnly = schedOnly != 0
 		j.HasAuthHeaders = hasAuth != 0
+		j.UseChromeTLS = useChromeTLS != 0
 		_ = json.Unmarshal([]byte(ifacesJSON), &j.Interfaces)
 		_ = json.Unmarshal([]byte(xrayJSON), &j.BlockMap)
 		out = append(out, j)

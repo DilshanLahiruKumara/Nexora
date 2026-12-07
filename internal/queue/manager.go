@@ -3,9 +3,12 @@ package queue
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -16,6 +19,7 @@ import (
 
 	"github.com/nexora-dl/nexora/internal/dialer"
 	"github.com/nexora-dl/nexora/internal/engine"
+	"github.com/nexora-dl/nexora/internal/media"
 	"github.com/nexora-dl/nexora/internal/netif"
 	"github.com/nexora-dl/nexora/internal/scheduler"
 	"github.com/nexora-dl/nexora/internal/security"
@@ -54,6 +58,43 @@ type AddJobRequest struct {
 	ReliabilityScore int                  `json:"reliability_score,omitempty"`
 	ReliabilityGrade string               `json:"reliability_grade,omitempty"`
 	TotalSize        int64                `json:"total_size,omitempty"`
+	UseChromeTLS     bool                 `json:"use_chrome_tls,omitempty"`
+}
+
+// MediaJobSpec stores resolved video/audio/subtitle track plans for persistent
+// multi-interface media queue jobs.
+type MediaJobSpec struct {
+	SourceURL     string             `json:"source_url"`
+	Title         string             `json:"title,omitempty"`
+	Kind          string             `json:"kind"` // "hls", "dash", "formats"
+	Quality       string             `json:"quality,omitempty"`
+	VideoFormat   *media.MediaFormat `json:"video_format,omitempty"`
+	AudioFormat   *media.MediaFormat `json:"audio_format,omitempty"`
+	SubtitleURL   string             `json:"subtitle_url,omitempty"`
+	SubtitleLang  string             `json:"subtitle_lang,omitempty"`
+	SubtitleExt   string             `json:"subtitle_ext,omitempty"`
+	ConvertPreset string             `json:"convert_preset,omitempty"`
+	DurationSec   float64            `json:"duration_sec,omitempty"`
+}
+
+// AddMediaJobRequest describes a queued video/audio/HLS/DASH download request.
+type AddMediaJobRequest struct {
+	URL              string               `json:"url"`
+	Title            string               `json:"title,omitempty"`
+	SaveDir          string               `json:"save_dir,omitempty"`
+	Quality          string               `json:"quality,omitempty"`
+	VideoFormatID    string               `json:"video_format_id,omitempty"`
+	AudioFormatID    string               `json:"audio_format_id,omitempty"`
+	ConvertPreset    string               `json:"convert_preset,omitempty"`
+	SubtitleLang     string               `json:"subtitle_lang,omitempty"`
+	RecipeID         string               `json:"recipe_id,omitempty"`
+	BudgetMode       scheduler.BudgetMode `json:"budget_mode,omitempty"`
+	MeteredCapBytes  int64                `json:"metered_cap_bytes,omitempty"`
+	MaxConnsPerIface int                  `json:"max_conns_per_iface,omitempty"`
+	ScheduledOnly    bool                 `json:"scheduled_only,omitempty"`
+	UseChromeTLS     bool                 `json:"use_chrome_tls,omitempty"`
+	Headers          map[string]string    `json:"headers,omitempty"`
+	PlaylistMode     bool                 `json:"playlist_mode,omitempty"`
 }
 
 // InterfaceOverview combines live adapter discovery, probe metrics, and user
@@ -170,10 +211,11 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 
 	for i := range loadedJobs {
 		j := loadedJobs[i]
-		if j.Status == StatusActive {
+		if j.Status == StatusActive || j.Status == StatusMuxing {
 			// Interrupted by previous daemon shutdown: re-queue cleanly for WAL resume.
 			j.Status = StatusQueued
 			j.SpeedBps = 0
+			j.MuxProgress = 0
 			_ = opts.Store.SaveJob(j)
 		}
 		m.jobs[j.ID] = &j
@@ -347,6 +389,11 @@ func (m *Manager) executeJob(job *Job, ar *activeRun) {
 		}
 	}
 
+	if job.MediaSpecJSON != "" {
+		m.executeMediaJob(job, ar, specs, st, budget, maxConns, hdrs)
+		return
+	}
+
 	var lastPersist time.Time
 	res, err := engine.Download(ar.ctx, engine.Config{
 		JobID:                job.ID,
@@ -358,6 +405,7 @@ func (m *Manager) executeJob(job *Job, ar *activeRun) {
 		Budget:               budget,
 		MaxConnsPerIface:     maxConns,
 		ComputeSHA256:        true,
+		UseChromeTLS:         job.UseChromeTLS,
 		ClientFactory:        m.clientFactory,
 		Monitor:              m.monitor,
 		OnProgress: func(snap engine.ProgressSnapshot) {
@@ -664,6 +712,7 @@ func (m *Manager) AddJob(req AddJobRequest) (Job, error) {
 		SourcePageURL:    strings.TrimSpace(req.SourcePageURL),
 		HeadersEnc:       headersEnc,
 		HasAuthHeaders:   security.HasAuthHeaders(req.Headers),
+		UseChromeTLS:     req.UseChromeTLS,
 		CreatedAt:        now,
 		UpdatedAt:        now,
 	}
@@ -1107,4 +1156,541 @@ func newJobID() string {
 	var b [8]byte
 	_, _ = rand.Read(b[:])
 	return hex.EncodeToString(b[:])
+}
+
+// ProbeMedia inspects a media page URL, .m3u8 playlist, or .mpd manifest
+// over an active bound interface without starting a download.
+func (m *Manager) ProbeMedia(ctx context.Context, rawURL string, headers map[string]string, playlist bool) (*media.MediaInfo, error) {
+	active, err := m.discoverFunc()
+	if err != nil || len(active) == 0 {
+		return nil, fmt.Errorf("no active physical IPv4 interface available")
+	}
+	var client *http.Client
+	for _, ifc := range active {
+		c, cErr := m.clientFactory(ifc, 15*time.Second)
+		if cErr == nil {
+			client = c
+			break
+		}
+	}
+	if client == nil {
+		return nil, fmt.Errorf("failed to initialize HTTP client for media probe")
+	}
+	defer client.CloseIdleConnections()
+
+	return media.ProbeMedia(ctx, client, rawURL, headers, media.ProbeOptions{
+		PlaylistMode: playlist,
+	})
+}
+
+// AddMediaJob probes req.URL, selects matching video/audio/subtitle streams,
+// encrypts cookies/headers via DPAPI, and queues a persistent multi-interface media job.
+func (m *Manager) AddMediaJob(ctx context.Context, req AddMediaJobRequest) (Job, error) {
+	if strings.TrimSpace(req.URL) == "" {
+		return Job{}, fmt.Errorf("media url is required")
+	}
+
+	info, err := m.ProbeMedia(ctx, req.URL, req.Headers, req.PlaylistMode)
+	if err != nil {
+		return Job{}, err
+	}
+
+	vid, aud, err := media.SelectFormats(info, req.Quality, req.VideoFormatID, req.AudioFormatID)
+	if err != nil {
+		return Job{}, err
+	}
+
+	preset := media.ConvertPreset(strings.ToLower(strings.TrimSpace(req.ConvertPreset)))
+	if preset == "" {
+		preset = media.PresetOriginal
+	}
+
+	title := strings.TrimSpace(req.Title)
+	if title == "" {
+		title = strings.TrimSpace(info.Title)
+	}
+	if title == "" {
+		title = "nexora-media"
+	}
+
+	ext := ".mp4"
+	cat := CategoryVideos
+	switch preset {
+	case media.PresetMP3:
+		ext = ".mp3"
+		cat = CategoryMusic
+	case media.PresetM4A:
+		ext = ".m4a"
+		cat = CategoryMusic
+	case media.PresetMP4:
+		ext = ".mp4"
+	default:
+		if vid == nil && aud != nil {
+			cat = CategoryMusic
+			if aud.Ext != "" {
+				ext = "." + strings.TrimPrefix(aud.Ext, ".")
+			} else {
+				ext = ".m4a"
+			}
+		} else if vid != nil && aud == nil && vid.Ext != "" {
+			ext = "." + strings.TrimPrefix(vid.Ext, ".")
+		}
+	}
+
+	filename := storage.SanitizeFilename(title)
+	if !strings.HasSuffix(strings.ToLower(filename), strings.ToLower(ext)) {
+		filename += ext
+	}
+
+	m.mu.Lock()
+	st := m.settings
+	m.mu.Unlock()
+
+	var recipe *Recipe
+	if req.RecipeID != "" {
+		if recs, rErr := m.store.LoadRecipes(); rErr == nil {
+			for i := range recs {
+				if recs[i].ID == req.RecipeID {
+					r := recs[i]
+					recipe = &r
+					break
+				}
+			}
+		}
+	}
+
+	saveDir := strings.TrimSpace(req.SaveDir)
+	if saveDir == "" {
+		saveDir = st.DownloadDir
+		autoCat := st.AutoCategorize
+		if recipe != nil {
+			autoCat = recipe.AutoCategorize
+		}
+		if autoCat && cat != "" {
+			saveDir = filepath.Join(saveDir, cat)
+		}
+	}
+	finalPath, err := filepath.Abs(filepath.Join(saveDir, filename))
+	if err != nil {
+		return Job{}, err
+	}
+
+	spec := MediaJobSpec{
+		SourceURL:     strings.TrimSpace(req.URL),
+		Title:         title,
+		Kind:          info.DirectKind,
+		Quality:       req.Quality,
+		VideoFormat:   vid,
+		AudioFormat:   aud,
+		ConvertPreset: string(preset),
+		DurationSec:   info.Duration,
+	}
+	if req.SubtitleLang != "" {
+		for _, sub := range info.Subtitles {
+			if strings.EqualFold(sub.Lang, req.SubtitleLang) {
+				spec.SubtitleURL = sub.URL
+				spec.SubtitleLang = sub.Lang
+				spec.SubtitleExt = sub.Ext
+				break
+			}
+		}
+	}
+	specBytes, err := json.Marshal(spec)
+	if err != nil {
+		return Job{}, err
+	}
+
+	mergedHeaders := make(map[string]string)
+	for k, v := range info.DefaultHeaders {
+		mergedHeaders[k] = v
+	}
+	if vid != nil {
+		for k, v := range vid.HTTPHeaders {
+			mergedHeaders[k] = v
+		}
+	}
+	if aud != nil {
+		for k, v := range aud.HTTPHeaders {
+			if _, exists := mergedHeaders[k]; !exists {
+				mergedHeaders[k] = v
+			}
+		}
+	}
+	for k, v := range req.Headers {
+		mergedHeaders[k] = v
+	}
+
+	var headersEnc string
+	if len(mergedHeaders) > 0 {
+		enc, encErr := security.ProtectHeaders(mergedHeaders)
+		if encErr != nil {
+			return Job{}, fmt.Errorf("encrypt media headers: %w", encErr)
+		}
+		headersEnc = enc
+	}
+
+	budgetMode := req.BudgetMode
+	meteredCap := req.MeteredCapBytes
+	maxConns := req.MaxConnsPerIface
+	schedOnly := req.ScheduledOnly
+	if recipe != nil {
+		if budgetMode == "" {
+			budgetMode = recipe.BudgetMode
+		}
+		if meteredCap == 0 {
+			meteredCap = recipe.MeteredCapBytes
+		}
+		if maxConns == 0 {
+			maxConns = recipe.MaxConnsPerIface
+		}
+		if !schedOnly {
+			schedOnly = recipe.ScheduledOnly
+		}
+	}
+	if budgetMode == "" {
+		budgetMode = st.Budget.Mode
+	}
+	if meteredCap == 0 {
+		meteredCap = st.Budget.MeteredCapBytes
+	}
+	if maxConns <= 0 {
+		maxConns = st.MaxConnsPerIface
+	}
+
+	now := time.Now().Unix()
+	job := Job{
+		ID:               newJobID(),
+		URL:              strings.TrimSpace(req.URL),
+		Filename:         filename,
+		FinalPath:        finalPath,
+		Category:         cat,
+		RecipeID:         req.RecipeID,
+		Status:           StatusQueued,
+		BudgetMode:       budgetMode,
+		MeteredCapBytes:  meteredCap,
+		MaxConnsPerIface: maxConns,
+		ScheduledOnly:    schedOnly,
+		SourcePageURL:    strings.TrimSpace(req.URL),
+		HeadersEnc:       headersEnc,
+		HasAuthHeaders:   security.HasAuthHeaders(mergedHeaders),
+		MediaKind:        info.DirectKind,
+		ConvertPreset:    string(preset),
+		UseChromeTLS:     req.UseChromeTLS,
+		MediaSpecJSON:    string(specBytes),
+		CreatedAt:        now,
+		UpdatedAt:        now,
+	}
+
+	if err := m.store.SaveJob(job); err != nil {
+		return Job{}, err
+	}
+
+	m.mu.Lock()
+	jCopy := job
+	m.jobs[job.ID] = &jCopy
+	m.mu.Unlock()
+	m.tickSchedule()
+	return job, nil
+}
+
+func (m *Manager) executeMediaJob(
+	job *Job,
+	ar *activeRun,
+	specs []engine.InterfaceSpec,
+	st Settings,
+	budget scheduler.BoostBudgetPolicy,
+	maxConns int,
+	hdrs map[string]string,
+) {
+	var spec MediaJobSpec
+	if err := json.Unmarshal([]byte(job.MediaSpecJSON), &spec); err != nil {
+		m.finishJobRun(job.ID, ar, nil, fmt.Errorf("invalid media spec: %w", err))
+		return
+	}
+
+	var lastPersist time.Time
+	emitProg := func(snap engine.ProgressSnapshot) {
+		m.mu.Lock()
+		j, ok := m.jobs[job.ID]
+		if ok && j.Status == StatusActive {
+			if snap.TotalSize > 0 {
+				j.TotalSize = snap.TotalSize
+			}
+			j.DownloadedBytes = snap.DownloadedBytes
+			j.ResumedBytes = snap.ResumedBytes
+			j.SpeedBps = snap.SpeedBps
+			j.ETASeconds = snap.ETASeconds
+			j.Interfaces = snap.Interfaces
+			j.BlockMap = snap.BlockMap
+			j.UpdatedAt = time.Now().Unix()
+			if time.Since(lastPersist) >= 2*time.Second {
+				lastPersist = time.Now()
+				_ = m.store.SaveJob(*j)
+			}
+		}
+		m.mu.Unlock()
+	}
+
+	runMediaTrack := func(trackID, trackURL, protocol, outTarget string) (int64, int64, error) {
+		trackHdrs := make(map[string]string, len(hdrs))
+		for k, v := range hdrs {
+			trackHdrs[k] = v
+		}
+
+		if protocol == "m3u8_native" || strings.HasSuffix(strings.ToLower(strings.Split(trackURL, "?")[0]), ".m3u8") {
+			client, cErr := m.clientFactory(specs[0].Interface, 15*time.Second)
+			if cErr != nil {
+				return 0, 0, cErr
+			}
+			pl, pErr := media.FetchHLSPlaylist(ar.ctx, client, trackURL, trackHdrs)
+			client.CloseIdleConnections()
+			if pErr != nil {
+				return 0, 0, pErr
+			}
+			if pl.IsMaster && len(pl.Variants) > 0 {
+				client2, c2Err := m.clientFactory(specs[0].Interface, 15*time.Second)
+				if c2Err != nil {
+					return 0, 0, c2Err
+				}
+				pl, pErr = media.FetchHLSPlaylist(ar.ctx, client2, pl.Variants[0].URL, trackHdrs)
+				client2.CloseIdleConnections()
+				if pErr != nil {
+					return 0, 0, pErr
+				}
+			}
+			sRes, sErr := media.RunSegmentedDownload(ar.ctx, media.SegmentRunConfig{
+				JobID:                trackID,
+				Title:                spec.Title,
+				OutputPath:           outTarget,
+				InitSegment:          pl.InitSegment,
+				Segments:             pl.Segments,
+				Headers:              trackHdrs,
+				Interfaces:           specs,
+				ExternalGlobalBucket: m.globalBucket,
+				Budget:               budget,
+				MaxConnsPerIface:     maxConns,
+				UseChromeTLS:         job.UseChromeTLS,
+				ClientFactory:        m.clientFactory,
+				OnProgress:           emitProg,
+			})
+			if sErr != nil {
+				return 0, 0, sErr
+			}
+			return sRes.TotalBytes, sRes.ResumedBytes, nil
+		}
+
+		if protocol == "http_dash_segments" || strings.HasSuffix(strings.ToLower(strings.Split(trackURL, "?")[0]), ".mpd") {
+			client, cErr := m.clientFactory(specs[0].Interface, 15*time.Second)
+			if cErr != nil {
+				return 0, 0, cErr
+			}
+			mpd, dErr := media.FetchDASHManifest(ar.ctx, client, trackURL, trackHdrs)
+			client.CloseIdleConnections()
+			if dErr != nil {
+				return 0, 0, dErr
+			}
+			var rep *media.DASHRepresentation
+			for i := range mpd.Representations {
+				if (spec.VideoFormat != nil && mpd.Representations[i].ID == spec.VideoFormat.FormatID) ||
+					(spec.AudioFormat != nil && mpd.Representations[i].ID == spec.AudioFormat.FormatID) {
+					rep = &mpd.Representations[i]
+					break
+				}
+			}
+			if rep == nil {
+				rep = &mpd.Representations[0]
+			}
+			sRes, sErr := media.RunSegmentedDownload(ar.ctx, media.SegmentRunConfig{
+				JobID:                trackID,
+				Title:                spec.Title,
+				OutputPath:           outTarget,
+				InitSegment:          rep.InitSegment,
+				Segments:             rep.Segments,
+				Headers:              trackHdrs,
+				Interfaces:           specs,
+				ExternalGlobalBucket: m.globalBucket,
+				Budget:               budget,
+				MaxConnsPerIface:     maxConns,
+				UseChromeTLS:         job.UseChromeTLS,
+				ClientFactory:        m.clientFactory,
+				OnProgress:           emitProg,
+			})
+			if sErr != nil {
+				return 0, 0, sErr
+			}
+			return sRes.TotalBytes, sRes.ResumedBytes, nil
+		}
+
+		dRes, dErr := engine.Download(ar.ctx, engine.Config{
+			JobID:                trackID,
+			URL:                  trackURL,
+			Headers:              trackHdrs,
+			OutputPath:           outTarget,
+			Interfaces:           specs,
+			ExternalGlobalBucket: m.globalBucket,
+			Budget:               budget,
+			MaxConnsPerIface:     maxConns,
+			UseChromeTLS:         job.UseChromeTLS,
+			ClientFactory:        m.clientFactory,
+			Monitor:              m.monitor,
+			OnProgress:           emitProg,
+		})
+		if dErr != nil {
+			return 0, 0, dErr
+		}
+		return dRes.TotalSize, dRes.ResumedBytes, nil
+	}
+
+	preset := media.ConvertPreset(spec.ConvertPreset)
+	if preset == "" {
+		preset = media.PresetOriginal
+	}
+	needsMux := (spec.VideoFormat != nil && spec.AudioFormat != nil) || preset != media.PresetOriginal || spec.SubtitleURL != ""
+
+	var (
+		videoPath, audioPath, subPath string
+		totalDL, totalResumed         int64
+	)
+
+	if !needsMux {
+		// Single stream without FFmpeg transcode/remux -> download straight to FinalPath.
+		fmtObj := spec.VideoFormat
+		if fmtObj == nil {
+			fmtObj = spec.AudioFormat
+		}
+		if fmtObj == nil {
+			m.finishJobRun(job.ID, ar, nil, fmt.Errorf("no selected format in media spec"))
+			return
+		}
+		dl, resB, err := runMediaTrack(job.ID, fmtObj.URL, fmtObj.Protocol, job.FinalPath)
+		if err != nil {
+			m.finishJobRun(job.ID, ar, nil, err)
+			return
+		}
+		sum, _ := sha256File(job.FinalPath)
+		m.finishJobRun(job.ID, ar, &engine.Result{
+			FinalPath:       job.FinalPath,
+			TotalSize:       dl,
+			DownloadedBytes: dl,
+			ResumedBytes:    resB,
+			SHA256:          sum,
+		}, nil)
+		return
+	}
+
+	// Verify FFmpeg exists before spending bandwidth on separate A/V tracks unless already present.
+	ffmpegPath, _, hasFFmpeg := media.ResolveTool("ffmpeg")
+	if !hasFFmpeg {
+		m.finishJobRun(job.ID, ar, nil, fmt.Errorf("%w: ffmpeg required to remux/convert (%s)", media.ErrToolNotFound, media.WingetInstallHint))
+		return
+	}
+
+	if spec.VideoFormat != nil {
+		videoPath = job.FinalPath + ".video.tmp"
+		dl, resB, err := runMediaTrack(job.ID+"-v", spec.VideoFormat.URL, spec.VideoFormat.Protocol, videoPath)
+		if err != nil {
+			m.finishJobRun(job.ID, ar, nil, err)
+			return
+		}
+		totalDL += dl
+		totalResumed += resB
+	}
+	if spec.AudioFormat != nil {
+		audioPath = job.FinalPath + ".audio.tmp"
+		dl, resB, err := runMediaTrack(job.ID+"-a", spec.AudioFormat.URL, spec.AudioFormat.Protocol, audioPath)
+		if err != nil {
+			m.finishJobRun(job.ID, ar, nil, err)
+			return
+		}
+		totalDL += dl
+		totalResumed += resB
+	}
+	if spec.SubtitleURL != "" {
+		subExt := spec.SubtitleExt
+		if subExt == "" {
+			subExt = "vtt"
+		}
+		subPath = job.FinalPath + ".sub." + subExt
+		if _, _, sErr := runMediaTrack(job.ID+"-s", spec.SubtitleURL, "https", subPath); sErr != nil {
+			subPath = "" // subtitle download failure should not abort completed video/audio
+		}
+	}
+
+	m.mu.Lock()
+	if j, ok := m.jobs[job.ID]; ok {
+		j.Status = StatusMuxing
+		j.SpeedBps = 0
+		j.MuxProgress = 0
+		_ = m.store.SaveJob(*j)
+	}
+	m.mu.Unlock()
+
+	var subs []media.SubtitleInput
+	if subPath != "" {
+		subs = append(subs, media.SubtitleInput{Lang: spec.SubtitleLang, Path: subPath})
+	}
+
+	muxTmpOut := job.FinalPath + ".mux.tmp" + filepath.Ext(job.FinalPath)
+	err := media.RemuxOrConvert(ar.ctx, media.FFmpegOptions{
+		FFmpegPath:       ffmpegPath,
+		VideoInput:       videoPath,
+		AudioInput:       audioPath,
+		Subtitles:        subs,
+		OutputPath:       muxTmpOut,
+		Preset:           preset,
+		TotalDurationSec: spec.DurationSec,
+		OnProgress: func(pct float64) {
+			m.mu.Lock()
+			if j, ok := m.jobs[job.ID]; ok {
+				j.MuxProgress = pct
+			}
+			m.mu.Unlock()
+		},
+	})
+	if err != nil {
+		_ = os.Remove(muxTmpOut)
+		m.finishJobRun(job.ID, ar, nil, err)
+		return
+	}
+
+	if err := storage.AtomicFinalize(muxTmpOut, job.FinalPath); err != nil {
+		m.finishJobRun(job.ID, ar, nil, err)
+		return
+	}
+	if videoPath != "" {
+		_ = os.Remove(videoPath)
+	}
+	if audioPath != "" {
+		_ = os.Remove(audioPath)
+	}
+	if subPath != "" {
+		_ = os.Remove(subPath)
+	}
+
+	finalStat, _ := os.Stat(job.FinalPath)
+	finalSize := totalDL
+	if finalStat != nil {
+		finalSize = finalStat.Size()
+	}
+	sum, _ := sha256File(job.FinalPath)
+	m.finishJobRun(job.ID, ar, &engine.Result{
+		FinalPath:       job.FinalPath,
+		TotalSize:       finalSize,
+		DownloadedBytes: totalDL,
+		ResumedBytes:    totalResumed,
+		SHA256:          sum,
+	}, nil)
+}
+
+func sha256File(path string) (string, error) {
+	f, err := os.Open(storage.NormalizeLongPath(path))
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }

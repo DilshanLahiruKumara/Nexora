@@ -16,10 +16,12 @@ import {
   Zap,
   ShieldCheck,
   RefreshCw,
+  Film,
 } from 'lucide-react';
 import { api, bootstrapSessionToken, connectTelemetryWS } from './api';
 import { formatBytes, formatETA, formatSpeed } from './format';
 import {
+  DetectedMedia,
   InterfaceOverview,
   Job,
   JobStatus,
@@ -32,9 +34,10 @@ import { XRayBlockMap } from './components/XRayBlockMap';
 import { AddDownloadModal } from './components/AddDownloadModal';
 import { RefreshAddressModal } from './components/RefreshAddressModal';
 import { InterfacesView } from './components/InterfacesView';
+import { MediaView } from './components/MediaView';
 import { SettingsRecipesView } from './components/SettingsRecipesView';
 
-type NavTab = 'downloads' | 'interfaces' | 'settings';
+type NavTab = 'downloads' | 'media' | 'interfaces' | 'settings';
 type StatusFilter = 'all' | 'active' | 'queued' | 'completed' | 'failed';
 
 export const App: React.FC = () => {
@@ -45,6 +48,7 @@ export const App: React.FC = () => {
   const [wsConnected, setWsConnected] = useState(false);
 
   const [jobs, setJobs] = useState<Job[]>([]);
+  const [detectedMedia, setDetectedMedia] = useState<DetectedMedia[]>([]);
   const [interfaces, setInterfaces] = useState<InterfaceOverview[]>([]);
   const [recipes, setRecipes] = useState<Recipe[]>([]);
   const [settings, setSettings] = useState<Settings | null>(null);
@@ -62,16 +66,18 @@ export const App: React.FC = () => {
   const loadInitial = useCallback(async () => {
     bootstrapSessionToken();
     try {
-      const [jRes, iRes, rRes, sRes] = await Promise.all([
+      const [jRes, iRes, rRes, sRes, mRes] = await Promise.all([
         api.getJobs(),
         api.getInterfaces(),
         api.getRecipes(),
         api.getSettings(),
+        api.getDetectedMedia(),
       ]);
       setJobs(jRes.jobs || []);
       setInterfaces(iRes.interfaces || []);
       setRecipes(rRes.recipes || []);
       setSettings(sRes);
+      setDetectedMedia(mRes.media || []);
     } catch {
       // handled gracefully via reconnect
     }
@@ -85,6 +91,9 @@ export const App: React.FC = () => {
         setInterfaces(frame.interfaces || []);
         setPolite(frame.polite || null);
         setSettings(frame.settings || null);
+        if (frame.media) {
+          setDetectedMedia(frame.media);
+        }
 
         setSpeedHistory((prev) => {
           const next: SpeedPoint = {
@@ -164,6 +173,7 @@ export const App: React.FC = () => {
   const statusBadge = (st: JobStatus) => {
     const map: Record<JobStatus, string> = {
       active: 'bg-cyan-500/15 text-cyan-400 border-cyan-500/30',
+      muxing: 'bg-violet-500/15 text-violet-300 border-violet-500/30',
       queued: 'bg-sky-500/15 text-sky-400 border-sky-500/30',
       paused: 'bg-amber-500/15 text-amber-400 border-amber-500/30',
       needs_refresh: 'bg-amber-500/20 text-amber-300 border-amber-500/40',
@@ -212,6 +222,12 @@ export const App: React.FC = () => {
           <nav className="space-y-1 text-sm">
             {[
               { id: 'downloads' as NavTab, label: 'Downloads', icon: Download, count: jobs.length },
+              {
+                id: 'media' as NavTab,
+                label: 'Media & Video',
+                icon: Film,
+                count: detectedMedia.length,
+              },
               {
                 id: 'interfaces' as NavTab,
                 label: 'Interfaces & Budgets',
@@ -344,7 +360,11 @@ export const App: React.FC = () => {
                             <div className="flex flex-wrap items-center gap-2">
                               <span className="font-semibold text-sm truncate">{job.filename}</span>
                               <span className={`text-[11px] px-2 py-0.5 rounded-full border ${job.status === 'needs_refresh' ? '' : 'capitalize'} ${statusBadge(job.status)}`}>
-                                {job.status === 'needs_refresh' ? 'Link Expired — Refresh Address' : job.status}
+                                {job.status === 'needs_refresh'
+                                  ? 'Link Expired — Refresh Address'
+                                  : job.status === 'muxing'
+                                  ? 'Muxing / Converting'
+                                  : job.status}
                               </span>
                               <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-300">
                                 {job.category}
@@ -434,13 +454,15 @@ export const App: React.FC = () => {
                               className={`h-full transition-all duration-300 ${
                                 job.status === 'completed'
                                   ? 'bg-emerald-500'
+                                  : job.status === 'muxing'
+                                  ? 'bg-violet-500'
                                   : job.status === 'needs_refresh'
                                   ? 'bg-amber-500'
                                   : job.status === 'failed'
                                   ? 'bg-rose-500'
                                   : 'bg-gradient-to-r from-cyan-500 to-blue-500'
                               }`}
-                              style={{ width: `${pct}%` }}
+                              style={{ width: `${job.status === 'muxing' ? Math.max(15, job.mux_progress ?? 0) : pct}%` }}
                             />
                           </div>
                           <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400 font-mono">
@@ -451,6 +473,8 @@ export const App: React.FC = () => {
                             <span>
                               {job.status === 'active'
                                 ? `${formatSpeed(job.speed_bps)} • ETA ${formatETA(job.eta_seconds)} • Steals: ${job.total_steals}`
+                                : job.status === 'muxing'
+                                ? `Muxing / Converting... ${(job.mux_progress ?? 0).toFixed(0)}%`
                                 : job.sha256
                                 ? `SHA-256: ${job.sha256.slice(0, 16)}...`
                                 : job.error || job.final_path}
@@ -470,6 +494,18 @@ export const App: React.FC = () => {
                 </div>
               )}
             </>
+          )}
+
+          {tab === 'media' && (
+            <MediaView
+              recipes={recipes}
+              detectedMedia={detectedMedia}
+              defaultDir={settings?.download_dir || ''}
+              onQueued={() => {
+                setTab('downloads');
+                loadInitial();
+              }}
+            />
           )}
 
           {tab === 'interfaces' && (

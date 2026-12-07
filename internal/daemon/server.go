@@ -18,6 +18,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/nexora-dl/nexora/internal/engine"
 	"github.com/nexora-dl/nexora/internal/ipc"
+	"github.com/nexora-dl/nexora/internal/media"
 	"github.com/nexora-dl/nexora/internal/queue"
 )
 
@@ -125,7 +126,10 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("/api/v1/jobs", s.handleJobs)
 	mux.HandleFunc("/api/v1/recipes/", s.handleRecipeDelete)
 	mux.HandleFunc("/api/v1/recipes", s.handleRecipes)
+	mux.HandleFunc("/api/v1/media/probe", s.handleMediaProbe)
+	mux.HandleFunc("/api/v1/media/download", s.handleMediaDownload)
 	mux.HandleFunc("/api/v1/media", s.handleMedia)
+	mux.HandleFunc("/api/v1/tools/status", s.handleToolsStatus)
 	mux.HandleFunc("/api/v1/settings", s.handleSettings)
 	mux.HandleFunc("/api/v1/events", s.handleWebSocket)
 	mux.Handle("/", s.ui)
@@ -470,6 +474,70 @@ func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"media": s.cfg.Manager.ListDetectedMedia()})
+}
+
+func (s *Server) handleToolsStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	writeJSON(w, http.StatusOK, media.CheckToolsStatus(r.Context()))
+}
+
+func (s *Server) handleMediaProbe(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var body struct {
+		URL          string            `json:"url"`
+		Headers      map[string]string `json:"headers,omitempty"`
+		PlaylistMode bool              `json:"playlist_mode,omitempty"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32*1024)).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	info, err := s.cfg.Manager.ProbeMedia(r.Context(), body.URL, body.Headers, body.PlaylistMode)
+	if err != nil {
+		switch {
+		case errors.Is(err, media.ErrDRMProtected):
+			writeError(w, http.StatusUnprocessableEntity, err)
+		case errors.Is(err, media.ErrLiveStreamUnsupported):
+			writeError(w, http.StatusBadRequest, err)
+		case errors.Is(err, media.ErrToolNotFound):
+			writeError(w, http.StatusServiceUnavailable, err)
+		default:
+			writeError(w, http.StatusBadGateway, err)
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, info)
+}
+
+func (s *Server) handleMediaDownload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req queue.AddMediaJobRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	job, err := s.cfg.Manager.AddMediaJob(r.Context(), req)
+	if err != nil {
+		switch {
+		case errors.Is(err, media.ErrDRMProtected):
+			writeError(w, http.StatusUnprocessableEntity, err)
+		case errors.Is(err, media.ErrToolNotFound):
+			writeError(w, http.StatusServiceUnavailable, err)
+		default:
+			writeError(w, http.StatusBadRequest, err)
+		}
+		return
+	}
+	writeJSON(w, http.StatusCreated, job)
 }
 
 func (s *Server) handlePipeMessage(ctx context.Context, msg ipc.Message) ipc.Response {

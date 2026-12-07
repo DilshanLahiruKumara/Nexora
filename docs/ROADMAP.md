@@ -37,10 +37,15 @@
   - Windows DPAPI credential encryption (`CryptProtectData` / `CryptUnprotectData`), strict secret redaction, and Expired Download Address Refresh with 64 KiB sample-block SHA-256 verification.
 
 ## Phase 3 — Media, Torrents & Native Packaging (V1)
-- `yt-dlp` extractor-only integration (`-J`/`-g`) feeding Nexora's multi-interface engine.
-- Native HLS/DASH manifest & segment downloading + `FFmpeg` remuxing/conversion.
-- `anacrolix/torrent` bound strictly to user-selected interface with kill-switch.
-- Wails single native `.exe` packaging, reproducible GitHub Actions CI, SHA-256 checksums, SignPath Foundation OSS signing.
+- **Milestone 3.1 (Complete):**
+  - Optional Chrome TLS fingerprinting (`github.com/refraction-networking/utls`, ALPN forced `http/1.1`) routed strictly over bound `IP_UNICAST_IF` + `LocalAddr` dialers with automatic 403 retry fallback.
+  - Extractor-only `yt-dlp` metadata engine (`--dump-single-json`), temporary owner-ACL cookie files, and strict DRM / live-stream rejection (`ErrDRMProtected`, `ErrLiveStreamUnsupported`).
+  - Native Go HLS (`.m3u8` master/variant/fMP4/byterange + pure-Go AES-128-CBC decryption) and DASH (`.mpd` `SegmentTemplate`/`SegmentTimeline`/`SegmentList`) multi-interface segment scheduler with SQLite WAL segment resume, Boost Budget, and Polite Mode.
+  - `FFmpeg` lossless remuxer, audio extractor (`MP3 320k`, `M4A`), subtitle embedder, and real-time `-progress pipe:1` muxing telemetry (`StatusMuxing`).
+  - Sidecar manager (`nexora tools status|install`), `nexora media probe|download`, Daemon REST endpoints (`/api/v1/media/probe`, `/api/v1/media/download`, `/api/v1/tools/status`), and Desktop UI **Media & Video** tab + rolling EWMA Speed Graph scale + custom Nexora SVG favicon.
+- **Milestone 3.2 (Next):**
+  - `anacrolix/torrent` bound strictly to user-selected interface with kill-switch.
+  - Wails single native `.exe` packaging, reproducible GitHub Actions CI, SHA-256 checksums, SignPath Foundation OSS signing.
 
 ## Phase 4 — Pro Ecosystem (V2)
 - Per-download HTTP/SOCKS5 proxy routing.

@@ -59,6 +59,7 @@ type Config struct {
 	StallDuration      time.Duration
 	WriteHook          func(offset int64, data []byte) error
 	ComputeSHA256      bool
+	UseChromeTLS       bool
 	ClientFactory      ClientFactory
 	Monitor            netif.Monitor
 	OnProgress         func(ProgressSnapshot)
@@ -169,8 +170,14 @@ func Download(ctx context.Context, cfg Config) (*Result, error) {
 	if cfg.SlidingWindowBytes <= 0 {
 		cfg.SlidingWindowBytes = scheduler.DefaultSlidingWindowBytes
 	}
-	if cfg.ClientFactory == nil {
-		cfg.ClientFactory = dialer.NewBoundDownloadHTTPClient
+	customFactory := cfg.ClientFactory != nil
+	if !customFactory {
+		useChromeTLS := cfg.UseChromeTLS
+		cfg.ClientFactory = func(ifc netif.Interface, timeout time.Duration) (*http.Client, error) {
+			return dialer.NewBoundDownloadHTTPClientWithOptions(ifc, timeout, dialer.ClientOptions{
+				UseChromeTLS: useChromeTLS,
+			})
+		}
 	}
 
 	sg := storage.NewSleepGuard()
@@ -187,9 +194,31 @@ func Download(ctx context.Context, cfg Config) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer closeAllClientIdles(runtimes)
+	defer func() {
+		closeAllClientIdles(runtimes)
+	}()
 
 	pre, err := PreflightWithHeaders(ctx, primaryRT.client, cfg.URL, cfg.Headers)
+	if err != nil && !customFactory && !cfg.UseChromeTLS && errors.Is(err, ErrLinkExpired) && strings.Contains(err.Error(), "HTTP 403") {
+		if chromeClient, cErr := dialer.NewBoundDownloadHTTPClientWithOptions(primaryRT.spec.Interface, headerTimeout, dialer.ClientOptions{UseChromeTLS: true}); cErr == nil {
+			if retryPre, rErr := PreflightWithHeaders(ctx, chromeClient, cfg.URL, cfg.Headers); rErr == nil {
+				closeAllClientIdles(runtimes)
+				cfg.UseChromeTLS = true
+				cfg.ClientFactory = func(ifc netif.Interface, timeout time.Duration) (*http.Client, error) {
+					return dialer.NewBoundDownloadHTTPClientWithOptions(ifc, timeout, dialer.ClientOptions{
+						UseChromeTLS: true,
+					})
+				}
+				if newRTs, newPrimary, bErr := buildRuntimes(ctx, cfg); bErr == nil {
+					runtimes = newRTs
+					primaryRT = newPrimary
+					pre = retryPre
+					err = nil
+				}
+			}
+			chromeClient.CloseIdleConnections()
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("preflight: %w", err)
 	}
