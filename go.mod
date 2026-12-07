@@ -3,6 +3,7 @@ module github.com/nexora-dl/nexora
 go 1.27.4
 
 require (
+	github.com/gorilla/websocket v1.5.3
 	golang.org/x/sys v0.50.0
 	modernc.org/sqlite v1.64.0
 )

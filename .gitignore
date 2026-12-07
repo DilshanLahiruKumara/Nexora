@@ -15,6 +15,9 @@ coverage.out
 *.db-wal
 *.db-shm
 
+# Web UI dependencies (built bundle in internal/daemon/webui is embedded)
+web/node_modules/
+
 # OS / IDE metadata
 .DS_Store
 Thumbs.db

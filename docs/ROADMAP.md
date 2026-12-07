@@ -26,11 +26,14 @@
 - `nexora bench` multi-NIC & connection-scaling benchmark command with `GetIfEntry2Ex` scorecard.
 
 ## Phase 2 — Daily Driver Desktop MVP
-- Background tray daemon + `127.0.0.1` session-authenticated local API.
-- SQLite job queue, scheduler, auto-categorization, expired link refresh, Windows DPAPI credential storage.
-- **Boost Budget**, **Polite Mode**, **Reliability Score & Recipes**.
-- React + TypeScript Web UI (Edge WebView2 app mode) with **Live Per-Interface X-Ray** block map.
-- Manifest V3 Browser Extension (Chrome/Edge/Firefox) over HKCU Native Messaging + ACL-secured Windows Named Pipes.
+- **Milestone 2.1 (Complete):**
+  - Background tray daemon (`nexora daemon`, pure-Go Windows `Shell_NotifyIconW`) + `nexora ui` (Edge WebView2 App Window).
+  - `127.0.0.1` session-authenticated REST & WebSocket API (`daemon.json` owner-only Windows DACL, `Origin`/`Host` + Bearer validation).
+  - Persistent SQLite WAL job queue, time-window scheduler, auto-categorization, post-queue power hook.
+  - **Boost Budget**, **Polite Mode**, **Reliability Score & Recipes**, and embedded **React + TypeScript + Tailwind UI** with **Live Per-Interface X-Ray** block map & multi-line speed graph.
+- **Milestone 2.2 (Next):**
+  - Manifest V3 Browser Extension (Chrome/Edge/Firefox) over HKCU Native Messaging + ACL-secured Windows Named Pipes.
+  - Windows DPAPI credential storage & Expired Link Refresh.
 
 ## Phase 3 — Media, Torrents & Native Packaging (V1)
 - `yt-dlp` extractor-only integration (`-J`/`-g`) feeding Nexora's multi-interface engine.

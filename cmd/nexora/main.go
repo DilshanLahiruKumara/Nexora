@@ -17,7 +17,7 @@ import (
 	"github.com/nexora-dl/nexora/internal/netif"
 )
 
-const version = "0.3.0-phase1-complete"
+const version = "0.4.0-milestone2.1"
 
 type probeReport struct {
 	Version  string              `json:"version"`
@@ -45,6 +45,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runBench(args[1:], stdout, stderr)
 	case "testserver":
 		return runTestServer(args[1:], stdout, stderr)
+	case "daemon":
+		return runDaemon(args[1:], stdout, stderr)
+	case "ui":
+		return runUI(args[1:], stdout, stderr)
 	case "version", "--version", "-v":
 		fmt.Fprintf(stdout, "nexora %s\n", version)
 		return 0
@@ -65,6 +69,8 @@ Usage:
   nexora <command> [flags]
 
 Commands:
+  ui          Start background daemon (if needed) and open the Nexora Desktop UI
+  daemon      Run authenticated localhost background daemon & system tray
   probe       Discover active physical IPv4 interfaces and verify bound egress
   download    Download a URL across active interfaces with crash-safe resume
   bench       Benchmark single/multi-interface throughput & aggregation efficiency

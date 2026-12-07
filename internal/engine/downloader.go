@@ -46,9 +46,11 @@ type Config struct {
 	URL                string
 	OutputPath         string
 	OutputDir          string
-	Interfaces         []InterfaceSpec
-	GlobalLimitBps     int64
-	MaxConnsPerIface   int
+	Interfaces           []InterfaceSpec
+	GlobalLimitBps       int64
+	ExternalGlobalBucket *scheduler.TokenBucket // optional shared bucket (e.g. Polite Mode)
+	Budget               scheduler.BoostBudgetPolicy
+	MaxConnsPerIface     int
 	SlidingWindowBytes int64
 	MaxBytes           int64 // optional cap on scheduled prefix [0..MaxBytes) for ranged benchmarks
 	CheckpointBytes    int64 // optional override for CoalescingWriter checkpoint threshold
@@ -87,9 +89,10 @@ type ProgressSnapshot struct {
 	ETASeconds           float64             `json:"eta_seconds"`
 	FrontierOffset       int64               `json:"frontier_offset"`
 	WindowEndOffset      int64               `json:"window_end_offset"`
-	TotalSteals          int64               `json:"total_steals"`
-	SingleStreamFallback bool                `json:"single_stream_fallback"`
-	Interfaces           []InterfaceProgress `json:"interfaces"`
+	TotalSteals          int64                `json:"total_steals"`
+	SingleStreamFallback bool                 `json:"single_stream_fallback"`
+	Interfaces           []InterfaceProgress  `json:"interfaces"`
+	BlockMap             []scheduler.XRayCell `json:"block_map,omitempty"`
 }
 
 // Result summarizes a completed download.
@@ -173,7 +176,10 @@ func Download(ctx context.Context, cfg Config) (*Result, error) {
 	defer sg.Release()
 
 	startTime := time.Now()
-	globalBucket := scheduler.NewTokenBucket(cfg.GlobalLimitBps)
+	globalBucket := cfg.ExternalGlobalBucket
+	if globalBucket == nil {
+		globalBucket = scheduler.NewTokenBucket(cfg.GlobalLimitBps)
+	}
 
 	runtimes, primaryRT, err := buildRuntimes(ctx, cfg)
 	if err != nil {
@@ -335,6 +341,7 @@ func Download(ctx context.Context, cfg Config) (*Result, error) {
 		SlidingWindowBytes: cfg.SlidingWindowBytes,
 		CompletedBlocks:    completedIndices,
 		Interfaces:         schedIfaces,
+		Budget:             cfg.Budget,
 		StallDuration:      cfg.StallDuration,
 	})
 	if err != nil {
@@ -574,7 +581,7 @@ func (c *coordinator) allBlockedAndIdle() bool {
 		if rt.activeCount.Load() > 0 {
 			return false
 		}
-		if exhausted[id] {
+		if exhausted[id] || !c.sched.CanParticipate(id) {
 			continue
 		}
 		st := rt.getStatus()
@@ -973,6 +980,7 @@ func (c *coordinator) emitProgress() {
 		WindowEndOffset: snap.WindowEndOffset,
 		TotalSteals:     snap.TotalSteals,
 		Interfaces:      ifaces,
+		BlockMap:        c.sched.BlockMap(120),
 	})
 }
 

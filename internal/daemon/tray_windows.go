@@ -1,0 +1,314 @@
+//go:build windows
+
+package daemon
+
+import (
+	"runtime"
+	"sync"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
+const (
+	wmClose       = 0x0010
+	wmDestroy     = 0x0002
+	wmCommand     = 0x0111
+	wmAppTray     = 0x8000 + 1
+	wmLButtonDbl  = 0x0203
+	wmRButtonUp   = 0x0205
+	wmContextMenu = 0x007B
+
+	nimAdd    = 0x00000000
+	nimDelete = 0x00000002
+
+	nifMessage = 0x00000001
+	nifIcon    = 0x00000002
+	nifTip     = 0x00000004
+
+	mfString    = 0x00000000
+	mfSeparator = 0x00000800
+	tpmRightBtn = 0x0002
+	tpmReturn   = 0x0100
+
+	cmdOpenUI = 1001
+	cmdPause  = 1002
+	cmdPolite = 1003
+	cmdQuit   = 1004
+)
+
+var (
+	user32DLL  = windows.NewLazySystemDLL("user32.dll")
+	shell32DLL = windows.NewLazySystemDLL("shell32.dll")
+
+	procRegisterClassExW  = user32DLL.NewProc("RegisterClassExW")
+	procCreateWindowExW   = user32DLL.NewProc("CreateWindowExW")
+	procDestroyWindow     = user32DLL.NewProc("DestroyWindow")
+	procDefWindowProcW    = user32DLL.NewProc("DefWindowProcW")
+	procGetMessageW       = user32DLL.NewProc("GetMessageW")
+	procTranslateMessage  = user32DLL.NewProc("TranslateMessage")
+	procDispatchMessageW  = user32DLL.NewProc("DispatchMessageW")
+	procPostQuitMessage   = user32DLL.NewProc("PostQuitMessage")
+	procPostMessageW      = user32DLL.NewProc("PostMessageW")
+	procLoadIconW         = user32DLL.NewProc("LoadIconW")
+	procCreatePopupMenu   = user32DLL.NewProc("CreatePopupMenu")
+	procAppendMenuW       = user32DLL.NewProc("AppendMenuW")
+	procTrackPopupMenu    = user32DLL.NewProc("TrackPopupMenu")
+	procDestroyMenu       = user32DLL.NewProc("DestroyMenu")
+	procGetCursorPos      = user32DLL.NewProc("GetCursorPos")
+	procSetForegroundWin  = user32DLL.NewProc("SetForegroundWindow")
+	procShellNotifyIconW  = shell32DLL.NewProc("Shell_NotifyIconW")
+)
+
+type wndClassExW struct {
+	cbSize        uint32
+	style         uint32
+	lpfnWndProc   uintptr
+	cbClsExtra    int32
+	cbWndExtra    int32
+	hInstance     uintptr
+	hIcon         uintptr
+	hCursor       uintptr
+	hbrBackground uintptr
+	lpszMenuName  *uint16
+	lpszClassName *uint16
+	hIconSm       uintptr
+}
+
+type point struct {
+	x int32
+	y int32
+}
+
+type winMsg struct {
+	hwnd    uintptr
+	message uint32
+	wParam  uintptr
+	lParam  uintptr
+	time    uint32
+	pt      point
+}
+
+type notifyIconDataW struct {
+	cbSize           uint32
+	hWnd             uintptr
+	uID              uint32
+	uFlags           uint32
+	uCallbackMessage uint32
+	hIcon            uintptr
+	szTip            [128]uint16
+	dwState          uint32
+	dwStateMask      uint32
+	szInfo           [256]uint16
+	uVersion         uint32
+	szInfoTitle      [64]uint16
+	dwInfoFlags      uint32
+	guidItem         [16]byte
+	hBalloonIcon     uintptr
+}
+
+// TrayCallbacks wires Windows tray menu selections to daemon actions.
+type TrayCallbacks struct {
+	OnOpenUI       func()
+	OnPauseAll     func()
+	OnTogglePolite func()
+	OnQuit         func()
+}
+
+var (
+	trayWndProcOnce sync.Once
+	trayWndProcPtr  uintptr
+	trayRegistryMu  sync.Mutex
+	trayRegistry    = map[uintptr]*TrayController{}
+)
+
+// TrayController manages a pure-Go Windows system tray icon on a locked OS thread.
+type TrayController struct {
+	cb     TrayCallbacks
+	hwnd   uintptr
+	doneCh chan struct{}
+	once   sync.Once
+}
+
+// StartTray spawns the hidden Win32 message window + Shell_NotifyIconW tray icon.
+func StartTray(cb TrayCallbacks) *TrayController {
+	tc := &TrayController{
+		cb:     cb,
+		doneCh: make(chan struct{}),
+	}
+	ready := make(chan struct{})
+	go tc.run(ready)
+	<-ready
+	return tc
+}
+
+// Close removes the tray icon and stops the Win32 message loop cleanly.
+func (t *TrayController) Close() {
+	if t == nil {
+		return
+	}
+	t.once.Do(func() {
+		if t.hwnd != 0 {
+			_, _, _ = procPostMessageW.Call(t.hwnd, wmClose, 0, 0)
+		}
+		<-t.doneCh
+	})
+}
+
+func initTrayWndProc() {
+	trayWndProcOnce.Do(func() {
+		trayWndProcPtr = windows.NewCallback(func(hwnd, msg, wParam, lParam uintptr) uintptr {
+			switch msg {
+			case wmAppTray:
+				if lParam == wmLButtonDbl {
+					trayRegistryMu.Lock()
+					tc := trayRegistry[hwnd]
+					trayRegistryMu.Unlock()
+					if tc != nil && tc.cb.OnOpenUI != nil {
+						go tc.cb.OnOpenUI()
+					}
+					return 0
+				}
+				if lParam == wmRButtonUp || lParam == wmContextMenu {
+					trayRegistryMu.Lock()
+					tc := trayRegistry[hwnd]
+					trayRegistryMu.Unlock()
+					if tc != nil {
+						tc.showContextMenu(hwnd)
+					}
+					return 0
+				}
+			case wmCommand:
+				id := int(wParam & 0xFFFF)
+				trayRegistryMu.Lock()
+				tc := trayRegistry[hwnd]
+				trayRegistryMu.Unlock()
+				if tc != nil {
+					switch id {
+					case cmdOpenUI:
+						if tc.cb.OnOpenUI != nil {
+							go tc.cb.OnOpenUI()
+						}
+					case cmdPause:
+						if tc.cb.OnPauseAll != nil {
+							go tc.cb.OnPauseAll()
+						}
+					case cmdPolite:
+						if tc.cb.OnTogglePolite != nil {
+							go tc.cb.OnTogglePolite()
+						}
+					case cmdQuit:
+						if tc.cb.OnQuit != nil {
+							go tc.cb.OnQuit()
+						}
+					}
+				}
+				return 0
+			case wmClose:
+				_, _, _ = procDestroyWindow.Call(hwnd)
+				return 0
+			case wmDestroy:
+				_, _, _ = procPostQuitMessage.Call(0)
+				return 0
+			}
+			ret, _, _ := procDefWindowProcW.Call(hwnd, msg, wParam, lParam)
+			return ret
+		})
+	})
+}
+
+func (t *TrayController) showContextMenu(hwnd uintptr) {
+	menu, _, _ := procCreatePopupMenu.Call()
+	if menu == 0 {
+		return
+	}
+	defer procDestroyMenu.Call(menu)
+
+	appendMenuText(menu, cmdOpenUI, "Open Nexora")
+	appendMenuText(menu, cmdPause, "Pause All Downloads")
+	appendMenuText(menu, cmdPolite, "Toggle Polite Mode")
+	_, _, _ = procAppendMenuW.Call(menu, mfSeparator, 0, 0)
+	appendMenuText(menu, cmdQuit, "Quit Nexora Daemon")
+
+	var pt point
+	_, _, _ = procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
+	_, _, _ = procSetForegroundWin.Call(hwnd)
+	_, _, _ = procTrackPopupMenu.Call(menu, tpmRightBtn|tpmReturn, uintptr(pt.x), uintptr(pt.y), 0, hwnd, 0)
+}
+
+func appendMenuText(menu uintptr, id uintptr, label string) {
+	ptr, err := windows.UTF16PtrFromString(label)
+	if err != nil {
+		return
+	}
+	_, _, _ = procAppendMenuW.Call(menu, mfString, id, uintptr(unsafe.Pointer(ptr)))
+}
+
+func (t *TrayController) run(ready chan struct{}) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	defer close(t.doneCh)
+
+	initTrayWndProc()
+
+	className, _ := windows.UTF16PtrFromString("NexoraTrayWindowClass")
+	var mod windows.Handle
+	_ = windows.GetModuleHandleEx(0, nil, &mod)
+	icon, _, _ := procLoadIconW.Call(0, 32512) // IDI_APPLICATION
+
+	wc := wndClassExW{
+		cbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
+		lpfnWndProc:   trayWndProcPtr,
+		hInstance:     uintptr(mod),
+		hIcon:         icon,
+		lpszClassName: className,
+	}
+	_, _, _ = procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
+
+	const hwndMessage = ^uintptr(2) // HWND_MESSAGE (-3)
+	hwnd, _, _ := procCreateWindowExW.Call(
+		0,
+		uintptr(unsafe.Pointer(className)),
+		uintptr(unsafe.Pointer(className)),
+		0, 0, 0, 0, 0,
+		hwndMessage, 0, uintptr(mod), 0,
+	)
+	t.hwnd = hwnd
+	if hwnd == 0 {
+		close(ready)
+		return
+	}
+
+	trayRegistryMu.Lock()
+	trayRegistry[hwnd] = t
+	trayRegistryMu.Unlock()
+
+	nid := notifyIconDataW{
+		cbSize:           uint32(unsafe.Sizeof(notifyIconDataW{})),
+		hWnd:             hwnd,
+		uID:              1,
+		uFlags:           nifMessage | nifIcon | nifTip,
+		uCallbackMessage: wmAppTray,
+		hIcon:            icon,
+	}
+	if tip, err := windows.UTF16FromString("Nexora Download Manager"); err == nil {
+		copy(nid.szTip[:], tip)
+	}
+	_, _, _ = procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))
+	close(ready)
+
+	var m winMsg
+	for {
+		ret, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
+		if int32(ret) <= 0 {
+			break
+		}
+		_, _, _ = procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
+		_, _, _ = procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
+	}
+
+	_, _, _ = procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
+	trayRegistryMu.Lock()
+	delete(trayRegistry, hwnd)
+	trayRegistryMu.Unlock()
+}

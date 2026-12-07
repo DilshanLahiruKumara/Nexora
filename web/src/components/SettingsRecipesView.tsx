@@ -1,0 +1,324 @@
+import React, { useState } from 'react';
+import { Gauge, Clock, Sliders, Sparkles, Save } from 'lucide-react';
+import { api } from '../api';
+import { formatSpeed } from '../format';
+import { BudgetMode, PoliteTelemetry, Recipe, Settings } from '../types';
+
+interface Props {
+  settings: Settings;
+  recipes: Recipe[];
+  polite: PoliteTelemetry | null;
+  onSettingsSaved: (s: Settings) => void;
+  onRecipesChanged: () => void;
+}
+
+export const SettingsRecipesView: React.FC<Props> = ({
+  settings,
+  recipes,
+  polite,
+  onSettingsSaved,
+  onRecipesChanged,
+}) => {
+  const [draft, setDraft] = useState<Settings>(settings);
+  const [saving, setSaving] = useState(false);
+  const [savedNotice, setSavedNotice] = useState(false);
+
+  const handleSave = async () => {
+    setSaving(true);
+    try {
+      const saved = await api.saveSettings(draft);
+      onSettingsSaved(saved);
+      setSavedNotice(true);
+      window.setTimeout(() => setSavedNotice(false), 2000);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const applyRecipeDefaults = async (r: Recipe) => {
+    const next: Settings = {
+      ...draft,
+      auto_categorize: r.auto_categorize,
+      max_conns_per_iface: r.max_conns_per_iface || draft.max_conns_per_iface,
+      polite: { ...draft.polite, enabled: r.polite_mode },
+      budget: {
+        ...draft.budget,
+        mode: r.budget_mode,
+        tail_threshold_pct: r.tail_threshold_pct || 0.95,
+        metered_cap_bytes: r.metered_cap_bytes || draft.budget.metered_cap_bytes,
+      },
+      schedule: r.scheduled_only
+        ? {
+            enabled: true,
+            start_hhmm: r.schedule_start || '00:00',
+            end_hhmm: r.schedule_end || '08:00',
+          }
+        : draft.schedule,
+    };
+    setDraft(next);
+    const saved = await api.saveSettings(next);
+    onSettingsSaved(saved);
+    onRecipesChanged();
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-xl font-bold">Recipes, Polite Mode &amp; Scheduler</h2>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            Configure Boost Budget policies, gateway RTT throttling, time windows, and 1-click profiles
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={handleSave}
+          disabled={saving}
+          className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-sm"
+        >
+          <Save className="w-4 h-4" />
+          {savedNotice ? 'Saved!' : saving ? 'Saving...' : 'Save Settings'}
+        </button>
+      </div>
+
+      {/* Recipes Grid */}
+      <div className="space-y-2.5">
+        <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+          <Sparkles className="w-4 h-4 text-cyan-400" /> 1-Click Download Recipes
+        </h3>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          {recipes.map((r) => (
+            <div
+              key={r.id}
+              className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white/80 dark:bg-slate-900/70 p-4 flex flex-col justify-between gap-3"
+            >
+              <div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-sm">{r.name}</span>
+                  <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500">
+                    {r.budget_mode}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">{r.description}</p>
+              </div>
+              <div className="flex items-center justify-between text-[11px] text-slate-500">
+                <span>
+                  Max Conns: {r.max_conns_per_iface} &bull; Polite: {r.polite_mode ? 'ON' : 'OFF'}
+                  {r.scheduled_only ? ` • ${r.schedule_start}-${r.schedule_end}` : ''}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => applyRecipeDefaults(r)}
+                  className="px-3 py-1 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-400 font-semibold"
+                >
+                  Apply as Default
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        {/* Polite Mode Card */}
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white/80 dark:bg-slate-900/70 p-5 space-y-4">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <Gauge className="w-5 h-5 text-amber-400" />
+              <div>
+                <h3 className="font-semibold text-sm">Polite Mode (Gaming &amp; Call Safe)</h3>
+                <p className="text-xs text-slate-500">
+                  Zero-admin gateway RTT probe with AIMD backoff on latency spikes
+                </p>
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={draft.polite.enabled}
+              onChange={(e) =>
+                setDraft({ ...draft, polite: { ...draft.polite, enabled: e.target.checked } })
+              }
+              className="w-4 h-4 accent-cyan-500"
+            />
+          </div>
+
+          {polite && (
+            <div className="grid grid-cols-3 gap-2 text-xs bg-slate-50 dark:bg-slate-950/60 p-3 rounded-xl">
+              <div>
+                <div className="text-slate-500">State</div>
+                <div className="font-semibold capitalize">{polite.state}</div>
+              </div>
+              <div>
+                <div className="text-slate-500">Baseline / Live RTT</div>
+                <div className="font-mono">
+                  {polite.baseline_rtt_ms.toFixed(1)} / {polite.current_rtt_ms.toFixed(1)} ms
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-500">Active Throttle</div>
+                <div className="font-mono">
+                  {polite.target_rate_bps > 0 ? formatSpeed(polite.target_rate_bps) : 'Unlimited'}
+                </div>
+              </div>
+            </div>
+          )}
+
+          <div className="grid grid-cols-2 gap-3 text-xs">
+            <div>
+              <label className="block text-slate-500 mb-1">Spike Threshold (+ms)</label>
+              <input
+                type="number"
+                min={5}
+                value={draft.polite.spike_threshold_ms}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    polite: { ...draft.polite, spike_threshold_ms: Number(e.target.value) || 40 },
+                  })
+                }
+                className="w-full px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-slate-500 mb-1">Floor Rate (KiB/s)</label>
+              <input
+                type="number"
+                min={64}
+                value={Math.round(draft.polite.min_rate_bps / 1024)}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    polite: {
+                      ...draft.polite,
+                      min_rate_bps: (Number(e.target.value) || 256) * 1024,
+                    },
+                  })
+                }
+                className="w-full px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 font-mono"
+              />
+            </div>
+          </div>
+        </div>
+
+        {/* Queue, Boost Budget & Scheduler Card */}
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white/80 dark:bg-slate-900/70 p-5 space-y-4">
+          <div className="flex items-center gap-2">
+            <Sliders className="w-5 h-5 text-cyan-400" />
+            <h3 className="font-semibold text-sm">Engine, Boost Budget &amp; Schedule</h3>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3 text-xs">
+            <div className="col-span-2">
+              <label className="block text-slate-500 mb-1">Default Download Folder</label>
+              <input
+                type="text"
+                value={draft.download_dir}
+                onChange={(e) => setDraft({ ...draft, download_dir: e.target.value })}
+                className="w-full px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-slate-500 mb-1">Default Boost Budget</label>
+              <select
+                value={draft.budget.mode}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    budget: { ...draft.budget, mode: e.target.value as BudgetMode },
+                  })
+                }
+                className="w-full px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
+              >
+                <option value="full_aggregate">Full Aggregate</option>
+                <option value="tail_rescue">Tail Rescue (95%)</option>
+                <option value="primary_only">Primary Only</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-slate-500 mb-1">Max Concurrent Jobs</label>
+              <input
+                type="number"
+                min={1}
+                max={10}
+                value={draft.max_concurrent_jobs}
+                onChange={(e) =>
+                  setDraft({ ...draft, max_concurrent_jobs: Number(e.target.value) || 3 })
+                }
+                className="w-full px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 font-mono"
+              />
+            </div>
+          </div>
+
+          <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-2.5 text-xs">
+            <div className="flex items-center justify-between">
+              <span className="inline-flex items-center gap-1.5 font-medium">
+                <Clock className="w-4 h-4 text-cyan-400" /> Time-Window Scheduler
+              </span>
+              <input
+                type="checkbox"
+                checked={draft.schedule.enabled}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    schedule: { ...draft.schedule, enabled: e.target.checked },
+                  })
+                }
+                className="w-4 h-4 accent-cyan-500"
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <input
+                type="time"
+                value={draft.schedule.start_hhmm}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    schedule: { ...draft.schedule, start_hhmm: e.target.value },
+                  })
+                }
+                className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 font-mono"
+              />
+              <input
+                type="time"
+                value={draft.schedule.end_hhmm}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    schedule: { ...draft.schedule, end_hhmm: e.target.value },
+                  })
+                }
+                className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 font-mono"
+              />
+            </div>
+            <div className="flex items-center justify-between pt-1">
+              <label className="inline-flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={draft.auto_categorize}
+                  onChange={(e) => setDraft({ ...draft, auto_categorize: e.target.checked })}
+                  className="w-4 h-4 accent-cyan-500"
+                />
+                Auto-Categorize into Subfolders
+              </label>
+              <select
+                value={draft.post_queue_action}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    post_queue_action: e.target.value as Settings['post_queue_action'],
+                    allow_power_actions: e.target.value !== 'none',
+                  })
+                }
+                className="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
+              >
+                <option value="none">After Queue: Do Nothing</option>
+                <option value="sleep">After Queue: Sleep PC</option>
+                <option value="shutdown">After Queue: Shutdown PC (60s)</option>
+              </select>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

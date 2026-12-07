@@ -1,0 +1,427 @@
+package queue
+
+import (
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/nexora-dl/nexora/internal/engine"
+	"github.com/nexora-dl/nexora/internal/netif"
+	"github.com/nexora-dl/nexora/internal/scheduler"
+	_ "modernc.org/sqlite"
+)
+
+type JobStatus string
+
+const (
+	StatusQueued    JobStatus = "queued"
+	StatusActive    JobStatus = "active"
+	StatusPaused    JobStatus = "paused"
+	StatusCompleted JobStatus = "completed"
+	StatusFailed    JobStatus = "failed"
+	StatusCanceled  JobStatus = "canceled"
+)
+
+// InterfacePref persists user-configured per-interface caps, speed limits, and
+// enablement keyed by adapter StableID.
+type InterfacePref struct {
+	Enabled      bool  `json:"enabled"`
+	CapBytes     int64 `json:"cap_bytes"`
+	RateLimitBps int64 `json:"rate_limit_bps"`
+}
+
+// Settings stores persistent global daemon, scheduler, Polite Mode, and Boost
+// Budget settings.
+type Settings struct {
+	DownloadDir         string                   `json:"download_dir"`
+	MaxConcurrentJobs   int                      `json:"max_concurrent_jobs"`
+	AutoCategorize      bool                     `json:"auto_categorize"`
+	GlobalLimitBps      int64                    `json:"global_limit_bps"`
+	MaxConnsPerIface    int                      `json:"max_conns_per_iface"`
+	Polite              netif.PoliteConfig       `json:"polite"`
+	Budget              scheduler.BoostBudgetPolicy `json:"budget"`
+	Schedule            TimeWindow               `json:"schedule"`
+	PostQueueAction     PostQueueAction          `json:"post_queue_action"`
+	AllowPowerActions   bool                     `json:"allow_power_actions"`
+	InterfacePrefs      map[string]InterfacePref `json:"interface_prefs"`
+}
+
+// DefaultSettings returns safe production defaults.
+func DefaultSettings(downloadDir string) Settings {
+	if downloadDir == "" {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			downloadDir = filepath.Join(home, "Downloads", "Nexora")
+		} else {
+			downloadDir = "downloads"
+		}
+	}
+	return Settings{
+		DownloadDir:       downloadDir,
+		MaxConcurrentJobs: 3,
+		AutoCategorize:    true,
+		MaxConnsPerIface:  8,
+		Polite: netif.PoliteConfig{
+			Enabled:          false,
+			SpikeThresholdMs: netif.DefaultPoliteSpikeThresholdMs,
+			MinRateBps:       netif.DefaultPoliteMinRateBps,
+			MaxRateBps:       netif.DefaultPoliteMaxRateBps,
+			BackoffFactor:    netif.DefaultPoliteBackoffFactor,
+		},
+		Budget: scheduler.BoostBudgetPolicy{
+			Mode:             scheduler.BudgetFullAggregate,
+			TailThresholdPct: scheduler.DefaultTailThresholdPct,
+			MeteredCapBytes:  scheduler.DefaultMeteredCapBytes,
+			AllowStallRescue: true,
+		},
+		Schedule: TimeWindow{
+			Enabled:   false,
+			StartHHMM: "00:00",
+			EndHHMM:   "08:00",
+		},
+		PostQueueAction: ActionNone,
+		InterfacePrefs:  make(map[string]InterfacePref),
+	}
+}
+
+// Job represents a persistent queued, active, or completed download job.
+type Job struct {
+	ID               string                     `json:"id"`
+	URL              string                     `json:"url"`
+	Filename         string                     `json:"filename"`
+	FinalPath        string                     `json:"final_path"`
+	Category         string                     `json:"category"`
+	RecipeID         string                     `json:"recipe_id,omitempty"`
+	Status           JobStatus                  `json:"status"`
+	Priority         int                        `json:"priority"`
+	TotalSize        int64                      `json:"total_size"`
+	DownloadedBytes  int64                      `json:"downloaded_bytes"`
+	ResumedBytes     int64                      `json:"resumed_bytes"`
+	SpeedBps         float64                    `json:"speed_bps"`
+	ETASeconds       float64                    `json:"eta_seconds"`
+	TotalSteals      int64                      `json:"total_steals"`
+	SingleStream     bool                       `json:"single_stream_fallback"`
+	ReliabilityScore int                        `json:"reliability_score"`
+	ReliabilityGrade string                     `json:"reliability_grade,omitempty"`
+	BudgetMode       scheduler.BudgetMode       `json:"budget_mode"`
+	MeteredCapBytes  int64                      `json:"metered_cap_bytes"`
+	MaxConnsPerIface int                        `json:"max_conns_per_iface"`
+	ScheduledOnly    bool                       `json:"scheduled_only"`
+	SHA256           string                     `json:"sha256,omitempty"`
+	Error            string                     `json:"error,omitempty"`
+	CreatedAt        int64                      `json:"created_at"`
+	UpdatedAt        int64                      `json:"updated_at"`
+	CompletedAt      int64                      `json:"completed_at,omitempty"`
+	Interfaces       []engine.InterfaceProgress `json:"interfaces,omitempty"`
+	BlockMap         []scheduler.XRayCell       `json:"block_map,omitempty"`
+}
+
+// Store wraps SQLite WAL persistence for jobs, recipes, and settings.
+type Store struct {
+	db     *sql.DB
+	dbPath string
+}
+
+// OpenStore opens or initializes the persistent queue SQLite WAL database.
+func OpenStore(dbPath string) (*Store, error) {
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+		return nil, fmt.Errorf("create queue db dir: %w", err)
+	}
+
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("open queue db: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+
+	for _, p := range []string{
+		"PRAGMA journal_mode=WAL;",
+		"PRAGMA synchronous=NORMAL;",
+		"PRAGMA busy_timeout=5000;",
+	} {
+		if _, err := db.Exec(p); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("sqlite pragma %q: %w", p, err)
+		}
+	}
+
+	const schema = `
+CREATE TABLE IF NOT EXISTS jobs (
+	id                TEXT PRIMARY KEY,
+	url               TEXT NOT NULL,
+	filename          TEXT NOT NULL,
+	final_path        TEXT NOT NULL,
+	category          TEXT NOT NULL,
+	recipe_id         TEXT NOT NULL DEFAULT '',
+	status            TEXT NOT NULL,
+	priority          INTEGER NOT NULL DEFAULT 0,
+	total_size        INTEGER NOT NULL DEFAULT 0,
+	downloaded_bytes  INTEGER NOT NULL DEFAULT 0,
+	resumed_bytes     INTEGER NOT NULL DEFAULT 0,
+	speed_bps         REAL NOT NULL DEFAULT 0,
+	eta_seconds       REAL NOT NULL DEFAULT 0,
+	total_steals      INTEGER NOT NULL DEFAULT 0,
+	single_stream     INTEGER NOT NULL DEFAULT 0,
+	reliability_score INTEGER NOT NULL DEFAULT 0,
+	reliability_grade TEXT NOT NULL DEFAULT '',
+	budget_mode       TEXT NOT NULL DEFAULT 'full_aggregate',
+	metered_cap_bytes INTEGER NOT NULL DEFAULT 0,
+	max_conns         INTEGER NOT NULL DEFAULT 8,
+	scheduled_only    INTEGER NOT NULL DEFAULT 0,
+	sha256            TEXT NOT NULL DEFAULT '',
+	error             TEXT NOT NULL DEFAULT '',
+	created_at        INTEGER NOT NULL,
+	updated_at        INTEGER NOT NULL,
+	completed_at      INTEGER NOT NULL DEFAULT 0,
+	ifaces_json       TEXT NOT NULL DEFAULT '[]',
+	xray_json         TEXT NOT NULL DEFAULT '[]'
+);
+
+CREATE TABLE IF NOT EXISTS recipes (
+	id      TEXT PRIMARY KEY,
+	name    TEXT NOT NULL,
+	builtin INTEGER NOT NULL DEFAULT 0,
+	data    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+	key   TEXT PRIMARY KEY,
+	value TEXT NOT NULL
+);
+`
+	if _, err := db.Exec(schema); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("init queue schema: %w", err)
+	}
+
+	s := &Store{db: db, dbPath: dbPath}
+	if err := s.seedBuiltinRecipes(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) Close() error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	_, _ = s.db.Exec("PRAGMA wal_checkpoint(TRUNCATE);")
+	return s.db.Close()
+}
+
+func (s *Store) seedBuiltinRecipes() error {
+	for _, r := range BuiltinRecipes() {
+		var exists int
+		err := s.db.QueryRow(`SELECT COUNT(1) FROM recipes WHERE id = ?;`, r.ID).Scan(&exists)
+		if err != nil {
+			return err
+		}
+		if exists == 0 {
+			if err := s.SaveRecipe(r); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Store) SaveJob(j Job) error {
+	now := time.Now().Unix()
+	if j.CreatedAt == 0 {
+		j.CreatedAt = now
+	}
+	j.UpdatedAt = now
+	if j.Status == "" {
+		j.Status = StatusQueued
+	}
+	ifacesJSON, _ := json.Marshal(j.Interfaces)
+	xrayJSON, _ := json.Marshal(j.BlockMap)
+
+	_, err := s.db.Exec(`
+INSERT INTO jobs (
+	id, url, filename, final_path, category, recipe_id, status, priority,
+	total_size, downloaded_bytes, resumed_bytes, speed_bps, eta_seconds,
+	total_steals, single_stream, reliability_score, reliability_grade,
+	budget_mode, metered_cap_bytes, max_conns, scheduled_only, sha256,
+	error, created_at, updated_at, completed_at, ifaces_json, xray_json
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(id) DO UPDATE SET
+	url = excluded.url,
+	filename = excluded.filename,
+	final_path = excluded.final_path,
+	category = excluded.category,
+	recipe_id = excluded.recipe_id,
+	status = excluded.status,
+	priority = excluded.priority,
+	total_size = excluded.total_size,
+	downloaded_bytes = excluded.downloaded_bytes,
+	resumed_bytes = excluded.resumed_bytes,
+	speed_bps = excluded.speed_bps,
+	eta_seconds = excluded.eta_seconds,
+	total_steals = excluded.total_steals,
+	single_stream = excluded.single_stream,
+	reliability_score = excluded.reliability_score,
+	reliability_grade = excluded.reliability_grade,
+	budget_mode = excluded.budget_mode,
+	metered_cap_bytes = excluded.metered_cap_bytes,
+	max_conns = excluded.max_conns,
+	scheduled_only = excluded.scheduled_only,
+	sha256 = excluded.sha256,
+	error = excluded.error,
+	updated_at = excluded.updated_at,
+	completed_at = excluded.completed_at,
+	ifaces_json = excluded.ifaces_json,
+	xray_json = excluded.xray_json;
+`,
+		j.ID, j.URL, j.Filename, j.FinalPath, j.Category, j.RecipeID, string(j.Status), j.Priority,
+		j.TotalSize, j.DownloadedBytes, j.ResumedBytes, j.SpeedBps, j.ETASeconds,
+		j.TotalSteals, boolToInt(j.SingleStream), j.ReliabilityScore, j.ReliabilityGrade,
+		string(j.BudgetMode), j.MeteredCapBytes, j.MaxConnsPerIface, boolToInt(j.ScheduledOnly), j.SHA256,
+		j.Error, j.CreatedAt, j.UpdatedAt, j.CompletedAt, string(ifacesJSON), string(xrayJSON),
+	)
+	return err
+}
+
+func (s *Store) LoadJobs() ([]Job, error) {
+	rows, err := s.db.Query(`
+SELECT id, url, filename, final_path, category, recipe_id, status, priority,
+       total_size, downloaded_bytes, resumed_bytes, speed_bps, eta_seconds,
+       total_steals, single_stream, reliability_score, reliability_grade,
+       budget_mode, metered_cap_bytes, max_conns, scheduled_only, sha256,
+       error, created_at, updated_at, completed_at, ifaces_json, xray_json
+FROM jobs
+ORDER BY priority DESC, created_at ASC;`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []Job
+	for rows.Next() {
+		var j Job
+		var statusStr, budgetStr, ifacesJSON, xrayJSON string
+		var singleStream, schedOnly int
+		if err := rows.Scan(
+			&j.ID, &j.URL, &j.Filename, &j.FinalPath, &j.Category, &j.RecipeID, &statusStr, &j.Priority,
+			&j.TotalSize, &j.DownloadedBytes, &j.ResumedBytes, &j.SpeedBps, &j.ETASeconds,
+			&j.TotalSteals, &singleStream, &j.ReliabilityScore, &j.ReliabilityGrade,
+			&budgetStr, &j.MeteredCapBytes, &j.MaxConnsPerIface, &schedOnly, &j.SHA256,
+			&j.Error, &j.CreatedAt, &j.UpdatedAt, &j.CompletedAt, &ifacesJSON, &xrayJSON,
+		); err != nil {
+			return nil, err
+		}
+		j.Status = JobStatus(statusStr)
+		j.BudgetMode = scheduler.BudgetMode(budgetStr)
+		j.SingleStream = singleStream != 0
+		j.ScheduledOnly = schedOnly != 0
+		_ = json.Unmarshal([]byte(ifacesJSON), &j.Interfaces)
+		_ = json.Unmarshal([]byte(xrayJSON), &j.BlockMap)
+		out = append(out, j)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteJob(id string) error {
+	_, err := s.db.Exec(`DELETE FROM jobs WHERE id = ?;`, id)
+	return err
+}
+
+func (s *Store) SaveRecipe(r Recipe) error {
+	raw, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`
+INSERT INTO recipes (id, name, builtin, data) VALUES (?, ?, ?, ?)
+ON CONFLICT(id) DO UPDATE SET name = excluded.name, builtin = excluded.builtin, data = excluded.data;`,
+		r.ID, r.Name, boolToInt(r.Builtin), string(raw))
+	return err
+}
+
+func (s *Store) LoadRecipes() ([]Recipe, error) {
+	rows, err := s.db.Query(`SELECT data FROM recipes ORDER BY builtin DESC, name ASC;`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Recipe
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		var r Recipe
+		if err := json.Unmarshal([]byte(raw), &r); err == nil {
+			out = append(out, r)
+		}
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteRecipe(id string) error {
+	res, err := s.db.Exec(`DELETE FROM recipes WHERE id = ? AND builtin = 0;`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("recipe %q not found or is built-in", id)
+	}
+	return nil
+}
+
+func (s *Store) LoadSettings(fallbackDownloadDir string) (Settings, error) {
+	def := DefaultSettings(fallbackDownloadDir)
+	var raw string
+	err := s.db.QueryRow(`SELECT value FROM settings WHERE key = 'global';`).Scan(&raw)
+	if err == sql.ErrNoRows {
+		return def, nil
+	}
+	if err != nil {
+		return def, err
+	}
+	var loaded Settings
+	if err := json.Unmarshal([]byte(raw), &loaded); err != nil {
+		return def, err
+	}
+	if loaded.DownloadDir == "" {
+		loaded.DownloadDir = def.DownloadDir
+	}
+	if loaded.MaxConcurrentJobs <= 0 {
+		loaded.MaxConcurrentJobs = def.MaxConcurrentJobs
+	}
+	if loaded.MaxConnsPerIface <= 0 {
+		loaded.MaxConnsPerIface = def.MaxConnsPerIface
+	}
+	if loaded.InterfacePrefs == nil {
+		loaded.InterfacePrefs = make(map[string]InterfacePref)
+	}
+	loaded.Polite = loaded.Polite.Normalize()
+	loaded.Budget = loaded.Budget.Normalize()
+	return loaded, nil
+}
+
+func (s *Store) SaveSettings(st Settings) error {
+	if st.InterfacePrefs == nil {
+		st.InterfacePrefs = make(map[string]InterfacePref)
+	}
+	st.Polite = st.Polite.Normalize()
+	st.Budget = st.Budget.Normalize()
+	raw, err := json.Marshal(st)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`
+INSERT INTO settings (key, value) VALUES ('global', ?)
+ON CONFLICT(key) DO UPDATE SET value = excluded.value;`, string(raw))
+	return err
+}
+
+func boolToInt(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
+}

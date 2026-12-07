@@ -1,0 +1,183 @@
+export type JobStatus = 'queued' | 'active' | 'paused' | 'completed' | 'failed' | 'canceled';
+
+export type BudgetMode = 'primary_only' | 'tail_rescue' | 'full_aggregate';
+
+export interface XRayCell {
+  index: number;
+  state: 'pending' | 'active' | 'done' | 'stolen';
+  iface_id?: string;
+  start_offset: number;
+  end_offset: number;
+}
+
+export interface InterfaceProgress {
+  id: string;
+  name: string;
+  kind: string;
+  metered: boolean;
+  status: string;
+  active_workers: number;
+  target_workers: number;
+  speed_bps: number;
+  downloaded_bytes: number;
+  cap_bytes: number;
+  steals: number;
+}
+
+export interface Job {
+  id: string;
+  url: string;
+  filename: string;
+  final_path: string;
+  category: string;
+  recipe_id?: string;
+  status: JobStatus;
+  priority: number;
+  total_size: number;
+  downloaded_bytes: number;
+  resumed_bytes: number;
+  speed_bps: number;
+  eta_seconds: number;
+  total_steals: number;
+  single_stream_fallback: boolean;
+  reliability_score: number;
+  reliability_grade?: string;
+  budget_mode: BudgetMode;
+  metered_cap_bytes: number;
+  max_conns_per_iface: number;
+  scheduled_only: boolean;
+  sha256?: string;
+  error?: string;
+  created_at: number;
+  updated_at: number;
+  completed_at?: number;
+  interfaces?: InterfaceProgress[];
+  block_map?: XRayCell[];
+}
+
+export interface NetInterface {
+  guid: string;
+  mac?: string;
+  if_index: number;
+  friendly_name: string;
+  description: string;
+  kind: string;
+  likely_metered: boolean;
+  local_ipv4?: string;
+  gateways?: string[];
+  dns_servers?: string[];
+  receive_link_speed_bps: number;
+  transmit_link_speed_bps: number;
+}
+
+export interface InterfacePref {
+  enabled: boolean;
+  cap_bytes: number;
+  rate_limit_bps: number;
+}
+
+export interface InterfaceOverview {
+  interface: NetInterface;
+  stable_id: string;
+  public_ip?: string;
+  rtt_ms: number;
+  counters: {
+    rx_bytes: number;
+    tx_bytes: number;
+  };
+  pref: InterfacePref;
+  probe_error?: string;
+}
+
+export interface PoliteTelemetry {
+  enabled: boolean;
+  state: 'disabled' | 'monitoring' | 'throttling';
+  baseline_rtt_ms: number;
+  current_rtt_ms: number;
+  target_rate_bps: number;
+  gateway_target?: string;
+  backoff_events: number;
+  updated_at: string;
+}
+
+export interface Recipe {
+  id: string;
+  name: string;
+  description: string;
+  builtin: boolean;
+  budget_mode: BudgetMode;
+  tail_threshold_pct: number;
+  metered_cap_bytes: number;
+  metered_limit_bps: number;
+  polite_mode: boolean;
+  max_conns_per_iface: number;
+  scheduled_only: boolean;
+  schedule_start?: string;
+  schedule_end?: string;
+  auto_categorize: boolean;
+}
+
+export interface Settings {
+  download_dir: string;
+  max_concurrent_jobs: number;
+  auto_categorize: boolean;
+  global_limit_bps: number;
+  max_conns_per_iface: number;
+  polite: {
+    enabled: boolean;
+    spike_threshold_ms: number;
+    min_rate_bps: number;
+    max_rate_bps: number;
+    backoff_factor: number;
+  };
+  budget: {
+    mode: BudgetMode;
+    tail_threshold_pct: number;
+    metered_cap_bytes: number;
+    allow_stall_rescue: boolean;
+  };
+  schedule: {
+    enabled: boolean;
+    start_hhmm: string;
+    end_hhmm: string;
+  };
+  post_queue_action: 'none' | 'sleep' | 'shutdown';
+  allow_power_actions: boolean;
+  interface_prefs: Record<string, InterfacePref>;
+}
+
+export interface ReliabilityCheck {
+  name: string;
+  passed: boolean;
+  points: number;
+  max: number;
+  detail: string;
+}
+
+export interface PreflightResponse {
+  report: {
+    score: number;
+    grade: string;
+    summary: string;
+    checks: ReliabilityCheck[];
+    filename: string;
+    total_size: number;
+    supports_range: boolean;
+    etag?: string;
+    last_modified?: string;
+    resolved_url: string;
+  };
+  category: string;
+  download_dir: string;
+}
+
+export interface TelemetryFrame {
+  type: string;
+  timestamp: number;
+  jobs: Job[];
+  interfaces: InterfaceOverview[];
+  polite: PoliteTelemetry;
+  settings: Settings;
+  total_speed_bps: number;
+  interface_speeds: Record<string, number>;
+}

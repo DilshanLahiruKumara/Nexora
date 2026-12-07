@@ -47,6 +47,7 @@ type Config struct {
 	SlidingWindowBytes int64
 	CompletedBlocks    []int64
 	Interfaces         []InterfaceConfig
+	Budget             BoostBudgetPolicy
 	StallDuration      time.Duration
 	StallSpeedBps      float64
 	NowFunc            func() time.Time
@@ -109,6 +110,8 @@ type Snapshot struct {
 
 type blockSlot struct {
 	completed      bool
+	stolen         bool
+	ownerIfaceID   string
 	primaryLeaseID uint64
 	dupLeaseIDs    []uint64
 }
@@ -146,6 +149,7 @@ type Scheduler struct {
 	blockSize          int64
 	totalBlocks        int64
 	slidingWindowBytes int64
+	budget             BoostBudgetPolicy
 	stallDuration      time.Duration
 	stallSpeedBps      float64
 	nowFunc            func() time.Time
@@ -194,6 +198,7 @@ func New(cfg Config) (*Scheduler, error) {
 		blockSize:          bs,
 		totalBlocks:        totalBlocks,
 		slidingWindowBytes: win,
+		budget:             cfg.Budget.Normalize(),
 		stallDuration:      stallDur,
 		stallSpeedBps:      stallSpeed,
 		nowFunc:            nowFn,
@@ -203,7 +208,7 @@ func New(cfg Config) (*Scheduler, error) {
 	}
 
 	for _, ic := range cfg.Interfaces {
-		s.ifaces[ic.ID] = &ifaceState{cfg: ic}
+		s.ifaces[ic.ID] = &ifaceState{cfg: s.applyBudgetToInterface(ic)}
 	}
 
 	for _, bIdx := range cfg.CompletedBlocks {
@@ -245,10 +250,20 @@ func (s *Scheduler) windowLimitBlock() int64 {
 	return limit
 }
 
+func (s *Scheduler) applyBudgetToInterface(ic InterfaceConfig) InterfaceConfig {
+	if s.budget.Mode == BudgetTailRescue && ic.Metered && s.budget.MeteredCapBytes > 0 {
+		if ic.CapBytes <= 0 || ic.CapBytes > s.budget.MeteredCapBytes {
+			ic.CapBytes = s.budget.MeteredCapBytes
+		}
+	}
+	return ic
+}
+
 // AddOrUpdateInterface registers or updates an interface's state/cap policy.
 func (s *Scheduler) AddOrUpdateInterface(cfg InterfaceConfig) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	cfg = s.applyBudgetToInterface(cfg)
 	if existing, ok := s.ifaces[cfg.ID]; ok {
 		existing.cfg = cfg
 		return
@@ -299,6 +314,10 @@ func (s *Scheduler) AcquireLease(ifaceID string) (*Lease, bool) {
 	}
 	is, ok := s.ifaces[ifaceID]
 	if !ok || !is.cfg.Enabled {
+		return nil, false
+	}
+
+	if is.cfg.Metered && !s.canMeteredParticipateLocked() {
 		return nil, false
 	}
 
@@ -489,6 +508,7 @@ func (s *Scheduler) tryStealOrDuplicateLocked(thiefID string, thief *ifaceState)
 		s.leases[newLease.ID] = newLease
 		for b := splitStart; b <= oldEnd; b++ {
 			s.blocks[b].primaryLeaseID = newLease.ID
+			s.blocks[b].stolen = true
 		}
 		thief.reservedBytes += stolenBytes
 		thief.activeLeases++
@@ -533,6 +553,7 @@ func (s *Scheduler) tryStealOrDuplicateLocked(thiefID string, thief *ifaceState)
 	}
 	s.leases[dup.ID] = dup
 	s.blocks[b].dupLeaseIDs = append(s.blocks[b].dupLeaseIDs, dup.ID)
+	s.blocks[b].stolen = true
 	thief.activeLeases++
 	thief.steals++
 	s.steals++
@@ -616,6 +637,7 @@ func (s *Scheduler) CompleteBlock(leaseID, generation uint64, blockIdx int64, by
 
 	l := s.leases[leaseID]
 	s.blocks[blockIdx].completed = true
+	s.blocks[blockIdx].ownerIfaceID = l.IfaceID
 	s.completedBlocks++
 	s.completedBytes += expectedLen
 	s.advanceFrontier()
@@ -732,6 +754,197 @@ func (s *Scheduler) Stats() Snapshot {
 		TotalSteals:     s.steals,
 		Interfaces:      ifStats,
 	}
+}
+
+// CanParticipate reports whether ifaceID is currently permitted to acquire
+// leases under BoostBudgetPolicy and its cap state.
+func (s *Scheduler) CanParticipate(ifaceID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	is, ok := s.ifaces[ifaceID]
+	if !ok || !is.cfg.Enabled || is.remainingCap() <= 0 {
+		return false
+	}
+	if is.cfg.Metered && !s.canMeteredParticipateLocked() {
+		return false
+	}
+	return true
+}
+
+func (s *Scheduler) canMeteredParticipateLocked() bool {
+	switch s.budget.Mode {
+	case BudgetPrimaryOnly:
+		return false
+	case BudgetTailRescue:
+		if !s.hasEnabledPrimaryLocked() {
+			return true
+		}
+		if s.totalSize > 0 && float64(s.completedBytes)/float64(s.totalSize) >= s.budget.TailThresholdPct {
+			return true
+		}
+		if s.budget.AllowStallRescue {
+			now := s.nowFunc()
+			for _, l := range s.leases {
+				if pIface, ok := s.ifaces[l.IfaceID]; ok && !pIface.cfg.Metered {
+					if now.Sub(l.LastProgressAt) >= s.stallDuration {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	default:
+		return true
+	}
+}
+
+func (s *Scheduler) hasEnabledPrimaryLocked() bool {
+	for _, is := range s.ifaces {
+		if !is.cfg.Metered && is.cfg.Enabled && is.remainingCap() > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// BlockMap returns a live per-interface X-Ray block grid coalesced to at most
+// maxBins cells (preserving active, stolen, done, and pending states).
+func (s *Scheduler) BlockMap(maxBins int) []XRayCell {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.totalBlocks == 0 {
+		return nil
+	}
+	if maxBins <= 0 || int64(maxBins) >= s.totalBlocks {
+		out := make([]XRayCell, s.totalBlocks)
+		for b := int64(0); b < s.totalBlocks; b++ {
+			start := b * s.blockSize
+			end := start + s.blockSize
+			if end > s.totalSize {
+				end = s.totalSize
+			}
+			state, ifaceID := s.blockCellStateLocked(b)
+			out[b] = XRayCell{
+				Index:       int(b),
+				State:       state,
+				IfaceID:     ifaceID,
+				StartOffset: start,
+				EndOffset:   end,
+			}
+		}
+		return out
+	}
+
+	out := make([]XRayCell, maxBins)
+	for bin := 0; bin < maxBins; bin++ {
+		bStart := (int64(bin) * s.totalBlocks) / int64(maxBins)
+		bEnd := (int64(bin+1) * s.totalBlocks) / int64(maxBins)
+		if bEnd <= bStart {
+			bEnd = bStart + 1
+		}
+		if bEnd > s.totalBlocks {
+			bEnd = s.totalBlocks
+		}
+
+		startOff := bStart * s.blockSize
+		endOff := bEnd * s.blockSize
+		if endOff > s.totalSize {
+			endOff = s.totalSize
+		}
+
+		var hasActive, hasPending, hasStolen, allDone bool
+		allDone = true
+		ifaceCounts := make(map[string]int)
+		var activeIface string
+
+		for b := bStart; b < bEnd; b++ {
+			st, id := s.blockCellStateLocked(b)
+			switch st {
+			case "active":
+				hasActive = true
+				allDone = false
+				if activeIface == "" {
+					activeIface = id
+				}
+			case "stolen":
+				hasStolen = true
+				if id != "" {
+					ifaceCounts[id]++
+				}
+			case "done":
+				if id != "" {
+					ifaceCounts[id]++
+				}
+			default:
+				allDone = false
+				hasPending = true
+			}
+		}
+
+		cellState := "pending"
+		cellIface := ""
+		switch {
+		case hasActive:
+			cellState = "active"
+			cellIface = activeIface
+		case allDone && hasStolen:
+			cellState = "stolen"
+			cellIface = topIface(ifaceCounts)
+		case allDone:
+			cellState = "done"
+			cellIface = topIface(ifaceCounts)
+		case hasStolen:
+			cellState = "stolen"
+			cellIface = topIface(ifaceCounts)
+		case hasPending && len(ifaceCounts) > 0:
+			// Partially done bin: surface as active/in-progress with dominant completed owner
+			cellState = "active"
+			cellIface = topIface(ifaceCounts)
+		}
+
+		out[bin] = XRayCell{
+			Index:       bin,
+			State:       cellState,
+			IfaceID:     cellIface,
+			StartOffset: startOff,
+			EndOffset:   endOff,
+		}
+	}
+	return out
+}
+
+func (s *Scheduler) blockCellStateLocked(b int64) (state string, ifaceID string) {
+	slot := s.blocks[b]
+	if slot.completed {
+		if slot.stolen {
+			return "stolen", slot.ownerIfaceID
+		}
+		return "done", slot.ownerIfaceID
+	}
+	if slot.primaryLeaseID != 0 {
+		if l, ok := s.leases[slot.primaryLeaseID]; ok {
+			return "active", l.IfaceID
+		}
+	}
+	if len(slot.dupLeaseIDs) > 0 {
+		if l, ok := s.leases[slot.dupLeaseIDs[0]]; ok {
+			return "active", l.IfaceID
+		}
+	}
+	return "pending", ""
+}
+
+func topIface(counts map[string]int) string {
+	bestID := ""
+	bestCnt := 0
+	for id, c := range counts {
+		if c > bestCnt || (c == bestCnt && id < bestID) {
+			bestID = id
+			bestCnt = c
+		}
+	}
+	return bestID
 }
 
 func cloneLease(l *Lease) *Lease {
