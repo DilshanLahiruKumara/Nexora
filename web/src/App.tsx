@@ -207,29 +207,31 @@ const DashboardApp: React.FC = () => {
 
   const filteredJobs = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return jobs.filter((j) => {
-      if (categoryFilter === 'unfinished') {
-        if (j.status === 'completed') return false;
-      } else if (categoryFilter === 'finished') {
-        if (j.status !== 'completed') return false;
-      } else if (categoryFilter !== 'all') {
-        if (j.category.toLowerCase() !== categoryFilter.toLowerCase()) return false;
-      }
-
-      if (filter !== 'all') {
-        if (filter === 'failed') {
-          if (j.status !== 'failed' && j.status !== 'canceled' && j.status !== 'needs_refresh') return false;
-        } else if (j.status !== filter) {
-          return false;
+    return jobs
+      .filter((j) => {
+        if (categoryFilter === 'unfinished') {
+          if (j.status === 'completed') return false;
+        } else if (categoryFilter === 'finished') {
+          if (j.status !== 'completed') return false;
+        } else if (categoryFilter !== 'all') {
+          if (j.category.toLowerCase() !== categoryFilter.toLowerCase()) return false;
         }
-      }
-      if (!q) return true;
-      return (
-        j.filename.toLowerCase().includes(q) ||
-        j.url.toLowerCase().includes(q) ||
-        j.category.toLowerCase().includes(q)
-      );
-    });
+
+        if (filter !== 'all') {
+          if (filter === 'failed') {
+            if (j.status !== 'failed' && j.status !== 'canceled' && j.status !== 'needs_refresh') return false;
+          } else if (j.status !== filter) {
+            return false;
+          }
+        }
+        if (!q) return true;
+        return (
+          j.filename.toLowerCase().includes(q) ||
+          j.url.toLowerCase().includes(q) ||
+          j.category.toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) => (b.created_at !== a.created_at ? b.created_at - a.created_at : a.id.localeCompare(b.id)));
   }, [jobs, filter, categoryFilter, search]);
 
   const ifaceNames = useMemo(

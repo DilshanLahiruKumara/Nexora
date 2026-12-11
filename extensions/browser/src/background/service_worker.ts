@@ -1,5 +1,7 @@
 import { collectRequestHeaders } from '../shared/headers';
 import {
+  DEFAULT_INTERCEPTION_SETTINGS,
+  InterceptionSettings,
   extractFilenameFromUrl,
   isSupportedHttpUrl,
   loadInterceptionSettings,
@@ -7,7 +9,7 @@ import {
   saveInterceptionSettings,
   shouldInterceptDownload,
 } from '../shared/interception';
-import { parseMediaCandidate } from '../shared/media';
+import { isValidMediaItem, parseMediaCandidate } from '../shared/media';
 import {
   sendAddDownload,
   sendAddTorrent,
@@ -27,17 +29,38 @@ const MAX_MEDIA_PER_TAB = 25;
 
 // In-memory cache of detected media candidates per tabId (cleared when tab closes).
 const tabMedia = new Map<number, Map<string, DetectedMediaItem>>();
-const pendingDownloadIds = new Set<number>();
+const interceptedDownloadIds = new Set<number>();
+const bypassUrls = new Map<string, number>();
+
+// Synchronous caches so chrome.downloads.onCreated cancels immediately without awaiting I/O.
+let cachedSettings: InterceptionSettings = { ...DEFAULT_INTERCEPTION_SETTINGS };
+let daemonOfflineUntil = 0;
 let lastRulesSyncAt = 0;
+
+function hydrateSettings(): Promise<InterceptionSettings> {
+  return loadInterceptionSettings().then((s) => {
+    cachedSettings = s;
+    return s;
+  });
+}
+
+hydrateSettings().catch(() => {});
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === 'local' && changes.interceptionSettings?.newValue) {
+    cachedSettings = { ...DEFAULT_INTERCEPTION_SETTINGS, ...changes.interceptionSettings.newValue };
+  }
+});
 
 async function syncCaptureRules(force = false): Promise<void> {
   const now = Date.now();
   if (!force && now - lastRulesSyncAt < 60_000) return;
   const resp = await sendGetCaptureRules();
   if (!resp.ok || !resp.payload) return;
+  daemonOfflineUntil = 0;
   lastRulesSyncAt = now;
-  const cur = await loadInterceptionSettings();
-  await saveInterceptionSettings({
+  const cur = await hydrateSettings();
+  const next: InterceptionSettings = {
     ...cur,
     captureFileTypes: Array.isArray(resp.payload.capture_file_types)
       ? resp.payload.capture_file_types
@@ -46,7 +69,17 @@ async function syncCaptureRules(force = false): Promise<void> {
       ? resp.payload.excluded_sites
       : cur.excludedSites,
     askBeforeDownloading: resp.payload.confirm_browser_downloads,
-  });
+  };
+  cachedSettings = next;
+  await saveInterceptionSettings(next);
+}
+
+function pruneBypassUrls(now = Date.now()): void {
+  for (const [u, exp] of bypassUrls) {
+    if (now >= exp) {
+      bypassUrls.delete(u);
+    }
+  }
 }
 
 function updateBadge(tabId: number): void {
@@ -81,33 +114,33 @@ function registerContextMenu(): void {
 }
 
 function notifyMiniProgress(tabId?: number): void {
-  loadInterceptionSettings()
-    .then((s) => {
-      if (!s.miniProgressOverlay) return;
-      if (tabId !== undefined && tabId >= 0) {
-        chrome.tabs.sendMessage(tabId, { action: 'showMiniProgress' }).catch(() => {});
-        return;
+  if (!cachedSettings.miniProgressOverlay) return;
+  if (tabId !== undefined && tabId >= 0) {
+    chrome.tabs.sendMessage(tabId, { action: 'showMiniProgress' }).catch(() => {});
+    return;
+  }
+  chrome.tabs
+    .query({ active: true, currentWindow: true })
+    .then((tabs) => {
+      if (tabs[0]?.id !== undefined) {
+        chrome.tabs.sendMessage(tabs[0].id, { action: 'showMiniProgress' }).catch(() => {});
       }
-      chrome.tabs
-        .query({ active: true, currentWindow: true })
-        .then((tabs) => {
-          if (tabs[0]?.id !== undefined) {
-            chrome.tabs.sendMessage(tabs[0].id, { action: 'showMiniProgress' }).catch(() => {});
-          }
-        })
-        .catch(() => {});
     })
     .catch(() => {});
 }
 
 chrome.runtime.onInstalled.addListener(() => {
   registerContextMenu();
-  syncCaptureRules(true).catch(() => {});
+  hydrateSettings()
+    .then(() => syncCaptureRules(true))
+    .catch(() => {});
 });
 
 chrome.runtime.onStartup.addListener(() => {
   registerContextMenu();
-  syncCaptureRules(true).catch(() => {});
+  hydrateSettings()
+    .then(() => syncCaptureRules(true))
+    .catch(() => {});
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
@@ -125,6 +158,10 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 chrome.webRequest.onHeadersReceived.addListener(
   (details) => {
     if (details.tabId < 0 || !isSupportedHttpUrl(details.url)) return;
+
+    // Fast pre-check avoids unnecessary tab lookups on HTML/CSS/JS/image traffic.
+    const quick = parseMediaCandidate(details);
+    if (!quick) return;
 
     chrome.tabs
       .get(details.tabId)
@@ -168,7 +205,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     if (unique.length > 0) {
       const items: AddDownloadPayload[] = unique.map((u) => ({
         url: u,
-        filename: extractFilenameFromUrl(u) || undefined,
+        filename: resolveBestDownloadFilename(u) || undefined,
         source_page_url: info.pageUrl || tab?.url,
       }));
       await sendBatchDownloads(items);
@@ -187,37 +224,39 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   const headers = await collectRequestHeaders(linkUrl, info.pageUrl || tab?.url);
   const resp = await sendAddDownload({
     url: linkUrl,
-    filename: extractFilenameFromUrl(linkUrl) || undefined,
+    filename: resolveBestDownloadFilename(linkUrl) || undefined,
     source_page_url: info.pageUrl || tab?.url,
     headers,
   });
   if (resp.ok) notifyMiniProgress(tab?.id);
 });
 
-// Automatic browser download interception
+// Zero-await synchronous cancellation eliminates browser "Save As" / double-download races.
 chrome.downloads.onCreated.addListener((item) => {
-  if (pendingDownloadIds.has(item.id)) return;
   const targetUrl = item.finalUrl || item.url;
   if (!isSupportedHttpUrl(targetUrl)) return;
 
-  pendingDownloadIds.add(item.id);
+  const now = Date.now();
+  pruneBypassUrls(now);
+  if (bypassUrls.has(targetUrl)) {
+    bypassUrls.delete(targetUrl);
+    return;
+  }
+  if (now < daemonOfflineUntil) {
+    return;
+  }
+
+  const filename = resolveBestDownloadFilename(targetUrl, item.filename);
+  if (!shouldInterceptDownload(targetUrl, filename, item.fileSize, item.mime || '', cachedSettings)) {
+    return;
+  }
+
+  interceptedDownloadIds.add(item.id);
+  chrome.downloads.cancel(item.id).catch(() => {});
+  chrome.downloads.erase({ id: item.id }).catch(() => {});
 
   (async () => {
     try {
-      await syncCaptureRules(false);
-      const settings = await loadInterceptionSettings();
-      const filename = resolveBestDownloadFilename(targetUrl, item.filename);
-      if (!shouldInterceptDownload(targetUrl, filename, item.fileSize, item.mime || '', settings)) {
-        return;
-      }
-
-      // Pause browser download while handing off to Nexora; resume automatically if Nexora is unreachable.
-      try {
-        await chrome.downloads.pause(item.id);
-      } catch {
-        // Download may already have completed/cancelled quickly.
-      }
-
       const headers = await collectRequestHeaders(targetUrl, item.referrer);
       const resp = await sendAddDownload({
         url: targetUrl,
@@ -229,31 +268,43 @@ chrome.downloads.onCreated.addListener((item) => {
       });
 
       if (resp.ok) {
-        try {
-          await chrome.downloads.cancel(item.id);
-          await chrome.downloads.erase({ id: item.id });
-        } catch {
-          // ignore if browser already removed item
-        }
+        daemonOfflineUntil = 0;
         notifyMiniProgress();
+        syncCaptureRules(false).catch(() => {});
       } else {
-        try {
-          await chrome.downloads.resume(item.id);
-        } catch {
-          // ignore
-        }
+        // Fallback: re-trigger browser download once when daemon/native host is unavailable.
+        daemonOfflineUntil = Date.now() + 5000;
+        bypassUrls.set(targetUrl, Date.now() + 10_000);
+        await chrome.downloads
+          .download({
+            url: targetUrl,
+            filename: filename || undefined,
+          })
+          .catch(() => {});
       }
     } finally {
-      pendingDownloadIds.delete(item.id);
+      window.setTimeout(() => interceptedDownloadIds.delete(item.id), 3000);
     }
   })();
 });
+
+// Ensure Chromium never opens a Save-As prompt if filename determination fires concurrently.
+if (chrome.downloads.onDeterminingFilename) {
+  chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
+    if (interceptedDownloadIds.has(item.id)) {
+      chrome.downloads.cancel(item.id).catch(() => {});
+      chrome.downloads.erase({ id: item.id }).catch(() => {});
+    }
+    suggest();
+  });
+}
 
 // Popup & Content Script RPC router
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   (async () => {
     switch (message?.action) {
       case 'getPopupState': {
+        await hydrateSettings();
         await syncCaptureRules(false);
         const [settings, pingResp, progressResp, activeTabs] = await Promise.all([
           loadInterceptionSettings(),
@@ -261,8 +312,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           sendGetProgress(),
           chrome.tabs.query({ active: true, currentWindow: true }),
         ]);
+        cachedSettings = settings;
+        if (pingResp?.ok) daemonOfflineUntil = 0;
         const tabId = activeTabs[0]?.id ?? -1;
-        const media = tabId >= 0 ? Array.from(tabMedia.get(tabId)?.values() || []) : [];
+        const media =
+          tabId >= 0
+            ? Array.from(tabMedia.get(tabId)?.values() || []).filter((m) => isValidMediaItem(m))
+            : [];
         const rawProgress = progressResp?.payload?.items || [];
         const activeProgress =
           (pingResp?.payload?.active_jobs ?? 0) === 0
@@ -281,7 +337,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
       case 'getTabMedia': {
         const tabId = sender.tab?.id ?? -1;
-        const media = tabId >= 0 ? Array.from(tabMedia.get(tabId)?.values() || []) : [];
+        const media =
+          tabId >= 0
+            ? Array.from(tabMedia.get(tabId)?.values() || []).filter((m) => isValidMediaItem(m))
+            : [];
         sendResponse({ media: media.sort((a, b) => b.detected_at - a.detected_at) });
         return;
       }
@@ -289,6 +348,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       case 'updateSettings': {
         const current = await loadInterceptionSettings();
         const next = { ...current, ...(message.patch || {}) };
+        cachedSettings = next;
         await saveInterceptionSettings(next);
         sendResponse({ ok: true, settings: next });
         return;
@@ -297,6 +357,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       case 'toggleInterception': {
         const current = await loadInterceptionSettings();
         const next = { ...current, enabled: Boolean(message.enabled) };
+        cachedSettings = next;
         await saveInterceptionSettings(next);
         sendResponse({ ok: true, settings: next });
         return;
@@ -308,6 +369,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const set = new Set(current.dismissedOverlayHosts || []);
         if (host) set.add(host);
         const next = { ...current, dismissedOverlayHosts: Array.from(set) };
+        cachedSettings = next;
         await saveInterceptionSettings(next);
         sendResponse({ ok: true, settings: next });
         return;

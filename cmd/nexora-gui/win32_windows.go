@@ -17,9 +17,12 @@ const (
 	dwmwaUseImmersiveDarkMode19 = 19
 	colorRefObsidian            = 0x00160D09 // #090D16 in 0x00BBGGRR
 	gclpHbrBackground           = ^uintptr(9)
+	swShow                      = 5
 	swpNoSize                   = 0x0001
+	swpNoMove                   = 0x0002
 	swpNoZOrder                 = 0x0004
 	swpNoActivate               = 0x0010
+	swpShowWindow               = 0x0040
 	hwndTopMost                 = ^uintptr(0)
 	hwndNoTopMost               = ^uintptr(1)
 	monitorDefaultToNearest     = 0x00000002
@@ -28,6 +31,10 @@ const (
 
 type winRect struct {
 	Left, Top, Right, Bottom int32
+}
+
+type winPoint struct {
+	X, Y int32
 }
 
 type monitorInfo struct {
@@ -42,6 +49,8 @@ var (
 	procDwmSetWindowAttr    = dwmapiDLL.NewProc("DwmSetWindowAttribute")
 	gdi32DLL                = windows.NewLazySystemDLL("gdi32.dll")
 	procCreateSolidBrush    = gdi32DLL.NewProc("CreateSolidBrush")
+	kernel32DLL             = windows.NewLazySystemDLL("kernel32.dll")
+	procGetCurrentThreadId  = kernel32DLL.NewProc("GetCurrentThreadId")
 	procSetClassLongPtrW    = user32DLL.NewProc("SetClassLongPtrW")
 	procInvalidateRect      = user32DLL.NewProc("InvalidateRect")
 	procSetPropW            = user32DLL.NewProc("SetPropW")
@@ -52,7 +61,14 @@ var (
 	procGetDpiForWindow     = user32DLL.NewProc("GetDpiForWindow")
 	procSetWindowPos        = user32DLL.NewProc("SetWindowPos")
 	procMonitorFromWindow   = user32DLL.NewProc("MonitorFromWindow")
+	procMonitorFromPoint    = user32DLL.NewProc("MonitorFromPoint")
 	procGetMonitorInfoW     = user32DLL.NewProc("GetMonitorInfoW")
+	procGetCursorPos        = user32DLL.NewProc("GetCursorPos")
+	procGetForegroundWindow = user32DLL.NewProc("GetForegroundWindow")
+	procGetWinThreadProcId  = user32DLL.NewProc("GetWindowThreadProcessId")
+	procAttachThreadInput   = user32DLL.NewProc("AttachThreadInput")
+	procBringWindowToTop    = user32DLL.NewProc("BringWindowToTop")
+	procSetActiveWindow     = user32DLL.NewProc("SetActiveWindow")
 )
 
 func applyDarkTheme(hwnd uintptr) {
@@ -101,11 +117,45 @@ func focusWindowByPropKey(key string) bool {
 	})
 	_, _, _ = procEnumWindows.Call(cb, 0)
 	if found != 0 {
-		_, _, _ = procShowWindow.Call(found, swRestore)
-		_, _, _ = procSetForegroundWin.Call(found)
+		forceForegroundWindow(found, false)
 		return true
 	}
 	return false
+}
+
+// forceForegroundWindow reliably brings a popup in front of active browser windows
+// without leaving it permanently stuck on top unless keepTopMost is true.
+func forceForegroundWindow(hwnd uintptr, keepTopMost bool) {
+	if hwnd == 0 {
+		return
+	}
+	_, _, _ = procShowWindow.Call(hwnd, swRestore)
+	_, _, _ = procShowWindow.Call(hwnd, swShow)
+
+	fg, _, _ := procGetForegroundWindow.Call()
+	curThread, _, _ := procGetCurrentThreadId.Call()
+	var fgThread uintptr
+	if fg != 0 && fg != hwnd {
+		fgThread, _, _ = procGetWinThreadProcId.Call(fg, 0)
+	}
+	attached := false
+	if fgThread != 0 && fgThread != curThread {
+		if ok, _, _ := procAttachThreadInput.Call(curThread, fgThread, 1); ok != 0 {
+			attached = true
+		}
+	}
+	if attached {
+		defer func() { _, _, _ = procAttachThreadInput.Call(curThread, fgThread, 0) }()
+	}
+
+	_, _, _ = procSetWindowPos.Call(hwnd, hwndTopMost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpShowWindow)
+	_, _, _ = procBringWindowToTop.Call(hwnd)
+	_, _, _ = procSetForegroundWin.Call(hwnd)
+	_, _, _ = procSetActiveWindow.Call(hwnd)
+
+	if !keepTopMost {
+		_, _, _ = procSetWindowPos.Call(hwnd, hwndNoTopMost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpShowWindow)
+	}
 }
 
 func setAlwaysOnTop(hwnd uintptr, pinned bool) {
@@ -116,20 +166,21 @@ func setAlwaysOnTop(hwnd uintptr, pinned bool) {
 	if pinned {
 		z = hwndTopMost
 	}
-	_, _, _ = procSetWindowPos.Call(hwnd, z, 0, 0, 0, 0, swpNoSize|swpNoActivate|0x0002)
+	_, _, _ = procSetWindowPos.Call(hwnd, z, 0, 0, 0, 0, swpNoSize|swpNoActivate|swpNoMove)
 }
 
-func resizeWindowDIP(hwnd uintptr, widthDIP, heightDIP int) {
-	if hwnd == 0 || widthDIP <= 0 || heightDIP <= 0 {
-		return
-	}
+func getWindowDPI(hwnd uintptr) int {
 	dpi := 96
 	if procGetDpiForWindow.Find() == nil {
 		if d, _, _ := procGetDpiForWindow.Call(hwnd); d > 0 {
 			dpi = int(d)
 		}
 	}
+	return dpi
+}
 
+func calcPhysicalWindowSize(hwnd uintptr, widthDIP, heightDIP int) (int32, int32) {
+	dpi := getWindowDPI(hwnd)
 	clientW := int32((widthDIP*dpi + 48) / 96)
 	clientH := int32((heightDIP*dpi + 48) / 96)
 
@@ -145,9 +196,77 @@ func resizeWindowDIP(hwnd uintptr, widthDIP, heightDIP int) {
 	if frameH < 0 {
 		frameH = 0
 	}
+	return clientW + frameW, clientH + frameH
+}
 
-	physW := clientW + frameW
-	physH := clientH + frameH
+func activeMonitorWorkArea(fallbackHwnd uintptr) (winRect, bool) {
+	var hMon uintptr
+	var pt winPoint
+	if ok, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt))); ok != 0 {
+		packedPt := uintptr(uint32(pt.X)) | (uintptr(uint32(pt.Y)) << 32)
+		hMon, _, _ = procMonitorFromPoint.Call(packedPt, monitorDefaultToNearest)
+	}
+	if hMon == 0 {
+		if fg, _, _ := procGetForegroundWindow.Call(); fg != 0 {
+			hMon, _, _ = procMonitorFromWindow.Call(fg, monitorDefaultToNearest)
+		}
+	}
+	if hMon == 0 && fallbackHwnd != 0 {
+		hMon, _, _ = procMonitorFromWindow.Call(fallbackHwnd, monitorDefaultToNearest)
+	}
+	if hMon == 0 {
+		return winRect{}, false
+	}
+	var mi monitorInfo
+	mi.CbSize = uint32(unsafe.Sizeof(mi))
+	if ok, _, _ := procGetMonitorInfoW.Call(hMon, uintptr(unsafe.Pointer(&mi))); ok != 0 {
+		return mi.RcWork, true
+	}
+	return winRect{}, false
+}
+
+// positionAndSizeOnActiveMonitor sizes hwnd in DPI-scaled logical CSS pixels
+// and centers it cleanly on the monitor under the cursor / foreground browser.
+func positionAndSizeOnActiveMonitor(hwnd uintptr, widthDIP, heightDIP int) {
+	if hwnd == 0 || widthDIP <= 0 || heightDIP <= 0 {
+		return
+	}
+	physW, physH := calcPhysicalWindowSize(hwnd, widthDIP, heightDIP)
+
+	work, ok := activeMonitorWorkArea(hwnd)
+	if !ok {
+		_, _, _ = procSetWindowPos.Call(hwnd, 0, 0, 0, uintptr(physW), uintptr(physH), swpNoMove|swpNoZOrder|swpShowWindow)
+		return
+	}
+
+	workW := work.Right - work.Left
+	workH := work.Bottom - work.Top
+	if physW > workW {
+		physW = workW
+	}
+	if physH > workH {
+		physH = workH
+	}
+	x := work.Left + (workW-physW)/2
+	y := work.Top + (workH-physH)/2
+	if x < work.Left {
+		x = work.Left
+	}
+	if y < work.Top {
+		y = work.Top
+	}
+
+	_, _, _ = procSetWindowPos.Call(hwnd, 0, uintptr(x), uintptr(y), uintptr(physW), uintptr(physH), swpNoZOrder|swpShowWindow)
+}
+
+func resizeWindowDIP(hwnd uintptr, widthDIP, heightDIP int) {
+	if hwnd == 0 || widthDIP <= 0 || heightDIP <= 0 {
+		return
+	}
+	physW, physH := calcPhysicalWindowSize(hwnd, widthDIP, heightDIP)
+
+	var wr winRect
+	_, _, _ = procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&wr)))
 	x := wr.Left
 	y := wr.Top
 

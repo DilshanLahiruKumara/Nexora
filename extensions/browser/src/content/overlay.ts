@@ -1,10 +1,13 @@
 import { DetectedMediaItem, ProgressSummaryItem } from '../shared/protocol';
 import { DEFAULT_INTERCEPTION_SETTINGS, InterceptionSettings } from '../shared/interception';
+import { isValidMediaItem } from '../shared/media';
 
 (() => {
   if (window.top !== window.self && document.querySelectorAll('video').length === 0) {
     return;
   }
+
+  const VIEWPORT_PAD = 12;
 
   const hostEl = document.createElement('div');
   hostEl.id = 'nexora-overlay-host';
@@ -32,18 +35,30 @@ import { DEFAULT_INTERCEPTION_SETTINGS, InterceptionSettings } from '../shared/i
       display: inline-flex;
       align-items: center;
       gap: 7px;
-      padding: 6px 12px;
+      padding: 6px 11px;
       cursor: pointer;
       font-weight: 600;
       letter-spacing: -0.01em;
-      transition: transform 0.16s ease, border-color 0.16s ease, background 0.16s ease, box-shadow 0.16s ease;
+      user-select: none;
+      transition: border-color 0.16s ease, background 0.16s ease, box-shadow 0.16s ease;
     }
     .nx-pill:hover {
-      transform: translateY(-1px) scale(1.015);
       border-color: rgba(34, 211, 238, 0.8);
       background: rgba(9, 13, 22, 0.94);
       box-shadow: 0 12px 32px rgba(6, 182, 212, 0.22);
     }
+    .nx-grip {
+      cursor: grab;
+      color: #64748b;
+      font-size: 12px;
+      line-height: 1;
+      letter-spacing: -1px;
+      padding: 2px 3px 2px 0;
+      user-select: none;
+      touch-action: none;
+    }
+    .nx-grip:hover { color: #cbd5e1; }
+    .nx-grip:active { cursor: grabbing; color: #22d3ee; }
     .nx-bolt {
       display: inline-flex;
       align-items: center;
@@ -82,9 +97,9 @@ import { DEFAULT_INTERCEPTION_SETTINGS, InterceptionSettings } from '../shared/i
     }
     .nx-close:hover { color: #f8fafc; background: rgba(148, 163, 184, 0.15); }
     .nx-menu {
-      margin-top: 6px;
-      width: 290px;
-      max-height: 250px;
+      position: absolute;
+      width: 296px;
+      max-width: calc(100vw - 24px);
       overflow-y: auto;
       padding: 9px;
       display: flex;
@@ -141,6 +156,10 @@ import { DEFAULT_INTERCEPTION_SETTINGS, InterceptionSettings } from '../shared/i
   let videoAnchor: HTMLVideoElement | null = null;
   let videoMenuOpen = false;
   let videoMinimized = false;
+  let hasCustomPos = false;
+  let customLeft = 0;
+  let customTop = 0;
+  let suppressNextClick = false;
   let progressTimer: number | null = null;
   let progressVisibleUntil = 0;
 
@@ -195,6 +214,45 @@ import { DEFAULT_INTERCEPTION_SETTINGS, InterceptionSettings } from '../shared/i
     return `${fmtSize(bps)}/s`;
   }
 
+  function clampCoords(left: number, top: number, pillW: number, pillH: number): { left: number; top: number } {
+    const maxL = Math.max(VIEWPORT_PAD, window.innerWidth - pillW - VIEWPORT_PAD);
+    const maxT = Math.max(VIEWPORT_PAD, window.innerHeight - pillH - VIEWPORT_PAD);
+    return {
+      left: Math.min(maxL, Math.max(VIEWPORT_PAD, left)),
+      top: Math.min(maxT, Math.max(VIEWPORT_PAD, top)),
+    };
+  }
+
+  function positionMenuInsideViewport(): void {
+    const menu = videoBox.querySelector('.nx-menu') as HTMLElement | null;
+    if (!menu) return;
+    const boxRect = videoBox.getBoundingClientRect();
+    const menuW = Math.min(296, window.innerWidth - VIEWPORT_PAD * 2);
+
+    // Anchor leftward whenever expanding right would overflow the viewport.
+    if (boxRect.left + menuW > window.innerWidth - VIEWPORT_PAD) {
+      menu.style.left = 'auto';
+      menu.style.right = '0';
+    } else {
+      menu.style.left = '0';
+      menu.style.right = 'auto';
+    }
+
+    const spaceBelow = window.innerHeight - boxRect.bottom - VIEWPORT_PAD - 6;
+    const spaceAbove = boxRect.top - VIEWPORT_PAD - 6;
+    if (spaceBelow < 180 && spaceAbove > spaceBelow) {
+      menu.style.top = 'auto';
+      menu.style.bottom = 'calc(100% + 6px)';
+      menu.style.marginTop = '0';
+      menu.style.maxHeight = `${Math.max(120, Math.min(250, spaceAbove))}px`;
+    } else {
+      menu.style.top = 'calc(100% + 6px)';
+      menu.style.bottom = 'auto';
+      menu.style.marginTop = '0';
+      menu.style.maxHeight = `${Math.max(120, Math.min(250, spaceBelow))}px`;
+    }
+  }
+
   function positionVideoBox(): void {
     if (!settings.videoFloatingPanel || isHostDismissed() || !videoAnchor || !videoAnchor.isConnected) {
       videoBox.style.display = 'none';
@@ -205,9 +263,75 @@ import { DEFAULT_INTERCEPTION_SETTINGS, InterceptionSettings } from '../shared/i
       videoBox.style.display = 'none';
       return;
     }
+
     videoBox.style.display = 'block';
-    videoBox.style.top = `${Math.max(8, r.top + 10)}px`;
-    videoBox.style.left = `${Math.max(8, r.right - (videoMinimized ? 44 : 185))}px`;
+    const barEl = videoBox.firstElementChild as HTMLElement | null;
+    const barRect = barEl?.getBoundingClientRect();
+    const pillW = Math.max(barRect?.width || 0, videoMinimized ? 44 : 185);
+    const pillH = Math.max(barRect?.height || 0, 32);
+
+    const rawLeft = hasCustomPos ? customLeft : r.right - pillW - 10;
+    const rawTop = hasCustomPos ? customTop : r.top + 10;
+    const clamped = clampCoords(rawLeft, rawTop, pillW, pillH);
+
+    if (hasCustomPos) {
+      customLeft = clamped.left;
+      customTop = clamped.top;
+    }
+    videoBox.style.left = `${clamped.left}px`;
+    videoBox.style.top = `${clamped.top}px`;
+
+    positionMenuInsideViewport();
+  }
+
+  function attachDragHandlers(gripEl: HTMLElement, barEl: HTMLElement): void {
+    gripEl.addEventListener('pointerdown', (e: PointerEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      gripEl.setPointerCapture(e.pointerId);
+
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const rect = videoBox.getBoundingClientRect();
+      const origLeft = rect.left;
+      const origTop = rect.top;
+      let moved = false;
+
+      const onMove = (ev: PointerEvent) => {
+        const dx = ev.clientX - startX;
+        const dy = ev.clientY - startY;
+        if (Math.abs(dx) > 4 || Math.abs(dy) > 4) {
+          moved = true;
+          hasCustomPos = true;
+          const bRect = barEl.getBoundingClientRect();
+          const clamped = clampCoords(origLeft + dx, origTop + dy, bRect.width || 185, bRect.height || 32);
+          customLeft = clamped.left;
+          customTop = clamped.top;
+          videoBox.style.left = `${clamped.left}px`;
+          videoBox.style.top = `${clamped.top}px`;
+          positionMenuInsideViewport();
+        }
+      };
+
+      const onUp = (ev: PointerEvent) => {
+        if (gripEl.hasPointerCapture(ev.pointerId)) {
+          gripEl.releasePointerCapture(ev.pointerId);
+        }
+        gripEl.removeEventListener('pointermove', onMove);
+        gripEl.removeEventListener('pointerup', onUp);
+        gripEl.removeEventListener('pointercancel', onUp);
+        if (moved) {
+          suppressNextClick = true;
+          window.setTimeout(() => {
+            suppressNextClick = false;
+          }, 80);
+        }
+      };
+
+      gripEl.addEventListener('pointermove', onMove);
+      gripEl.addEventListener('pointerup', onUp);
+      gripEl.addEventListener('pointercancel', onUp);
+    });
   }
 
   async function renderVideoWidget(): Promise<void> {
@@ -234,7 +358,21 @@ import { DEFAULT_INTERCEPTION_SETTINGS, InterceptionSettings } from '../shared/i
 
     const bar = document.createElement('div');
     bar.className = 'nx-widget nx-pill';
-    bar.innerHTML = '<span class="nx-bolt">&#9889;</span><span>Download Video</span>';
+
+    const grip = document.createElement('span');
+    grip.className = 'nx-grip';
+    grip.title = 'Drag to reposition';
+    grip.textContent = '⋮⋮';
+    bar.appendChild(grip);
+
+    const bolt = document.createElement('span');
+    bolt.className = 'nx-bolt';
+    bolt.innerHTML = '&#9889;';
+    bar.appendChild(bolt);
+
+    const label = document.createElement('span');
+    label.textContent = 'Download Video';
+    bar.appendChild(label);
 
     const closeBtn = document.createElement('button');
     closeBtn.className = 'nx-close';
@@ -248,7 +386,10 @@ import { DEFAULT_INTERCEPTION_SETTINGS, InterceptionSettings } from '../shared/i
     };
     bar.appendChild(closeBtn);
 
+    attachDragHandlers(grip, bar);
+
     bar.onclick = () => {
+      if (suppressNextClick) return;
       videoMenuOpen = !videoMenuOpen;
       renderVideoWidget();
     };
@@ -260,7 +401,7 @@ import { DEFAULT_INTERCEPTION_SETTINGS, InterceptionSettings } from '../shared/i
       const resp = (await chrome.runtime.sendMessage({ action: 'getTabMedia' })) as {
         media?: DetectedMediaItem[];
       };
-      const items = resp?.media || [];
+      const items = (resp?.media || []).filter((m) => isValidMediaItem(m));
 
       if (items.length === 0 && videoAnchor.currentSrc && /^https?:\/\//i.test(videoAnchor.currentSrc)) {
         items.push({

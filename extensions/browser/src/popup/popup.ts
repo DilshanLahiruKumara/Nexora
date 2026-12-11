@@ -1,5 +1,6 @@
 import { DetectedMediaItem, IpcResponse, ProgressSummaryItem, StatusPayload } from '../shared/protocol';
 import { InterceptionSettings } from '../shared/interception';
+import { isValidMediaItem } from '../shared/media';
 
 interface PopupStateResponse {
   settings: InterceptionSettings;
@@ -117,7 +118,7 @@ async function render(): Promise<void> {
       liveBar.style.width = '0%';
     }
 
-    const items = state?.media || [];
+    const items = (state?.media || []).filter((m) => isValidMediaItem(m));
     const sig = items.map((i) => i.id).join('|');
     if (sig !== lastMediaSignature || mediaList.children.length === 0) {
       lastMediaSignature = sig;

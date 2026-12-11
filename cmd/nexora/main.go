@@ -17,7 +17,7 @@ import (
 	"github.com/nexora-dl/nexora/internal/netif"
 )
 
-var version = "1.2.2"
+var version = "1.3.0"
 
 type probeReport struct {
 	Version  string              `json:"version"`

@@ -1376,16 +1376,10 @@ func (m *Manager) ListJobs() []Job {
 		out = append(out, *j)
 	}
 	sort.Slice(out, func(i, j int) bool {
-		if out[i].Status == StatusActive && out[j].Status != StatusActive {
-			return true
+		if out[i].CreatedAt != out[j].CreatedAt {
+			return out[i].CreatedAt > out[j].CreatedAt
 		}
-		if out[j].Status == StatusActive && out[i].Status != StatusActive {
-			return false
-		}
-		if out[i].Priority != out[j].Priority {
-			return out[i].Priority > out[j].Priority
-		}
-		return out[i].CreatedAt > out[j].CreatedAt
+		return out[i].ID < out[j].ID
 	})
 	return out
 }

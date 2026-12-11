@@ -133,3 +133,38 @@ func TestQueuePendingConfirmationRedirectedGitHubAssetFilename(t *testing.T) {
 		t.Fatalf("SuggestedCat = %q, want %q", pc.SuggestedCat, CategoryArchives)
 	}
 }
+
+func TestListJobsDeterministicOrdering(t *testing.T) {
+	dir := t.TempDir()
+	st, err := OpenStore(filepath.Join(dir, "queue.db"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer st.Close()
+
+	mgr, err := NewManager(ManagerOptions{Store: st})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	// Seed jobs directly including identical CreatedAt timestamps to exercise tie-breaker.
+	mgr.mu.Lock()
+	mgr.jobs["job-b"] = &Job{ID: "job-b", Filename: "b.zip", Status: StatusPaused, CreatedAt: 1000}
+	mgr.jobs["job-a"] = &Job{ID: "job-a", Filename: "a.zip", Status: StatusCompleted, CreatedAt: 1000}
+	mgr.jobs["job-c"] = &Job{ID: "job-c", Filename: "c.zip", Status: StatusPaused, CreatedAt: 2000}
+	mgr.jobs["job-d"] = &Job{ID: "job-d", Filename: "d.zip", Status: StatusQueued, CreatedAt: 1000}
+	mgr.mu.Unlock()
+
+	wantOrder := []string{"job-c", "job-a", "job-b", "job-d"}
+	for run := 0; run < 50; run++ {
+		got := mgr.ListJobs()
+		gotIDs := make([]string, len(got))
+		for i, j := range got {
+			gotIDs[i] = j.ID
+		}
+		if !slices.Equal(gotIDs, wantOrder) {
+			t.Fatalf("run %d: ListJobs() = %v, want %v", run, gotIDs, wantOrder)
+		}
+	}
+}

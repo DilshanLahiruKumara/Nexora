@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -19,7 +20,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-var version = "1.2.2"
+var version = "1.3.0"
 
 const (
 	defaultTitle   = "Nexora — Multi-Network Download Manager"
@@ -63,7 +64,7 @@ func resolveWindowSpec(mode, pendingID, jobID string) windowSpec {
 		}
 		return windowSpec{
 			width:     580,
-			height:    460,
+			height:    490,
 			title:     "Download File Info — Nexora",
 			mutexName: `Local\NexoraCapture_` + id,
 			view:      "capture",
@@ -72,8 +73,8 @@ func resolveWindowSpec(mode, pendingID, jobID string) windowSpec {
 	case "transfer":
 		id := strings.TrimSpace(jobID)
 		return windowSpec{
-			width:     560,
-			height:    335,
+			width:     580,
+			height:    430,
 			title:     "Downloading — Nexora",
 			mutexName: `Local\NexoraTransfer_` + id,
 			view:      "transfer",
@@ -82,8 +83,8 @@ func resolveWindowSpec(mode, pendingID, jobID string) windowSpec {
 	case "complete":
 		id := strings.TrimSpace(jobID)
 		return windowSpec{
-			width:     520,
-			height:    320,
+			width:     540,
+			height:    340,
 			title:     "Download Complete — Nexora",
 			mutexName: `Local\NexoraComplete_` + id,
 			view:      "complete",
@@ -185,9 +186,12 @@ func run() int {
 	defer w.Destroy()
 
 	hwnd := uintptr(w.Window())
+	var pinnedTopMost atomic.Bool
 	setWindowPropKey(hwnd, spec.mutexName)
 	applyDarkTheme(hwnd)
 	applyWindowIcon(hwnd)
+	positionAndSizeOnActiveMonitor(hwnd, spec.width, spec.height)
+	forceForegroundWindow(hwnd, false)
 
 	_ = w.Bind("nexoraSetTitle", func(title string) {
 		trimmed := strings.TrimSpace(title)
@@ -204,6 +208,7 @@ func run() int {
 		})
 	})
 	_ = w.Bind("nexoraSetAlwaysOnTop", func(pinned bool) {
+		pinnedTopMost.Store(pinned)
 		w.Dispatch(func() {
 			setAlwaysOnTop(hwnd, pinned)
 		})
@@ -219,6 +224,12 @@ func run() int {
 	})
 
 	w.Navigate(targetURL)
+	go func() {
+		time.Sleep(120 * time.Millisecond)
+		w.Dispatch(func() {
+			forceForegroundWindow(hwnd, pinnedTopMost.Load())
+		})
+	}()
 	w.Run()
 	return 0
 }
@@ -230,8 +241,7 @@ func focusExistingWindow(title string) {
 	titlePtr, _ := windows.UTF16PtrFromString(title)
 	hwnd, _, _ := procFindWindowW.Call(0, uintptr(unsafe.Pointer(titlePtr)))
 	if hwnd != 0 {
-		_, _, _ = procShowWindow.Call(hwnd, swRestore)
-		_, _, _ = procSetForegroundWin.Call(hwnd)
+		forceForegroundWindow(hwnd, false)
 	}
 }
 

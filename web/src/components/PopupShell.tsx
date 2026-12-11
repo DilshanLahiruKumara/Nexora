@@ -70,13 +70,13 @@ export const PopupShell: React.FC<Props> = ({ initialView, initialId }) => {
     setJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)]);
     setTargetId(job.id);
     setView('transfer');
-    await nativeResize(560, 335);
+    await nativeResize(580, 430);
   };
 
   const handleTransferCompleted = async (job: Job) => {
     setTargetId(job.id);
     setView('complete');
-    await nativeResize(520, 320);
+    await nativeResize(540, 340);
   };
 
   if (view === 'capture') {

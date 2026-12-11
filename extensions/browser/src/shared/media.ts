@@ -7,10 +7,42 @@ const MEDIA_EXACT_MIMES = new Set([
   'application/x-mpegurl',
   'application/dash+xml',
 ]);
+const NON_MEDIA_MIME_PREFIXES = ['text/', 'image/', 'font/'];
+const NON_MEDIA_EXACT_MIMES = new Set([
+  'application/javascript',
+  'application/x-javascript',
+  'application/json',
+  'application/xml',
+  'application/xhtml+xml',
+  'application/wasm',
+]);
 const MEDIA_EXTENSIONS = new Set([
   '.mp4', '.m4v', '.mkv', '.webm', '.mov', '.ts', '.m3u8', '.mpd',
   '.mp3', '.aac', '.m4a', '.ogg', '.opus', '.flac', '.wav',
 ]);
+
+export function isBlockedNonMediaMime(contentType: string): boolean {
+  const ct = contentType.split(';')[0].trim().toLowerCase();
+  if (!ct) return false;
+  return (
+    NON_MEDIA_MIME_PREFIXES.some((p) => ct.startsWith(p)) ||
+    NON_MEDIA_EXACT_MIMES.has(ct)
+  );
+}
+
+export function isValidMediaItem(item: { mime_type?: string; url: string }): boolean {
+  if (!item || !isSupportedHttpUrl(item.url)) return false;
+  const ct = (item.mime_type || '').split(';')[0].trim().toLowerCase();
+  if (isBlockedNonMediaMime(ct)) return false;
+  if (ct && (MEDIA_MIME_PREFIXES.some((p) => ct.startsWith(p)) || MEDIA_EXACT_MIMES.has(ct))) {
+    return true;
+  }
+  const ext = extractExtension(item.url);
+  if ((!ct || ct === 'application/octet-stream' || ct === 'binary/octet-stream') && MEDIA_EXTENSIONS.has(ext)) {
+    return true;
+  }
+  return false;
+}
 
 export function parseMediaCandidate(
   details: chrome.webRequest.WebResponseHeadersDetails,
@@ -36,11 +68,20 @@ export function parseMediaCandidate(
     }
   }
 
+  // Strictly reject HTML pages, scripts, CSS, JSON, fonts, and images even if URL ends in .mp4/.ts
+  if (isBlockedNonMediaMime(contentType)) {
+    return null;
+  }
+
   const ext = extractExtension(details.url);
   const mimeMatch =
     MEDIA_MIME_PREFIXES.some((p) => contentType.startsWith(p)) ||
     MEDIA_EXACT_MIMES.has(contentType);
-  const extMatch = MEDIA_EXTENSIONS.has(ext);
+  const genericBinary =
+    !contentType ||
+    contentType === 'application/octet-stream' ||
+    contentType === 'binary/octet-stream';
+  const extMatch = genericBinary && MEDIA_EXTENSIONS.has(ext);
 
   if (!mimeMatch && !extMatch) {
     return null;

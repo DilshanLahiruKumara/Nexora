@@ -50,7 +50,7 @@ export const TransferPopupView: React.FC<Props> = ({
   const [customMiB, setCustomMiB] = useState('5');
   const [savingOpt, setSavingOpt] = useState(false);
 
-  // Send heartbeat every 2s so daemon suppresses duplicate Complete popups while Transfer window is open.
+  // Heartbeat every 2s keeps daemon from opening a duplicate Complete popup while Transfer window is open.
   useEffect(() => {
     if (!job?.id) return;
     api.transferHeartbeat(job.id).catch(() => {});
@@ -60,7 +60,7 @@ export const TransferPopupView: React.FC<Props> = ({
     return () => window.clearInterval(timer);
   }, [job?.id]);
 
-  // Live titlebar sync
+  // Live titlebar percentage sync
   useEffect(() => {
     if (!job) return;
     const pct =
@@ -69,10 +69,10 @@ export const TransferPopupView: React.FC<Props> = ({
         : job.status === 'completed'
         ? 100
         : 0;
-    nativeSetTitle(`${pct.toFixed(0)}% • ${job.filename} — Nexora`);
+    nativeSetTitle(`${pct.toFixed(1)}% • ${job.filename} — Nexora`);
   }, [job?.filename, job?.downloaded_bytes, job?.total_size, job?.status]);
 
-  // Auto-morph into CompletePopupView when finished
+  // Auto-morph into CompletePopupView on finish
   useEffect(() => {
     if (!job || job.status !== 'completed') return;
     if (settings?.show_complete_popup === false) return;
@@ -91,7 +91,7 @@ export const TransferPopupView: React.FC<Props> = ({
   const toggleDetails = async () => {
     const next = !detailsOpen;
     setDetailsOpen(next);
-    await nativeResize(560, next ? 585 : 335);
+    await nativeResize(580, next ? 650 : 430);
   };
 
   const togglePin = async () => {
@@ -117,6 +117,7 @@ export const TransferPopupView: React.FC<Props> = ({
   const route = routeBadgeLabel(routingStatus);
   const ifaceIds = (job.interfaces || []).map((i) => i.id);
   const workers = job.workers || [];
+  const blockMap = job.block_map || [];
   const capActive = (job.speed_limit_bps ?? 0) > 0;
 
   const setCapMiB = async (mib: number) => {
@@ -146,135 +147,210 @@ export const TransferPopupView: React.FC<Props> = ({
   };
 
   return (
-    <div className="h-screen w-screen overflow-hidden bg-[#090D16] text-slate-100 flex flex-col justify-between p-4 select-none">
-      <div className="space-y-3 min-h-0 flex-1 flex flex-col">
-        {/* Top Utility Strip */}
-        <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-800/80">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-8 h-8 rounded-lg bg-cyan-500/10 border border-cyan-500/30 flex items-center justify-center shrink-0">
-              <FileTypeIcon filename={job.filename} className="w-4 h-4" />
-            </div>
-            <div className="min-w-0">
-              <div className="text-xs font-semibold truncate" title={job.filename}>
-                {job.filename}
-              </div>
-              <div className="text-[10px] text-slate-400 truncate font-mono">{job.url}</div>
-            </div>
+    <div className="h-screen w-screen overflow-hidden bg-[#090D16] text-slate-100 flex flex-col p-4 gap-2.5 select-none">
+      {/* Top Utility Strip */}
+      <div className="shrink-0 flex items-center justify-between gap-2 pb-2 border-b border-slate-800/80">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="w-8 h-8 rounded-lg bg-cyan-500/10 border border-cyan-500/30 flex items-center justify-center shrink-0">
+            <FileTypeIcon filename={job.filename} className="w-4 h-4" />
           </div>
-
-          <div className="flex items-center gap-1.5 shrink-0">
-            <span
-              className={`px-2 py-0.5 rounded-full text-[10px] font-medium border ${
-                route.tunneled
-                  ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
-                  : 'bg-cyan-500/15 border-cyan-500/30 text-cyan-300'
-              }`}
-            >
-              {route.label}
-            </span>
-            <button
-              type="button"
-              onClick={togglePin}
-              title={pinned ? 'Unpin Always on Top' : 'Pin Always on Top'}
-              className={`p-1.5 rounded-lg border transition ${
-                pinned
-                  ? 'bg-cyan-500/20 border-cyan-500/40 text-cyan-300'
-                  : 'border-slate-800 text-slate-400 hover:bg-slate-800 hover:text-slate-200'
-              }`}
-            >
-              {pinned ? <Pin className="w-3.5 h-3.5" /> : <PinOff className="w-3.5 h-3.5" />}
-            </button>
-            <button
-              type="button"
-              onClick={() => nativeMinimizeToTray()}
-              title="Send Mini-Window to Tray (download continues)"
-              className="p-1.5 rounded-lg border border-slate-800 text-slate-400 hover:bg-slate-800 hover:text-slate-200"
-            >
-              <Minimize2 className="w-3.5 h-3.5" />
-            </button>
+          <div className="min-w-0">
+            <div className="text-xs font-semibold truncate" title={job.filename}>
+              {job.filename}
+            </div>
+            <div className="text-[10px] text-slate-400 truncate font-mono">{job.url}</div>
           </div>
         </div>
 
-        {/* 3 Sleek Nexora Pill Tabs */}
-        <div className="inline-flex self-start rounded-xl bg-slate-900/90 p-1 border border-slate-800 text-[11px]">
-          {[
-            { id: 'status' as PopupTab, label: 'Download Status', icon: Activity },
-            { id: 'limiter' as PopupTab, label: 'Speed Limiter', icon: Gauge },
-            { id: 'completion' as PopupTab, label: 'On Completion', icon: CheckSquare },
-          ].map((t) => {
-            const Icon = t.icon;
-            const active = tab === t.id;
-            return (
-              <button
-                key={t.id}
-                type="button"
-                onClick={() => setTab(t.id)}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg font-medium transition ${
-                  active
-                    ? 'bg-cyan-500 text-slate-950 font-semibold'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <Icon className="w-3 h-3" />
-                {t.label}
-              </button>
-            );
-          })}
+        <div className="flex items-center gap-1.5 shrink-0">
+          <span
+            className={`px-2 py-0.5 rounded-full text-[10px] font-medium border whitespace-nowrap ${
+              route.tunneled
+                ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
+                : 'bg-cyan-500/15 border-cyan-500/30 text-cyan-300'
+            }`}
+          >
+            {route.label}
+          </span>
+          <button
+            type="button"
+            onClick={togglePin}
+            title={pinned ? 'Unpin Always on Top' : 'Pin Always on Top'}
+            className={`p-1.5 rounded-lg border transition ${
+              pinned
+                ? 'bg-cyan-500/20 border-cyan-500/40 text-cyan-300'
+                : 'border-slate-800 text-slate-400 hover:bg-slate-800 hover:text-slate-200'
+            }`}
+          >
+            {pinned ? <Pin className="w-3.5 h-3.5" /> : <PinOff className="w-3.5 h-3.5" />}
+          </button>
+          <button
+            type="button"
+            onClick={() => nativeMinimizeToTray()}
+            title="Send Mini-Window to Tray (download continues)"
+            className="p-1.5 rounded-lg border border-slate-800 text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+          >
+            <Minimize2 className="w-3.5 h-3.5" />
+          </button>
         </div>
+      </div>
 
-        {/* Tab Body */}
+      {/* 3 Sleek Nexora Pill Tabs */}
+      <div className="shrink-0 inline-flex self-start rounded-xl bg-slate-900/90 p-1 border border-slate-800 text-[11px]">
+        {[
+          { id: 'status' as PopupTab, label: 'Download Status', icon: Activity },
+          { id: 'limiter' as PopupTab, label: 'Speed Limiter', icon: Gauge },
+          { id: 'completion' as PopupTab, label: 'On Completion', icon: CheckSquare },
+        ].map((t) => {
+          const Icon = t.icon;
+          const active = tab === t.id;
+          return (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setTab(t.id)}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg font-medium transition ${
+                active
+                  ? 'bg-cyan-500 text-slate-950 font-semibold'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Icon className="w-3 h-3" />
+              {t.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Main Scroll-Safe Body */}
+      <div className="flex-1 min-h-0 flex flex-col gap-2.5 overflow-hidden">
         {tab === 'status' && (
-          <div className="space-y-3 min-h-0 flex-1 flex flex-col">
-            <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 p-3 rounded-xl bg-slate-900/70 border border-slate-800/80 text-xs">
-              <div className="flex items-center justify-between">
-                <span className="text-slate-400">Downloaded</span>
-                <span className="font-mono font-semibold text-slate-100">
-                  {formatBytes(job.downloaded_bytes)} / {formatBytes(job.total_size)}
+          <div className="flex-1 min-h-0 flex flex-col gap-2.5 overflow-hidden">
+            {/* Aligned 2-Column Telemetry Card */}
+            <div className="shrink-0 grid grid-cols-2 gap-x-5 gap-y-1.5 p-3 rounded-xl bg-slate-900/75 border border-slate-800/80 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-400 whitespace-nowrap">File Size</span>
+                <span className="font-mono font-medium text-slate-200 whitespace-nowrap tabular-nums">
+                  {job.total_size > 0 ? formatBytes(job.total_size) : 'Streaming'}
                 </span>
               </div>
-              <div className="flex items-center justify-between">
-                <span className="text-slate-400">Transfer Rate</span>
-                <span className="font-mono font-semibold text-cyan-400">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-400 whitespace-nowrap">Transfer Rate</span>
+                <span className="font-mono font-semibold text-cyan-400 whitespace-nowrap tabular-nums">
                   {formatSpeed(job.speed_bps)} &middot; {formatMbps(job.speed_bps)}
                 </span>
               </div>
-              <div className="flex items-center justify-between">
-                <span className="text-slate-400">Time Left</span>
-                <span className="font-mono text-slate-200">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-400 whitespace-nowrap">Downloaded</span>
+                <span className="font-mono font-semibold text-slate-100 whitespace-nowrap tabular-nums">
+                  {formatBytes(job.downloaded_bytes)} ({pct.toFixed(1)}%)
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-400 whitespace-nowrap">Time Left</span>
+                <span className="font-mono text-slate-200 whitespace-nowrap tabular-nums">
                   {job.status === 'active' ? formatETA(job.eta_seconds) : job.status}
                 </span>
               </div>
-              <div className="flex items-center justify-between">
-                <span className="text-slate-400">Resume Support</span>
+              <div className="col-span-2 flex items-center justify-between gap-2 pt-1 border-t border-slate-800/70">
+                <span className="text-slate-400 whitespace-nowrap">Resume Capability</span>
                 <span
-                  className={`font-medium ${
+                  className={`font-medium whitespace-nowrap ${
                     job.single_stream_fallback ? 'text-amber-300' : 'text-emerald-400'
                   }`}
                 >
-                  {job.single_stream_fallback ? 'Single Stream' : 'Verified Resumable'}
+                  {job.single_stream_fallback ? 'Single Stream (No Range)' : 'Verified Resumable'}
                 </span>
               </div>
             </div>
 
-            {/* Glowing Progress Bar */}
-            <div className="space-y-1">
+            {/* Full-Width 0-100% Overall Progress Bar */}
+            <div className="shrink-0 space-y-1">
               <div className="flex items-center justify-between text-[11px] font-mono">
                 <span className="text-slate-400 capitalize">{job.status}</span>
-                <span className="text-cyan-300 font-bold">{pct.toFixed(1)}%</span>
+                <span className="text-cyan-300 font-bold tabular-nums">{pct.toFixed(1)}%</span>
               </div>
-              <div className="h-2.5 w-full rounded-full bg-slate-800/90 overflow-hidden border border-slate-800">
+              <div className="h-3 w-full rounded-full bg-slate-900 border border-slate-800 overflow-hidden shadow-inner">
                 <div
                   className="h-full bg-gradient-to-r from-cyan-500 via-sky-400 to-emerald-400 transition-all duration-300"
                   style={{ width: `${pct}%` }}
                 />
               </div>
+              <div className="flex justify-between text-[9px] font-mono text-slate-500">
+                <span>0%</span>
+                <span>50%</span>
+                <span>100%</span>
+              </div>
+            </div>
+
+            {/* Always-Visible Multi-Connection Segmented File Progress Bar (0%-100%) */}
+            <div className="shrink-0 space-y-1">
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="text-slate-300 font-medium">Connection Segments (0%&ndash;100%)</span>
+                <span className="font-mono text-[10px] px-2 py-0.5 rounded-full bg-slate-900 border border-slate-800 text-cyan-300">
+                  {workers.length > 0 ? `${workers.length} streams` : job.status === 'active' ? '1 stream' : 'idle'}
+                </span>
+              </div>
+              <div className="relative h-5 w-full rounded-lg bg-slate-900 border border-slate-800 overflow-hidden">
+                {/* Persisted completed regions across the whole file */}
+                {blockMap.length > 0 ? (
+                  blockMap.map((cell, idx) => {
+                    if (cell.state !== 'done') return null;
+                    const leftPct = (idx / blockMap.length) * 100;
+                    const widthPct = 100 / blockMap.length;
+                    const c = cell.iface_id ? colorForInterface(cell.iface_id, ifaceIds).hex : '#10b981';
+                    return (
+                      <div
+                        key={`done-${idx}`}
+                        className="absolute inset-y-0 opacity-45"
+                        style={{
+                          left: `${leftPct}%`,
+                          width: `${Math.max(0.5, widthPct)}%`,
+                          backgroundColor: c,
+                        }}
+                      />
+                    );
+                  })
+                ) : (
+                  <div
+                    className="absolute inset-y-0 left-0 bg-emerald-500/35 transition-all duration-300"
+                    style={{ width: `${pct}%` }}
+                  />
+                )}
+
+                {/* Active worker range slices + live download progress fill */}
+                {job.total_size > 0 &&
+                  workers.map((w) => {
+                    if (w.range_end <= w.range_start) return null;
+                    const leftPct = Math.max(0, Math.min(100, (w.range_start / job.total_size) * 100));
+                    const span = Math.max(1, w.range_end - w.range_start);
+                    const widthPct = Math.max(0.6, Math.min(100 - leftPct, (span / job.total_size) * 100));
+                    const fillPct = Math.max(2, Math.min(100, (w.downloaded_bytes / span) * 100));
+                    const c = colorForInterface(w.interface_id, ifaceIds);
+                    return (
+                      <div
+                        key={`seg-${w.worker_id}`}
+                        title={`Worker #${w.worker_id} (${w.interface_name}): ${formatBytes(w.downloaded_bytes)} / ${formatBytes(span)} • ${formatSpeed(w.speed_bps)}`}
+                        className="absolute inset-y-0 border-r border-slate-950/80 bg-slate-800/35 overflow-hidden"
+                        style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                      >
+                        <div
+                          className="h-full relative transition-all duration-300"
+                          style={{ width: `${fillPct}%`, backgroundColor: c.hex }}
+                        >
+                          <div className="absolute right-0 inset-y-0 w-1 bg-white/75 animate-pulse" />
+                        </div>
+                      </div>
+                    );
+                  })}
+              </div>
             </div>
 
             {/* Expandable Live X-Ray & Worker Table */}
             {detailsOpen && (
-              <div className="space-y-2 overflow-y-auto pr-1 flex-1 min-h-0">
+              <div className="flex-1 min-h-0 overflow-y-auto pr-1 space-y-2 pt-0.5">
                 <XRayBlockMap
-                  cells={job.block_map || []}
+                  cells={blockMap}
                   interfaces={job.interfaces || []}
                   workers={workers}
                 />
@@ -303,7 +379,7 @@ export const TransferPopupView: React.FC<Props> = ({
                           return (
                             <tr key={w.worker_id}>
                               <td className="px-2.5 py-1 text-slate-400">#{w.worker_id}</td>
-                              <td className="px-2.5 py-1 font-sans truncate max-w-[135px]">
+                              <td className="px-2.5 py-1 font-sans truncate max-w-[140px]">
                                 <span className="inline-flex items-center gap-1.5">
                                   <span className="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: c.hex }} />
                                   {w.interface_name || w.interface_id}
@@ -325,7 +401,7 @@ export const TransferPopupView: React.FC<Props> = ({
         )}
 
         {tab === 'limiter' && (
-          <div className="p-3 rounded-xl bg-slate-900/70 border border-slate-800 space-y-3 text-xs">
+          <div className="p-3 rounded-xl bg-slate-900/75 border border-slate-800 space-y-3 text-xs">
             <div className="flex items-center justify-between">
               <span className="font-medium text-slate-200">Per-Download Bandwidth Cap</span>
               <span className="font-mono text-cyan-400">
@@ -383,7 +459,7 @@ export const TransferPopupView: React.FC<Props> = ({
         )}
 
         {tab === 'completion' && (
-          <div className="p-3 rounded-xl bg-slate-900/70 border border-slate-800 space-y-2.5 text-xs">
+          <div className="p-3 rounded-xl bg-slate-900/75 border border-slate-800 space-y-2.5 text-xs">
             <label className="block font-medium text-slate-200">When this download finishes:</label>
             <select
               value={job.completion_action || 'show_complete'}
@@ -406,7 +482,7 @@ export const TransferPopupView: React.FC<Props> = ({
       </div>
 
       {/* Footer Buttons */}
-      <div className="flex items-center justify-between gap-2 pt-3 border-t border-slate-800/80 text-xs">
+      <div className="shrink-0 flex items-center justify-between gap-2 pt-2.5 border-t border-slate-800/80 text-xs">
         <button
           type="button"
           onClick={toggleDetails}
