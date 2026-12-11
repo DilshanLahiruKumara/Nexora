@@ -83,13 +83,17 @@ func TestInstallNativeHostAllSevenBrowsersAndPreservesOrigins(t *testing.T) {
 	wantChromeA := "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/"
 	wantBraveC := "chrome-extension://cccccccccccccccccccccccccccccccc/"
 	wantEdgeB := "chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/"
+	wantChromeStore := "chrome-extension://" + ChromeStoreExtensionID + "/"
+	wantEdgeStore := "chrome-extension://" + EdgeStoreExtensionID + "/"
 
 	if !slices.Contains(status2.RegisteredOrigins.ChromiumOrigins, wantChromeA) ||
-		!slices.Contains(status2.RegisteredOrigins.ChromiumOrigins, wantBraveC) {
-		t.Fatalf("expected Chromium origins preserved across --auto, got %v", status2.RegisteredOrigins.ChromiumOrigins)
+		!slices.Contains(status2.RegisteredOrigins.ChromiumOrigins, wantBraveC) ||
+		!slices.Contains(status2.RegisteredOrigins.ChromiumOrigins, wantChromeStore) {
+		t.Fatalf("expected Chromium + Store origins preserved across --auto, got %v", status2.RegisteredOrigins.ChromiumOrigins)
 	}
-	if !slices.Contains(status2.RegisteredOrigins.EdgeOrigins, wantEdgeB) {
-		t.Fatalf("expected Edge origin preserved across --auto, got %v", status2.RegisteredOrigins.EdgeOrigins)
+	if !slices.Contains(status2.RegisteredOrigins.EdgeOrigins, wantEdgeB) ||
+		!slices.Contains(status2.RegisteredOrigins.EdgeOrigins, wantEdgeStore) {
+		t.Fatalf("expected Edge + Store origins preserved across --auto, got %v", status2.RegisteredOrigins.EdgeOrigins)
 	}
 	for _, fid := range []string{FirefoxAddonID, LegacyFirefoxAddonID, "custom@addon.org"} {
 		if !slices.Contains(status2.RegisteredOrigins.FirefoxIDs, fid) {

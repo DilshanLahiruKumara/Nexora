@@ -1,11 +1,11 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "1.2.1"
+  #define MyAppVersion "1.2.2"
 #endif
 #ifndef ChromeStoreExtID
-  #define ChromeStoreExtID ""
+  #define ChromeStoreExtID "acndbinkfmakejpabikfkhhbmmbbicii"
 #endif
 #ifndef EdgeStoreExtID
-  #define EdgeStoreExtID ""
+  #define EdgeStoreExtID "odpeamgoacnacdcoejdfdecohgjpmafm"
 #endif
 
 [Setup]
@@ -58,6 +58,7 @@ Name: "{autodesktop}\Nexora Download Manager"; Filename: "{app}\nexora-gui.exe";
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Nexora"; ValueData: """{app}\nexora.exe"" daemon"; Flags: uninsdeletevalue; Tasks: runonstartup
 #if ChromeStoreExtID != ""
 Root: HKCU; Subkey: "Software\Google\Chrome\Extensions\{#ChromeStoreExtID}"; ValueType: string; ValueName: "update_url"; ValueData: "https://clients2.google.com/service/update2/crx"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\BraveSoftware\Brave-Browser\Extensions\{#ChromeStoreExtID}"; ValueType: string; ValueName: "update_url"; ValueData: "https://clients2.google.com/service/update2/crx"; Flags: uninsdeletekey
 #endif
 #if EdgeStoreExtID != ""
 Root: HKCU; Subkey: "Software\Microsoft\Edge\Extensions\{#EdgeStoreExtID}"; ValueType: string; ValueName: "update_url"; ValueData: "https://edge.microsoft.com/extensionwebstorebase/v1/crx"; Flags: uninsdeletekey

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Globe, CheckCircle2, AlertCircle, RefreshCw, Plus, ShieldQuestion, X } from 'lucide-react';
+import { Globe, CheckCircle2, AlertCircle, RefreshCw, Plus, ShieldQuestion, X, ExternalLink } from 'lucide-react';
 import { api } from '../api';
 import { NativeHostStatus } from '../types';
 
@@ -148,6 +148,43 @@ export const BrowserIntegrationCard: React.FC = () => {
           );
         })}
       </div>
+
+      {status && (
+        <div className="p-3 rounded-xl border border-cyan-500/25 bg-cyan-500/5 space-y-2 text-xs">
+          <div className="font-semibold text-cyan-600 dark:text-cyan-300">
+            Official Browser Stores (Pre-Trusted &amp; Auto-Synced)
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <a
+              href="https://chromewebstore.google.com/detail/acndbinkfmakejpabikfkhhbmmbbicii"
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-cyan-500/60 font-medium"
+            >
+              <ExternalLink className="w-3.5 h-3.5 text-cyan-400" />
+              Chrome / Brave / Opera / Vivaldi
+            </a>
+            <a
+              href="https://microsoftedge.microsoft.com/addons/detail/odpeamgoacnacdcoejdfdecohgjpmafm"
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-cyan-500/60 font-medium"
+            >
+              <ExternalLink className="w-3.5 h-3.5 text-cyan-400" />
+              Microsoft Edge Add-ons
+            </a>
+            <a
+              href="https://addons.mozilla.org/addon/nexora-download-manager/"
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-cyan-500/60 font-medium"
+            >
+              <ExternalLink className="w-3.5 h-3.5 text-cyan-400" />
+              Mozilla Firefox Add-ons
+            </a>
+          </div>
+        </div>
+      )}
 
       {status && (
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-[11px]">

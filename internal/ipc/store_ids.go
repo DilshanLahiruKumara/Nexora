@@ -4,10 +4,9 @@ package ipc
 const NativeHostName = "com.nexora.downloadmanager"
 
 // Store extension IDs and Firefox add-on IDs.
-// Leave Chrome/Edge store IDs empty until published to the Chrome Web Store / Edge Add-ons.
 const (
-	ChromeStoreExtensionID = ""
-	EdgeStoreExtensionID   = ""
+	ChromeStoreExtensionID = "acndbinkfmakejpabikfkhhbmmbbicii"
+	EdgeStoreExtensionID   = "odpeamgoacnacdcoejdfdecohgjpmafm"
 
 	FirefoxAddonID       = "nexora@dilshanlahiru.com"
 	LegacyFirefoxAddonID = "nexora@nexora-dl.org"

@@ -156,6 +156,7 @@ func InstallNativeHost(opts InstallOptions) (NativeHostStatus, error) {
 	// Merge store IDs when compiled in.
 	if o := NormalizeChromiumOrigin(ChromeStoreExtensionID); o != "" {
 		origins.ChromiumOrigins = appendUnique(origins.ChromiumOrigins, o)
+		origins.EdgeOrigins = appendUnique(origins.EdgeOrigins, o)
 	}
 	if o := NormalizeChromiumOrigin(EdgeStoreExtensionID); o != "" {
 		origins.EdgeOrigins = appendUnique(origins.EdgeOrigins, o)

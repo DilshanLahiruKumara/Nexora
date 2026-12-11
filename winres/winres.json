@@ -9,7 +9,7 @@
       "0409": {
         "identity": {
           "name": "Nexora.DownloadManager",
-          "version": "1.2.1.0"
+          "version": "1.2.2.0"
         },
         "description": "Nexora Multi-Network Download Manager",
         "minimum-os": "win10",
@@ -33,19 +33,19 @@
     "#1": {
       "0000": {
         "fixed": {
-          "file_version": "1.2.1.0",
-          "product_version": "1.2.1.0"
+          "file_version": "1.2.2.0",
+          "product_version": "1.2.2.0"
         },
         "info": {
           "0409": {
             "CompanyName": "Nexora Open Source",
             "FileDescription": "Nexora Multi-Network Download Manager",
-            "FileVersion": "1.2.1.0",
+            "FileVersion": "1.2.2.0",
             "InternalName": "nexora",
             "LegalCopyright": "Copyright (c) 2026 Nexora Contributors (MIT License)",
             "OriginalFilename": "nexora.exe",
             "ProductName": "Nexora Download Manager",
-            "ProductVersion": "1.2.1.0"
+            "ProductVersion": "1.2.2.0"
           }
         }
       }

@@ -105,16 +105,22 @@ Extract `nexora-v1.0.0-windows-amd64-portable.zip` anywhere and launch:
 # Multi-NIC aggregation benchmark
 .\bin\nexora.exe bench --url https://speed.hetzner.de/100MB.bin
 
-# Background tray daemon & browser extension registration (HKCU only)
-.\bin\nexora.exe install-native-host --browser chrome --ext-id <EXTENSION_ID>
+# Register HKCU Native Messaging Host across all 7 browsers (zero admin required)
+.\bin\nexora.exe install-native-host --auto
 .\bin\nexora.exe ui
 ```
 
 ---
 
-## Browser Extension (Chrome / Edge / Firefox)
+## Browser Extension (Chrome / Edge / Firefox & Chromium Forks)
 
-Prebuilt Manifest V3 archives (`nexora-extension-{chrome,edge,firefox}-v1.0.0.zip`) include smart download interception, Shadow DOM floating download/video/batch pills, authenticated cookie transfer over Named Pipe IPC, and Expired Download Address Refresh.
+Install directly from any official store — official Store IDs are permanently embedded in Nexora v1.2.2 and pre-configured automatically by `Nexora-Setup.exe` and `nexora install-native-host --auto` across Chrome, Edge, Brave, Vivaldi, Opera, Chromium, and Firefox:
+
+- **Chrome Web Store** (Chrome, Brave, Opera, Vivaldi, Chromium): [Nexora — Download Manager & Media Detector](https://chromewebstore.google.com/detail/acndbinkfmakejpabikfkhhbmmbbicii) (`acndbinkfmakejpabikfkhhbmmbbicii`)
+- **Microsoft Edge Add-ons**: [Nexora Download Manager](https://microsoftedge.microsoft.com/addons/detail/odpeamgoacnacdcoejdfdecohgjpmafm) (`odpeamgoacnacdcoejdfdecohgjpmafm`)
+- **Mozilla Firefox Add-ons (AMO)**: [Nexora Download Manager](https://addons.mozilla.org/addon/nexora-download-manager/) (`nexora@dilshanlahiru.com`)
+
+Prebuilt offline Manifest V3 archives (`nexora-extension-{chrome,edge,firefox}-v1.2.1.zip`) are also published on [GitHub Releases](https://github.com/DilshanLahiruKumara/Nexora/releases), featuring synced capture rules, Shadow DOM frosted-glass video/batch pills, authenticated cookie transfer over ACL-secured Named Pipe IPC, standalone Capture -> Live Transfer -> Download Complete mini-windows, and Expired Download Address Refresh.
 
 ---
 
@@ -123,8 +129,8 @@ Prebuilt Manifest V3 archives (`nexora-extension-{chrome,edge,firefox}-v1.0.0.zi
 Requirements: **Go 1.26+**, **Node.js 20 LTS+**, and Windows 10/11 (Edge WebView2 Runtime is built into Windows 11). No C compiler / GCC is needed.
 
 ```powershell
-git clone https://github.com/nexora-dl/nexora.git
-cd nexora
+git clone https://github.com/DilshanLahiruKumara/Nexora.git
+cd Nexora
 
 # Run full zero-CGO unit & chaos verification suite
 $env:CGO_ENABLED = "0"
@@ -132,7 +138,7 @@ go vet ./...
 go test -count=1 ./...
 
 # Build stripped reproducible CLI, GUI, Desktop UI, Extension zips & SHA256SUMS.txt
-.\scripts\build-release.ps1 -Version "1.0.0"
+.\scripts\build-release.ps1 -Version "1.2.2"
 ```
 
 ---
