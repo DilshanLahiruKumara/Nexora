@@ -13,16 +13,17 @@ import {
 } from './protocol';
 
 function nextRequestId(): string {
-  return `ext-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  return `ext-${crypto.randomUUID()}`;
 }
 
 export async function sendNative<ReqPayload = unknown, RespPayload = unknown>(
   type: IpcMessage['type'],
-  payload?: ReqPayload
+  payload?: ReqPayload,
+  requestId?: string
 ): Promise<IpcResponse<RespPayload>> {
   const msg: IpcMessage<ReqPayload> = {
     version: PROTOCOL_VERSION,
-    request_id: nextRequestId(),
+    request_id: requestId || nextRequestId(),
     type,
     payload,
   };
@@ -40,6 +41,9 @@ export async function sendNative<ReqPayload = unknown, RespPayload = unknown>(
         ok: false,
         error: 'Empty response from Nexora Native Messaging host.',
       };
+    }
+    if (resp.request_id !== msg.request_id || resp.version !== PROTOCOL_VERSION) {
+      return { version: PROTOCOL_VERSION, request_id: msg.request_id, ok: false, error: 'Native host response did not match the handoff request.' };
     }
     return resp;
   } catch (err) {
@@ -61,12 +65,25 @@ export function sendPing(): Promise<IpcResponse<StatusPayload>> {
 }
 
 export function sendAddDownload(
-  payload: AddDownloadPayload
+  payload: AddDownloadPayload,
+  requestId?: string,
+  signal?: AbortSignal
 ): Promise<IpcResponse<{ job_id?: string; pending_id?: string; confirm?: boolean; filename: string }>> {
-  return sendNative<
-    AddDownloadPayload,
-    { job_id?: string; pending_id?: string; confirm?: boolean; filename: string }
-  >('add_download', payload);
+  return (async () => {
+    const id = requestId || nextRequestId();
+    const key = `handoff:${id}`;
+    // Do not persist cookies, URLs, or other request data in extension storage.
+    await chrome.storage.local.set({ [key]: { request_id: id, state: 'pending', updated_at: Date.now() } });
+    if (signal?.aborted) {
+      return { version: PROTOCOL_VERSION, request_id: id, ok: false, error: 'Handoff timed out before sending.' };
+    }
+    const resp = await sendNative<AddDownloadPayload, { job_id?: string; pending_id?: string; confirm?: boolean; filename: string }>('add_download', payload, id);
+    if (signal?.aborted) {
+      return { version: PROTOCOL_VERSION, request_id: id, ok: false, error: 'Handoff timed out; check Nexora before retrying.' };
+    }
+    await chrome.storage.local.set({ [key]: { request_id: id, state: resp.ok ? 'accepted' : 'uncertain', error: resp.error || '', updated_at: Date.now() }, lastHandoff: { request_id: id, state: resp.ok ? 'accepted' : 'uncertain', error: resp.error || '' } });
+    return resp;
+  })();
 }
 
 export function sendBatchDownloads(

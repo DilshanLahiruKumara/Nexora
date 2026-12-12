@@ -371,6 +371,13 @@ func TestDaemonNamedPipeIPCAndRedactionAndRefresh(t *testing.T) {
 	if err != nil || !addResp.OK {
 		t.Fatalf("NamedPipe add_download failed: resp=%+v err=%v", addResp, err)
 	}
+	retry := srv.handlePipeMessage(ctx, ipc.Message{Version: ipc.ProtocolVersion, RequestID: "pipe-add-1", Type: ipc.MsgAddDownload, Payload: addPayload})
+	if !retry.OK || string(retry.Payload) != string(addResp.Payload) {
+		t.Fatalf("idempotent retry returned a different result: first=%+v retry=%+v", addResp, retry)
+	}
+	if len(mgr.ListJobs()) != 1 {
+		t.Fatalf("retry created duplicate jobs: %+v", mgr.ListJobs())
+	}
 	var added struct {
 		JobID    string `json:"job_id"`
 		Filename string `json:"filename"`

@@ -20,7 +20,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-var version = "1.3.1"
+var version = "1.4.0"
 
 const (
 	defaultTitle   = "Nexora — Multi-Network Download Manager"
@@ -186,6 +186,7 @@ func run() int {
 	defer w.Destroy()
 
 	hwnd := uintptr(w.Window())
+	installDPIHandler(hwnd)
 	var pinnedTopMost atomic.Bool
 	setWindowPropKey(hwnd, spec.mutexName)
 	isPopup := spec.view != ""

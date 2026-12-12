@@ -44,21 +44,21 @@ type DetectedMedia struct {
 
 // AddJobRequest defines parameters for creating a queued download job.
 type AddJobRequest struct {
-	URL              string               `json:"url"`
-	Filename         string               `json:"filename,omitempty"`
-	SaveDir          string               `json:"save_dir,omitempty"`
-	Category         string               `json:"category,omitempty"`
-	RecipeID         string               `json:"recipe_id,omitempty"`
-	Priority         int                  `json:"priority,omitempty"`
-	BudgetMode       scheduler.BudgetMode `json:"budget_mode,omitempty"`
-	MeteredCapBytes  int64                `json:"metered_cap_bytes,omitempty"`
-	MaxConnsPerIface int                  `json:"max_conns_per_iface,omitempty"`
-	ScheduledOnly    bool                 `json:"scheduled_only,omitempty"`
-	StartPaused      bool                 `json:"start_paused,omitempty"`
-	SourcePageURL    string               `json:"source_page_url,omitempty"`
-	Headers          map[string]string    `json:"headers,omitempty"`
-	ReliabilityScore int                  `json:"reliability_score,omitempty"`
-	ReliabilityGrade string               `json:"reliability_grade,omitempty"`
+	URL                  string               `json:"url"`
+	Filename             string               `json:"filename,omitempty"`
+	SaveDir              string               `json:"save_dir,omitempty"`
+	Category             string               `json:"category,omitempty"`
+	RecipeID             string               `json:"recipe_id,omitempty"`
+	Priority             int                  `json:"priority,omitempty"`
+	BudgetMode           scheduler.BudgetMode `json:"budget_mode,omitempty"`
+	MeteredCapBytes      int64                `json:"metered_cap_bytes,omitempty"`
+	MaxConnsPerIface     int                  `json:"max_conns_per_iface,omitempty"`
+	ScheduledOnly        bool                 `json:"scheduled_only,omitempty"`
+	StartPaused          bool                 `json:"start_paused,omitempty"`
+	SourcePageURL        string               `json:"source_page_url,omitempty"`
+	Headers              map[string]string    `json:"headers,omitempty"`
+	ReliabilityScore     int                  `json:"reliability_score,omitempty"`
+	ReliabilityGrade     string               `json:"reliability_grade,omitempty"`
 	TotalSize            int64                `json:"total_size,omitempty"`
 	UseChromeTLS         bool                 `json:"use_chrome_tls,omitempty"`
 	QueueID              string               `json:"queue_id,omitempty"`
@@ -82,14 +82,14 @@ type JobOptionsPatch struct {
 // PendingConfirmation represents a browser-intercepted download awaiting user
 // confirmation in the IDM-style Download File Info modal.
 type PendingConfirmation struct {
-	ID               string            `json:"id"`
-	Request          AddJobRequest     `json:"request"`
-	SuggestedName    string            `json:"suggested_name"`
-	SuggestedCat     string            `json:"suggested_category"`
-	EstimatedSize    int64             `json:"estimated_size"`
-	ReliabilityScore int               `json:"reliability_score,omitempty"`
-	ReliabilityGrade string            `json:"reliability_grade,omitempty"`
-	CreatedAt        int64             `json:"created_at"`
+	ID               string        `json:"id"`
+	Request          AddJobRequest `json:"request"`
+	SuggestedName    string        `json:"suggested_name"`
+	SuggestedCat     string        `json:"suggested_category"`
+	EstimatedSize    int64         `json:"estimated_size"`
+	ReliabilityScore int           `json:"reliability_score,omitempty"`
+	ReliabilityGrade string        `json:"reliability_grade,omitempty"`
+	CreatedAt        int64         `json:"created_at"`
 }
 
 // MediaJobSpec stores resolved video/audio/subtitle track plans for persistent
@@ -175,21 +175,21 @@ type Manager struct {
 	discoverAllFunc     func() ([]netif.Interface, error)
 	sysProxyFunc        func() string
 	probeFunc           func(context.Context, []netif.Interface, time.Duration) []dialer.ProbeResult
-	powerExec      PowerActionExecutor
-	openPathFunc   func(mode, targetPath string) error
-	onExitDaemon   func()
-	onJobCompleted func(Job)
-	monitor        netif.Monitor
-	nowFunc       func() time.Time
+	powerExec           PowerActionExecutor
+	openPathFunc        func(mode, targetPath string) error
+	onExitDaemon        func()
+	onJobCompleted      func(Job)
+	monitor             netif.Monitor
+	nowFunc             func() time.Time
 
 	globalBucket *scheduler.TokenBucket
 	polite       *netif.PoliteController
 
-	mu           sync.Mutex
-	settings     Settings
-	jobs         map[string]*Job
-	runs         map[string]*activeRun
-	media        []DetectedMedia
+	mu            sync.Mutex
+	settings      Settings
+	jobs          map[string]*Job
+	runs          map[string]*activeRun
+	media         []DetectedMedia
 	pendingConfMu sync.Mutex
 	pendingConfs  map[string]PendingConfirmation
 
@@ -261,19 +261,19 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		discoverAllFunc:     opts.DiscoverAllFunc,
 		sysProxyFunc:        opts.SysProxyFunc,
 		probeFunc:           opts.ProbeFunc,
-		powerExec:     opts.PowerExecutor,
-		openPathFunc:  opts.OpenPathFunc,
-		onExitDaemon:  opts.OnExitDaemon,
-		monitor:       opts.Monitor,
-		nowFunc:       opts.NowFunc,
-		globalBucket:  globalBucket,
-		polite:        polite,
-		settings:      st,
-		jobs:          make(map[string]*Job, len(loadedJobs)),
-		runs:          make(map[string]*activeRun),
-		pendingConfs:  make(map[string]PendingConfirmation),
-		ctx:           ctx,
-		cancel:        cancel,
+		powerExec:           opts.PowerExecutor,
+		openPathFunc:        opts.OpenPathFunc,
+		onExitDaemon:        opts.OnExitDaemon,
+		monitor:             opts.Monitor,
+		nowFunc:             opts.NowFunc,
+		globalBucket:        globalBucket,
+		polite:              polite,
+		settings:            st,
+		jobs:                make(map[string]*Job, len(loadedJobs)),
+		runs:                make(map[string]*activeRun),
+		pendingConfs:        make(map[string]PendingConfirmation),
+		ctx:                 ctx,
+		cancel:              cancel,
 	}
 
 	for i := range loadedJobs {
@@ -287,6 +287,16 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		}
 		m.jobs[j.ID] = &j
 	}
+	if pending, pErr := opts.Store.LoadBrowserPending(); pErr == nil {
+		for _, encrypted := range pending {
+			if raw, dErr := security.UnprotectString(encrypted); dErr == nil {
+				var pc PendingConfirmation
+				if json.Unmarshal([]byte(raw), &pc) == nil && pc.ID != "" {
+					m.pendingConfs[pc.ID] = pc
+				}
+			}
+		}
+	}
 
 	m.wg.Add(1)
 	go m.schedulerLoop()
@@ -299,6 +309,14 @@ func (m *Manager) Close() error {
 	m.polite.Close()
 	m.wg.Wait()
 	return nil
+}
+
+func (m *Manager) BeginBrowserHandoff(id, digest string) (bool, string, error) {
+	return m.store.BeginBrowserHandoff(id, digest)
+}
+
+func (m *Manager) FinishBrowserHandoff(id, response string) error {
+	return m.store.FinishBrowserHandoff(id, response)
 }
 
 func (m *Manager) schedulerLoop() {
@@ -665,8 +683,7 @@ func captureJobSampleHash(dlID, finalPath string, totalSize int64) (int64, strin
 	if finalPath == "" {
 		return 0, "", 0, 0, false
 	}
-	partPath := storage.TempPathFor(finalPath)
-	dbPath := storage.JournalPathFor(finalPath)
+	partPath, dbPath := storage.StagingPaths(finalPath, dlID)
 	j, err := storage.OpenJournal(dbPath)
 	if err != nil {
 		return 0, "", 0, 0, false
@@ -1099,14 +1116,43 @@ func (m *Manager) AddJob(req AddJobRequest) (Job, error) {
 		UpdatedAt:        now,
 	}
 
+	return m.reserveAndSaveJob(job)
+}
+
+func (m *Manager) reserveAndSaveJob(job Job) (Job, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	basePath := job.FinalPath
+	ext := filepath.Ext(basePath)
+	stem := strings.TrimSuffix(basePath, ext)
+	for n := 0; ; n++ {
+		candidate := basePath
+		if n > 0 {
+			candidate = fmt.Sprintf("%s (%d)%s", stem, n, ext)
+		}
+		occupied := false
+		for _, existing := range m.jobs {
+			if strings.EqualFold(filepath.Clean(existing.FinalPath), filepath.Clean(candidate)) {
+				occupied = true
+				break
+			}
+		}
+		if _, err := os.Stat(storage.NormalizeLongPath(candidate)); err == nil {
+			occupied = true
+		} else if !os.IsNotExist(err) {
+			return Job{}, err
+		}
+		if !occupied {
+			job.FinalPath = candidate
+			job.Filename = filepath.Base(candidate)
+			break
+		}
+	}
 	if err := m.store.SaveJob(job); err != nil {
 		return Job{}, err
 	}
-
-	m.mu.Lock()
 	jCopy := job
 	m.jobs[job.ID] = &jCopy
-	m.mu.Unlock()
 
 	return job, nil
 }
@@ -1334,9 +1380,10 @@ func (m *Manager) DeleteJob(id string, deleteFiles bool) error {
 		return err
 	}
 	if deleteFiles && finalPath != "" {
+		partPath, dbPath := storage.StagingPaths(finalPath, id)
 		_ = os.Remove(storage.NormalizeLongPath(finalPath))
-		_ = os.Remove(storage.NormalizeLongPath(storage.TempPathFor(finalPath)))
-		_ = storage.RemoveSidecarFiles(storage.JournalPathFor(finalPath))
+		_ = os.Remove(storage.NormalizeLongPath(partPath))
+		_ = storage.RemoveSidecarFiles(dbPath)
 	}
 	return nil
 }
@@ -1891,14 +1938,10 @@ func (m *Manager) AddMediaJob(ctx context.Context, req AddMediaJobRequest) (Job,
 		UpdatedAt:        now,
 	}
 
-	if err := m.store.SaveJob(job); err != nil {
+	job, err = m.reserveAndSaveJob(job)
+	if err != nil {
 		return Job{}, err
 	}
-
-	m.mu.Lock()
-	jCopy := job
-	m.jobs[job.ID] = &jCopy
-	m.mu.Unlock()
 	m.tickSchedule()
 	return job, nil
 }
@@ -2444,6 +2487,24 @@ func (m *Manager) QueuePendingConfirmation(req AddJobRequest) PendingConfirmatio
 	return pc
 }
 
+// QueuePendingConfirmationDurable encrypts the request before acknowledging it.
+func (m *Manager) QueuePendingConfirmationDurable(req AddJobRequest) (PendingConfirmation, error) {
+	pc := m.QueuePendingConfirmation(req)
+	raw, err := json.Marshal(pc)
+	if err == nil {
+		var encrypted string
+		encrypted, err = security.ProtectString(string(raw))
+		if err == nil {
+			err = m.store.SaveBrowserPending(pc.ID, encrypted)
+		}
+	}
+	if err != nil {
+		m.DismissPendingDownload(pc.ID)
+		return PendingConfirmation{}, err
+	}
+	return pc, nil
+}
+
 func (m *Manager) GetPendingConfirmation(id string) (PendingConfirmation, bool) {
 	m.pendingConfMu.Lock()
 	defer m.pendingConfMu.Unlock()
@@ -2470,11 +2531,8 @@ func (m *Manager) ListPendingConfirmations() []PendingConfirmation {
 
 func (m *Manager) ConfirmPendingDownload(id string, overrides *AddJobRequest) (Job, error) {
 	m.pendingConfMu.Lock()
+	defer m.pendingConfMu.Unlock()
 	pc, ok := m.pendingConfs[id]
-	if ok {
-		delete(m.pendingConfs, id)
-	}
-	m.pendingConfMu.Unlock()
 	if !ok {
 		return Job{}, fmt.Errorf("pending confirmation %q not found", id)
 	}
@@ -2505,7 +2563,13 @@ func (m *Manager) ConfirmPendingDownload(id string, overrides *AddJobRequest) (J
 		req.StartPaused = overrides.StartPaused
 		req.RememberCategoryPath = overrides.RememberCategoryPath
 	}
-	return m.AddJob(req)
+	job, err := m.AddJob(req)
+	if err != nil {
+		return Job{}, err
+	}
+	delete(m.pendingConfs, id)
+	_ = m.store.DeleteBrowserPending(id)
+	return job, nil
 }
 
 func (m *Manager) DismissPendingDownload(id string) bool {
@@ -2514,6 +2578,7 @@ func (m *Manager) DismissPendingDownload(id string) bool {
 	_, ok := m.pendingConfs[id]
 	if ok {
 		delete(m.pendingConfs, id)
+		_ = m.store.DeleteBrowserPending(id)
 	}
 	return ok
 }

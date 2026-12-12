@@ -240,7 +240,7 @@ export const CapturePopupView: React.FC<Props> = ({
     : 'Default category folder';
 
   return (
-    <div className="h-screen w-screen overflow-hidden bg-[#090D16] text-slate-100 flex flex-col justify-between p-4 select-none">
+    <div className="h-screen w-screen overflow-y-auto bg-[#090D16] text-slate-100 flex flex-col justify-between p-4 select-none">
       <div className="space-y-3 min-h-0">
         {/* Header */}
         <div className="flex items-start justify-between gap-3 p-3 rounded-xl bg-slate-900/80 border border-cyan-500/25 shadow-lg shadow-cyan-950/20">

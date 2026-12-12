@@ -5,12 +5,94 @@ package main
 import (
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
+
+type enumWindowState struct {
+	key          *uint16
+	exclude      uintptr
+	found        uintptr
+	count        int
+	countVisible bool
+}
+
+var enumStates sync.Map
+var enumSequence atomic.Uint64
+
+func enumerateWindows(state *enumWindowState) {
+	id := enumSequence.Add(1)
+	enumStates.Store(id, state)
+	defer enumStates.Delete(id)
+	_, _, _ = procEnumWindows.Call(enumWindowCallback, uintptr(id))
+	runtime.KeepAlive(state)
+}
+
+var enumWindowCallback = windows.NewCallback(func(hwnd, param uintptr) uintptr {
+	entry, ok := enumStates.Load(uint64(param))
+	if !ok {
+		return 0
+	}
+	state := entry.(*enumWindowState)
+	if state.countVisible {
+		if hwnd == 0 || hwnd == state.exclude {
+			return 1
+		}
+		if visible, _, _ := procIsWindowVisible.Call(hwnd); visible == 0 {
+			return 1
+		}
+	}
+	value, _, _ := procGetPropW.Call(hwnd, uintptr(unsafe.Pointer(state.key)))
+	if value == 1 {
+		if state.countVisible {
+			state.count++
+			return 1
+		}
+		state.found = hwnd
+		return 0
+	}
+	return 1
+})
+
+var dpiWindows = struct {
+	sync.Mutex
+	old map[uintptr]uintptr
+}{old: make(map[uintptr]uintptr)}
+var dpiWndProc = windows.NewCallback(func(hwnd, msg, wParam, lParam uintptr) uintptr {
+	dpiWindows.Lock()
+	old := dpiWindows.old[hwnd]
+	dpiWindows.Unlock()
+	if old == 0 {
+		return 0
+	}
+	result, _, _ := procCallWindowProcW.Call(old, hwnd, msg, wParam, lParam)
+	if msg == 0x02E0 && lParam != 0 {
+		var r winRect
+		_, _, _ = procCopyMemory.Call(uintptr(unsafe.Pointer(&r)), lParam, unsafe.Sizeof(r))
+		_, _, _ = procSetWindowPos.Call(hwnd, 0, uintptr(r.Left), uintptr(r.Top), uintptr(r.Right-r.Left), uintptr(r.Bottom-r.Top), swpNoZOrder|swpNoActivate)
+	}
+	if msg == 0x0082 {
+		dpiWindows.Lock()
+		delete(dpiWindows.old, hwnd)
+		dpiWindows.Unlock()
+	}
+	return result
+})
+
+func installDPIHandler(hwnd uintptr) {
+	old, _, _ := procSetWindowLongPtrW.Call(hwnd, ^uintptr(3), dpiWndProc) // GWLP_WNDPROC = -4
+	if old != 0 {
+		dpiWindows.Lock()
+		dpiWindows.old[hwnd] = old
+		dpiWindows.Unlock()
+	}
+}
 
 const (
 	dwmwaUseImmersiveDarkMode   = 20
@@ -52,7 +134,10 @@ var (
 	procCreateSolidBrush    = gdi32DLL.NewProc("CreateSolidBrush")
 	kernel32DLL             = windows.NewLazySystemDLL("kernel32.dll")
 	procGetCurrentThreadId  = kernel32DLL.NewProc("GetCurrentThreadId")
+	procCopyMemory          = kernel32DLL.NewProc("RtlMoveMemory")
 	procSetClassLongPtrW    = user32DLL.NewProc("SetClassLongPtrW")
+	procSetWindowLongPtrW   = user32DLL.NewProc("SetWindowLongPtrW")
+	procCallWindowProcW     = user32DLL.NewProc("CallWindowProcW")
 	procInvalidateRect      = user32DLL.NewProc("InvalidateRect")
 	procSetPropW            = user32DLL.NewProc("SetPropW")
 	procGetPropW            = user32DLL.NewProc("GetPropW")
@@ -71,6 +156,8 @@ var (
 	procAttachThreadInput   = user32DLL.NewProc("AttachThreadInput")
 	procBringWindowToTop    = user32DLL.NewProc("BringWindowToTop")
 	procSetActiveWindow     = user32DLL.NewProc("SetActiveWindow")
+	shcoreDLL               = windows.NewLazySystemDLL("shcore.dll")
+	procGetDpiForMonitor    = shcoreDLL.NewProc("GetDpiForMonitor")
 )
 
 func applyDarkTheme(hwnd uintptr) {
@@ -108,18 +195,10 @@ func focusWindowByPropKey(key string) bool {
 	if err != nil {
 		return false
 	}
-	var found uintptr
-	cb := windows.NewCallback(func(hwnd, _ uintptr) uintptr {
-		val, _, _ := procGetPropW.Call(hwnd, uintptr(unsafe.Pointer(ptr)))
-		if val == 1 {
-			found = hwnd
-			return 0
-		}
-		return 1
-	})
-	_, _, _ = procEnumWindows.Call(cb, 0)
-	if found != 0 {
-		forceForegroundWindow(found, false)
+	state := &enumWindowState{key: ptr}
+	enumerateWindows(state)
+	if state.found != 0 {
+		forceForegroundWindow(state.found, false)
 		return true
 	}
 	return false
@@ -181,8 +260,10 @@ func getWindowDPI(hwnd uintptr) int {
 	return dpi
 }
 
-func calcPhysicalWindowSize(hwnd uintptr, widthDIP, heightDIP int) (int32, int32) {
-	dpi := getWindowDPI(hwnd)
+func calcPhysicalWindowSizeForDPI(hwnd uintptr, widthDIP, heightDIP, dpi int) (int32, int32) {
+	if dpi <= 0 {
+		dpi = 96
+	}
 	clientW := int32((widthDIP*dpi + 48) / 96)
 	clientH := int32((heightDIP*dpi + 48) / 96)
 
@@ -198,10 +279,15 @@ func calcPhysicalWindowSize(hwnd uintptr, widthDIP, heightDIP int) (int32, int32
 	if frameH < 0 {
 		frameH = 0
 	}
-	return clientW + frameW, clientH + frameH
+	currentDPI := getWindowDPI(hwnd)
+	return clientW + int32((int(frameW)*dpi+currentDPI/2)/currentDPI), clientH + int32((int(frameH)*dpi+currentDPI/2)/currentDPI)
 }
 
-func activeMonitorWorkArea(fallbackHwnd uintptr) (winRect, bool) {
+func calcPhysicalWindowSize(hwnd uintptr, widthDIP, heightDIP int) (int32, int32) {
+	return calcPhysicalWindowSizeForDPI(hwnd, widthDIP, heightDIP, getWindowDPI(hwnd))
+}
+
+func activeMonitorWorkArea(fallbackHwnd uintptr) (winRect, uintptr, bool) {
 	var hMon uintptr
 	var pt winPoint
 	if ok, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt))); ok != 0 {
@@ -217,14 +303,24 @@ func activeMonitorWorkArea(fallbackHwnd uintptr) (winRect, bool) {
 		hMon, _, _ = procMonitorFromWindow.Call(fallbackHwnd, monitorDefaultToNearest)
 	}
 	if hMon == 0 {
-		return winRect{}, false
+		return winRect{}, 0, false
 	}
 	var mi monitorInfo
 	mi.CbSize = uint32(unsafe.Sizeof(mi))
 	if ok, _, _ := procGetMonitorInfoW.Call(hMon, uintptr(unsafe.Pointer(&mi))); ok != 0 {
-		return mi.RcWork, true
+		return mi.RcWork, hMon, true
 	}
-	return winRect{}, false
+	return winRect{}, 0, false
+}
+
+func monitorDPI(hMon, hwnd uintptr) int {
+	var x, y uint32
+	if hMon != 0 && procGetDpiForMonitor.Find() == nil {
+		if hr, _, _ := procGetDpiForMonitor.Call(hMon, 0, uintptr(unsafe.Pointer(&x)), uintptr(unsafe.Pointer(&y))); hr == 0 && x > 0 {
+			return int(x)
+		}
+	}
+	return getWindowDPI(hwnd)
 }
 
 func countVisibleNexoraPopups(excludeHwnd uintptr) int {
@@ -232,22 +328,9 @@ func countVisibleNexoraPopups(excludeHwnd uintptr) int {
 	if err != nil {
 		return 0
 	}
-	count := 0
-	cb := windows.NewCallback(func(hwnd, _ uintptr) uintptr {
-		if hwnd == 0 || hwnd == excludeHwnd {
-			return 1
-		}
-		if vis, _, _ := procIsWindowVisible.Call(hwnd); vis == 0 {
-			return 1
-		}
-		val, _, _ := procGetPropW.Call(hwnd, uintptr(unsafe.Pointer(ptr)))
-		if val == 1 {
-			count++
-		}
-		return 1
-	})
-	_, _, _ = procEnumWindows.Call(cb, 0)
-	return count
+	state := &enumWindowState{key: ptr, exclude: excludeHwnd, countVisible: true}
+	enumerateWindows(state)
+	return state.count
 }
 
 func computeCascadedOrigin(work winRect, physW, physH int32, dpi, visiblePopups int) (int32, int32) {
@@ -294,9 +377,9 @@ func positionAndSizeOnActiveMonitor(hwnd uintptr, widthDIP, heightDIP int, isPop
 	if hwnd == 0 || widthDIP <= 0 || heightDIP <= 0 {
 		return
 	}
-	physW, physH := calcPhysicalWindowSize(hwnd, widthDIP, heightDIP)
-
-	work, ok := activeMonitorWorkArea(hwnd)
+	work, mon, ok := activeMonitorWorkArea(hwnd)
+	dpi := monitorDPI(mon, hwnd)
+	physW, physH := calcPhysicalWindowSizeForDPI(hwnd, widthDIP, heightDIP, dpi)
 	if !ok {
 		_, _, _ = procSetWindowPos.Call(hwnd, 0, 0, 0, uintptr(physW), uintptr(physH), swpNoMove|swpNoZOrder|swpShowWindow)
 		return
@@ -315,7 +398,7 @@ func positionAndSizeOnActiveMonitor(hwnd uintptr, widthDIP, heightDIP int, isPop
 	if isPopup {
 		visiblePopups = countVisibleNexoraPopups(hwnd)
 	}
-	x, y := computeCascadedOrigin(work, physW, physH, getWindowDPI(hwnd), visiblePopups)
+	x, y := computeCascadedOrigin(work, physW, physH, dpi, visiblePopups)
 
 	_, _, _ = procSetWindowPos.Call(hwnd, 0, uintptr(x), uintptr(y), uintptr(physW), uintptr(physH), swpNoZOrder|swpShowWindow)
 }

@@ -199,6 +199,8 @@ export const api = {
     apiFetch<{ ok: boolean }>(`/api/v1/jobs/${encodeURIComponent(id)}/transfer-heartbeat`, {
       method: 'POST',
     }),
+  completionDisplayed: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/v1/jobs/${encodeURIComponent(id)}/completion-displayed`, { method: 'POST' }),
   getUpdateStatus: () => apiFetch<UpdateStatus>('/api/v1/update/status'),
   checkUpdate: () => apiFetch<UpdateStatus>('/api/v1/update/check', { method: 'POST' }),
   downloadUpdate: () => apiFetch<UpdateStatus>('/api/v1/update/download', { method: 'POST' }),

@@ -172,7 +172,13 @@ const DashboardApp: React.FC = () => {
     loadInitial();
     const disconnect = connectTelemetryWS(
       (frame) => {
-        setJobs(frame.jobs || []);
+        setJobs((previous) => {
+          const byId = new Map(previous.map((job) => [job.id, job]));
+          return (frame.jobs || []).map((job) => {
+            const old = byId.get(job.id);
+            return old && JSON.stringify(old) === JSON.stringify(job) ? old : job;
+          });
+        });
         setInterfaces(frame.interfaces || []);
         if (frame.routing_status) setRoutingStatus(frame.routing_status);
         setPolite(frame.polite || null);

@@ -269,8 +269,8 @@ func IsStrongETag(etag string) bool {
 }
 
 // VerifyEntityMatch checks whether a chunk response matches the file identity
-// established during preflight, tolerating edge-specific ETag variance across
-// ISPs only when Content-Range total and Last-Modified match.
+// established during preflight. Differing strong ETags are rejected; no
+// cross-interface sample validation is currently available in this path.
 func VerifyEntityMatch(expectedSize int64, expectedETag, expectedLastMod string, resp *http.Response, rangeTotal int64) error {
 	if expectedSize > 0 && rangeTotal > 0 && rangeTotal != expectedSize {
 		return fmt.Errorf("%w: total size %d != expected %d", ErrEntityMismatch, rangeTotal, expectedSize)
@@ -280,8 +280,6 @@ func VerifyEntityMatch(expectedSize int64, expectedETag, expectedLastMod string,
 	respLastMod := strings.TrimSpace(resp.Header.Get("Last-Modified"))
 
 	if IsStrongETag(expectedETag) && respETag != "" && respETag != expectedETag {
-		// Multi-ISP CDN edges sometimes emit edge-specific strong ETags for the
-		// exact same object; tolerate only if Last-Modified & total size match.
 		return fmt.Errorf("%w: ETag %q != %q", ErrEntityMismatch, respETag, expectedETag)
 	}
 

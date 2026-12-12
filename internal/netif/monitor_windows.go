@@ -122,14 +122,23 @@ func (m *windowsMonitor) Events() <-chan InterfaceEvent {
 func (m *windowsMonitor) Subscribe() (<-chan InterfaceEvent, func()) {
 	ch := make(chan InterfaceEvent, 64)
 	m.mu.Lock()
-	if m.closed { close(ch) } else { m.subs[ch] = struct{}{} }
+	if m.closed {
+		close(ch)
+	} else {
+		m.subs[ch] = struct{}{}
+	}
 	m.mu.Unlock()
 	var once sync.Once
-	return ch, func() { once.Do(func() {
-		m.mu.Lock()
-		if _, ok := m.subs[ch]; ok { delete(m.subs, ch); close(ch) }
-		m.mu.Unlock()
-	}) }
+	return ch, func() {
+		once.Do(func() {
+			m.mu.Lock()
+			if _, ok := m.subs[ch]; ok {
+				delete(m.subs, ch)
+				close(ch)
+			}
+			m.mu.Unlock()
+		})
+	}
 }
 
 func (m *windowsMonitor) Snapshot() []Interface {
@@ -167,7 +176,10 @@ func (m *windowsMonitor) Close() error {
 	m.closeOnce.Do(func() {
 		m.mu.Lock()
 		m.closed = true
-		for ch := range m.subs { close(ch); delete(m.subs, ch) }
+		for ch := range m.subs {
+			close(ch)
+			delete(m.subs, ch)
+		}
 		ifHandle := m.ifHandle
 		ipHandle := m.ipHandle
 		m.ifHandle = 0
@@ -294,7 +306,12 @@ func (m *windowsMonitor) emit(ev InterfaceEvent) {
 		return
 	}
 	for ch := range m.subs {
-		select { case ch <- ev: default: close(ch); delete(m.subs, ch) }
+		select {
+		case ch <- ev:
+		default:
+			close(ch)
+			delete(m.subs, ch)
+		}
 	}
 	select {
 	case m.eventsCh <- ev:

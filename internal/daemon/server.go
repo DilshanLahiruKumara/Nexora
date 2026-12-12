@@ -5,7 +5,9 @@ package daemon
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -63,6 +65,7 @@ type Server struct {
 	transferViews   map[string]time.Time
 
 	popupStateMu         sync.Mutex
+	handoffMu            sync.Mutex
 	sessionInitiatedJobs map[string]struct{}
 	completePopupShown   map[string]struct{}
 
@@ -101,17 +104,17 @@ func NewServer(cfg Config) (*Server, error) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
-		cfg:           cfg,
-		token:         tok,
-		port:          actualPort,
-		listener:      ln,
-		ui:            webUIHandler(),
+		cfg:                  cfg,
+		token:                tok,
+		port:                 actualPort,
+		listener:             ln,
+		ui:                   webUIHandler(),
 		wsClients:            make(map[*websocket.Conn]struct{}),
 		transferViews:        make(map[string]time.Time),
 		sessionInitiatedJobs: make(map[string]struct{}),
 		completePopupShown:   make(map[string]struct{}),
 		ctx:                  ctx,
-		cancel:        cancel,
+		cancel:               cancel,
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  1024,
 			WriteBufferSize: 16 * 1024,
@@ -308,8 +311,18 @@ func (s *Server) handleJobCompletedNotification(job queue.Job) {
 		return
 	}
 	if s.isTransferPopupActive(job.ID) {
-		// Transfer popup is actively morphing directly into complete; prevent any follow-up duplicate.
-		s.markCompletePopupShownOnce(job.ID)
+		go func() {
+			timer := time.NewTimer(3 * time.Second)
+			defer timer.Stop()
+			select {
+			case <-s.ctx.Done():
+				return
+			case <-timer.C:
+				if s.markCompletePopupShownOnce(job.ID) {
+					s.launchPopup("complete", job.ID)
+				}
+			}
+		}()
 		return
 	}
 	if !s.markCompletePopupShownOnce(job.ID) {
@@ -721,6 +734,18 @@ func (s *Server) handleJobAction(w http.ResponseWriter, r *http.Request) {
 		s.recordTransferHeartbeat(id)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 		return
+	case action == "completion-displayed" && r.Method == http.MethodPost:
+		j, ok := s.cfg.Manager.GetJob(id)
+		if !ok || j.Status != queue.StatusCompleted {
+			http.Error(w, "job is not completed", http.StatusConflict)
+			return
+		}
+		if !s.markCompletePopupShownOnce(id) {
+			http.Error(w, "completion already displayed", http.StatusConflict)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -843,12 +868,18 @@ func (s *Server) handleQueueAction(w http.ResponseWriter, r *http.Request) {
 	}
 	id := parts[0]
 	if len(parts) == 1 && r.Method == http.MethodGet {
-		pc, ok := s.cfg.Manager.GetPendingConfirmation(id)
-		if !ok {
-			http.NotFound(w, r)
+		queues, err := s.cfg.Manager.ListQueues()
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, pc)
+		for _, q := range queues {
+			if q.ID == id {
+				writeJSON(w, http.StatusOK, q)
+				return
+			}
+		}
+		http.NotFound(w, r)
 		return
 	}
 	if len(parts) == 1 && r.Method == http.MethodDelete {
@@ -991,12 +1022,13 @@ func (s *Server) handleTorrentAction(w http.ResponseWriter, r *http.Request) {
 	}
 	id := parts[0]
 	if len(parts) == 1 && r.Method == http.MethodGet {
-		pc, ok := s.cfg.Manager.GetPendingConfirmation(id)
-		if !ok {
-			http.NotFound(w, r)
-			return
+		for _, tor := range s.cfg.Torrents.List() {
+			if tor.ID == id {
+				writeJSON(w, http.StatusOK, tor)
+				return
+			}
 		}
-		writeJSON(w, http.StatusOK, pc)
+		http.NotFound(w, r)
 		return
 	}
 	if len(parts) == 1 && r.Method == http.MethodDelete {
@@ -1118,6 +1150,46 @@ func (s *Server) handleMediaDownload(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePipeMessage(ctx context.Context, msg ipc.Message) ipc.Response {
+	if msg.Type != ipc.MsgAddDownload {
+		return s.handlePipeMessageUncached(ctx, msg)
+	}
+	if msg.RequestID == "" || len(msg.RequestID) > 128 {
+		return ipc.Response{Version: ipc.ProtocolVersion, RequestID: msg.RequestID, Error: "request_id is required"}
+	}
+	s.handoffMu.Lock()
+	defer s.handoffMu.Unlock()
+	sum := sha256.Sum256(msg.Payload)
+	exists, stored, err := s.cfg.Manager.BeginBrowserHandoff(msg.RequestID, hex.EncodeToString(sum[:]))
+	if err != nil {
+		return ipc.Response{Version: ipc.ProtocolVersion, RequestID: msg.RequestID, Error: err.Error()}
+	}
+	if exists {
+		var response ipc.Response
+		if stored != "" && json.Unmarshal([]byte(stored), &response) == nil {
+			var payload struct {
+				PendingID string `json:"pending_id"`
+			}
+			if response.OK && json.Unmarshal(response.Payload, &payload) == nil && payload.PendingID != "" {
+				if _, ok := s.cfg.Manager.GetPendingConfirmation(payload.PendingID); !ok {
+					return ipc.Response{Version: ipc.ProtocolVersion, RequestID: msg.RequestID, Error: "confirmation is no longer available; check Nexora before retrying"}
+				}
+			}
+			return response
+		}
+		return ipc.Response{Version: ipc.ProtocolVersion, RequestID: msg.RequestID, Error: "earlier handoff outcome is unknown; check Nexora before retrying"}
+	}
+	response := s.handlePipeMessageUncached(ctx, msg)
+	encoded, err := json.Marshal(response)
+	if err == nil {
+		err = s.cfg.Manager.FinishBrowserHandoff(msg.RequestID, string(encoded))
+	}
+	if err != nil {
+		return ipc.Response{Version: ipc.ProtocolVersion, RequestID: msg.RequestID, Error: "handoff outcome could not be recorded; check Nexora before retrying"}
+	}
+	return response
+}
+
+func (s *Server) handlePipeMessageUncached(ctx context.Context, msg ipc.Message) ipc.Response {
 	switch msg.Type {
 	case ipc.MsgPing, ipc.MsgStatus:
 		jobs := s.cfg.Manager.ListJobs()
@@ -1188,7 +1260,10 @@ func (s *Server) handlePipeMessage(ctx context.Context, msg ipc.Message) ipc.Res
 			Headers:       p.Headers,
 		}
 		if st.ConfirmBrowserDownloads {
-			pc := s.cfg.Manager.QueuePendingConfirmation(req)
+			pc, err := s.cfg.Manager.QueuePendingConfirmationDurable(req)
+			if err != nil {
+				return ipc.Response{Version: ipc.ProtocolVersion, RequestID: msg.RequestID, Error: err.Error()}
+			}
 			s.launchPopup("capture", pc.ID)
 			return ipc.Response{
 				Version:   ipc.ProtocolVersion,

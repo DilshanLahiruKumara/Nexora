@@ -3,6 +3,7 @@ import {
   DEFAULT_INTERCEPTION_SETTINGS,
   InterceptionSettings,
   extractFilenameFromUrl,
+  extractExtension,
   isSupportedHttpUrl,
   loadInterceptionSettings,
   resolveBestDownloadFilename,
@@ -21,6 +22,8 @@ import {
   sendPing,
 } from '../shared/native';
 import { AddDownloadPayload, DetectedMediaItem } from '../shared/protocol';
+import { RecentRequestMethods } from '../shared/request_methods';
+import { runPausedHandoff } from '../shared/auto_handoff';
 
 const CONTEXT_MENU_SINGLE = 'nexora-download-with';
 const CONTEXT_MENU_BATCH = 'nexora-download-selected-links';
@@ -29,26 +32,40 @@ const MAX_MEDIA_PER_TAB = 25;
 
 // In-memory cache of detected media candidates per tabId (cleared when tab closes).
 const tabMedia = new Map<number, Map<string, DetectedMediaItem>>();
-const interceptedDownloadIds = new Set<number>();
+const recentMethods = new RecentRequestMethods();
 const bypassUrls = new Map<string, number>();
+const activeAutoDownloads = new Set<number>();
+const AUTO_PREFIX = 'auto-handoff:';
+const RECOVERY_PREFIX = 'nexora-auto-recovery:';
 
-// Synchronous caches so chrome.downloads.onCreated cancels immediately without awaiting I/O.
+chrome.webRequest.onBeforeRequest.addListener(
+  (details) => { recentMethods.record(details.url, details.method, details.requestId); },
+  { urls: ['<all_urls>'] }
+);
+
+// Cached settings are used by optional page overlays.
 let cachedSettings: InterceptionSettings = { ...DEFAULT_INTERCEPTION_SETTINGS };
-let daemonOfflineUntil = 0;
+let settingsReady = false;
+let settingsGeneration = 0;
 let lastRulesSyncAt = 0;
 
-function hydrateSettings(): Promise<InterceptionSettings> {
-  return loadInterceptionSettings().then((s) => {
-    cachedSettings = s;
-    return s;
-  });
+async function hydrateSettings(): Promise<InterceptionSettings> {
+  const generation = settingsGeneration;
+  const data = await chrome.storage.local.get('interceptionSettings');
+  if (generation === settingsGeneration) {
+    cachedSettings = { ...DEFAULT_INTERCEPTION_SETTINGS, ...(data?.interceptionSettings || {}) };
+  }
+  settingsReady = true;
+  return cachedSettings;
 }
 
 hydrateSettings().catch(() => {});
 
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === 'local' && changes.interceptionSettings?.newValue) {
-    cachedSettings = { ...DEFAULT_INTERCEPTION_SETTINGS, ...changes.interceptionSettings.newValue };
+  if (area === 'local' && changes.interceptionSettings) {
+    settingsGeneration++;
+    cachedSettings = { ...DEFAULT_INTERCEPTION_SETTINGS, ...(changes.interceptionSettings.newValue || {}) };
+    settingsReady = true;
   }
 });
 
@@ -57,7 +74,6 @@ async function syncCaptureRules(force = false): Promise<void> {
   if (!force && now - lastRulesSyncAt < 60_000) return;
   const resp = await sendGetCaptureRules();
   if (!resp.ok || !resp.payload) return;
-  daemonOfflineUntil = 0;
   lastRulesSyncAt = now;
   const cur = await hydrateSettings();
   const next: InterceptionSettings = {
@@ -72,14 +88,6 @@ async function syncCaptureRules(force = false): Promise<void> {
   };
   cachedSettings = next;
   await saveInterceptionSettings(next);
-}
-
-function pruneBypassUrls(now = Date.now()): void {
-  for (const [u, exp] of bypassUrls) {
-    if (now >= exp) {
-      bypassUrls.delete(u);
-    }
-  }
 }
 
 function updateBadge(tabId: number): void {
@@ -231,73 +239,116 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (resp.ok) notifyMiniProgress(tab?.id);
 });
 
-// Zero-await synchronous cancellation eliminates browser "Save As" / double-download races.
+async function reportAutoFailure(message: string): Promise<void> {
+  try { await chrome.storage.local.set({ lastHandoff: { state: 'uncertain', error: message } }); } catch { /* badge still signals failure */ }
+  try { await chrome.action.setBadgeText({ text: '!' }); } catch { /* popup remains available */ }
+}
+
+async function resumeOriginal(id: number): Promise<void> {
+  try { await chrome.downloads.resume(id); return; } catch { /* inspect before reporting failure */ }
+  const [item] = await chrome.downloads.search({ id });
+  if (item && (item.state === 'complete' || (item.state === 'in_progress' && !item.paused))) return;
+  throw new Error('Browser download cannot be resumed.');
+}
+
+async function recoverAutoDownload(id: number): Promise<void> {
+  if (activeAutoDownloads.has(id)) {
+    await chrome.alarms.create(RECOVERY_PREFIX + id, { delayInMinutes: 1 });
+    return;
+  }
+  const key = AUTO_PREFIX + id;
+  const data = await chrome.storage.local.get(key);
+  if (!data[key]) return;
+  try {
+    await resumeOriginal(id);
+    await chrome.storage.local.remove(key);
+    await chrome.alarms.clear(RECOVERY_PREFIX + id);
+    await reportAutoFailure('An interrupted handoff was recovered in your browser. Check Nexora before retrying.');
+  } catch {
+    await reportAutoFailure('An interrupted browser download could not be resumed. Check your browser downloads and Nexora.');
+  }
+}
+
+async function recoverPendingAutoDownloads(): Promise<void> {
+  const all = await chrome.storage.local.get(null);
+  for (const key of Object.keys(all)) {
+    if (!key.startsWith(AUTO_PREFIX)) continue;
+    const id = Number(key.slice(AUTO_PREFIX.length));
+    if (Number.isSafeInteger(id) && id >= 0) await recoverAutoDownload(id);
+  }
+}
+
+async function pingBeforeInterception(): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const response = await Promise.race([
+      sendPing(),
+      new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), 3000); }),
+    ]);
+    return response?.ok === true;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (!alarm.name.startsWith(RECOVERY_PREFIX)) return;
+  const id = Number(alarm.name.slice(RECOVERY_PREFIX.length));
+  if (Number.isSafeInteger(id) && id >= 0) void recoverAutoDownload(id).catch(() => {});
+});
+void recoverPendingAutoDownloads().catch(() => {});
+
 chrome.downloads.onCreated.addListener((item) => {
-  const targetUrl = item.finalUrl || item.url;
-  if (!isSupportedHttpUrl(targetUrl)) return;
-
-  const now = Date.now();
-  pruneBypassUrls(now);
-  if (bypassUrls.has(targetUrl)) {
-    bypassUrls.delete(targetUrl);
-    return;
-  }
-  if (now < daemonOfflineUntil) {
-    return;
-  }
-
+  if (activeAutoDownloads.has(item.id)) return;
+  const url = item.url;
+  const targetUrl = item.finalUrl || url;
+  if (!settingsReady || !cachedSettings.enabled || !isSupportedHttpUrl(url) || !isSupportedHttpUrl(targetUrl)) return;
+  const expiry = bypassUrls.get(targetUrl);
+  if (expiry && expiry > Date.now()) { bypassUrls.delete(targetUrl); return; }
+  if (expiry) bypassUrls.delete(targetUrl);
+  if (!recentMethods.isUnambiguousGet(url, targetUrl)) return;
   const filename = resolveBestDownloadFilename(targetUrl, item.filename);
-  if (!shouldInterceptDownload(targetUrl, filename, item.fileSize, item.mime || '', cachedSettings)) {
-    return;
-  }
+  const internal = new Set(['.crx', '.xpi', '.crdownload', '.part', '.tmp']);
+  if (internal.has(extractExtension(filename)) || internal.has(extractExtension(url)) || internal.has(extractExtension(targetUrl))) return;
+  if (!shouldInterceptDownload(url, filename, item.fileSize, item.mime || '', cachedSettings) ||
+      !shouldInterceptDownload(targetUrl, filename, item.fileSize, item.mime || '', cachedSettings)) return;
 
-  interceptedDownloadIds.add(item.id);
-  chrome.downloads.cancel(item.id).catch(() => {});
-  chrome.downloads.erase({ id: item.id }).catch(() => {});
-
-  (async () => {
+  activeAutoDownloads.add(item.id);
+  void (async () => {
     try {
-      const headers = await collectRequestHeaders(targetUrl, item.referrer);
-      const resp = await sendAddDownload({
-        url: targetUrl,
-        filename: filename || undefined,
-        source_page_url: item.referrer || undefined,
-        content_length: item.fileSize > 0 ? item.fileSize : undefined,
-        mime_type: item.mime || undefined,
-        headers,
+      // An unresponsive native host must never cause the original to be paused.
+      if (!await pingBeforeInterception() || !settingsReady ||
+          !shouldInterceptDownload(url, filename, item.fileSize, item.mime || '', cachedSettings) ||
+          !shouldInterceptDownload(targetUrl, filename, item.fileSize, item.mime || '', cachedSettings)) return;
+      const requestId = `ext-${crypto.randomUUID()}`;
+      const key = AUTO_PREFIX + item.id;
+      const payload: AddDownloadPayload = {
+        url: targetUrl, filename: filename || undefined, source_page_url: item.referrer || undefined,
+        content_length: item.fileSize > 0 ? item.fileSize : undefined, mime_type: item.mime || undefined,
+      };
+      await runPausedHandoff(payload, {
+        persist: (state) => chrome.storage.local.set({ [key]: { id: item.id, request_id: requestId, state, updated_at: Date.now() } }),
+        scheduleRecovery: () => chrome.alarms.create(RECOVERY_PREFIX + item.id, { delayInMinutes: 1 }),
+        pause: () => chrome.downloads.pause(item.id),
+        resume: () => resumeOriginal(item.id),
+        cancel: () => chrome.downloads.cancel(item.id),
+        erase: async () => { await chrome.downloads.erase({ id: item.id }); },
+        clear: async () => { await chrome.storage.local.remove(key); await chrome.alarms.clear(RECOVERY_PREFIX + item.id); },
+        report: reportAutoFailure,
+        send: async (request, signal) => {
+          request.headers = await collectRequestHeaders(targetUrl, item.referrer);
+          const response = await sendAddDownload(request, requestId, signal);
+          if (response.ok && !response.payload?.job_id && !response.payload?.pending_id) {
+            return { version: response.version, request_id: response.request_id, ok: false, error: 'Nexora returned no durable job or confirmation ID.' };
+          }
+          return response;
+        },
       });
-
-      if (resp.ok) {
-        daemonOfflineUntil = 0;
-        notifyMiniProgress();
-        syncCaptureRules(false).catch(() => {});
-      } else {
-        // Fallback: re-trigger browser download once when daemon/native host is unavailable.
-        daemonOfflineUntil = Date.now() + 5000;
-        bypassUrls.set(targetUrl, Date.now() + 10_000);
-        await chrome.downloads
-          .download({
-            url: targetUrl,
-            filename: filename || undefined,
-          })
-          .catch(() => {});
-      }
-    } finally {
-      window.setTimeout(() => interceptedDownloadIds.delete(item.id), 3000);
-    }
+    } catch {
+      await reportAutoFailure('The handoff could not be started. Check the browser download and Nexora.');
+    } finally { activeAutoDownloads.delete(item.id); }
   })();
 });
-
-// Ensure Chromium never opens a Save-As prompt if filename determination fires concurrently.
-if (chrome.downloads.onDeterminingFilename) {
-  chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
-    if (interceptedDownloadIds.has(item.id)) {
-      chrome.downloads.cancel(item.id).catch(() => {});
-      chrome.downloads.erase({ id: item.id }).catch(() => {});
-    }
-    suggest();
-  });
-}
 
 // Popup & Content Script RPC router
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -313,7 +364,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           chrome.tabs.query({ active: true, currentWindow: true }),
         ]);
         cachedSettings = settings;
-        if (pingResp?.ok) daemonOfflineUntil = 0;
         const tabId = activeTabs[0]?.id ?? -1;
         const media =
           tabId >= 0

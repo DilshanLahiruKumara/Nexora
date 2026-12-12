@@ -89,14 +89,14 @@ type Snapshot struct {
 
 // ManagerOptions configures the single-interface kill-switched Torrent Manager.
 type ManagerOptions struct {
-	Store             *Store
-	DefaultSaveDir    string
-	DiscoverFunc      func() ([]netif.Interface, error)
-	Monitor           netif.Monitor
-	PreferredIfaceID  string
-	DialOverride      DialFunc
-	ClientConfigHook  func(*bt.ClientConfig)
-	ListenPort        int // 0 = ephemeral
+	Store            *Store
+	DefaultSaveDir   string
+	DiscoverFunc     func() ([]netif.Interface, error)
+	Monitor          netif.Monitor
+	PreferredIfaceID string
+	DialOverride     DialFunc
+	ClientConfigHook func(*bt.ClientConfig)
+	ListenPort       int // 0 = ephemeral
 }
 
 type managedEntry struct {
@@ -121,18 +121,19 @@ type Manager struct {
 	cfgHook          func(*bt.ClientConfig)
 	listenPort       int
 
-	mu         sync.Mutex
-	ks         *KillSwitch
-	client     *bt.Client
-	storeImpl  btstorage.ClientImplCloser
-	dlLimiter  *rate.Limiter
-	ulLimiter  *rate.Limiter
-	entries    map[string]*managedEntry
-	monSubCh   <-chan netif.InterfaceEvent
+	mu             sync.Mutex
+	ks             *KillSwitch
+	client         *bt.Client
+	clientSaveDir  string
+	storeImpl      btstorage.ClientImplCloser
+	dlLimiter      *rate.Limiter
+	ulLimiter      *rate.Limiter
+	entries        map[string]*managedEntry
+	monSubCh       <-chan netif.InterfaceEvent
 	monUnsubscribe func()
-	ctx        context.Context
-	cancel     context.CancelFunc
-	wg         sync.WaitGroup
+	ctx            context.Context
+	cancel         context.CancelFunc
+	wg             sync.WaitGroup
 }
 
 // NewManager opens/initializes a Torrent Manager from store.
@@ -183,7 +184,9 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 	if opts.Monitor != nil {
 		if sub, ok := opts.Monitor.(netif.Subscriber); ok {
 			m.monSubCh, m.monUnsubscribe = sub.Subscribe()
-		} else { m.monSubCh = opts.Monitor.Events() }
+		} else {
+			m.monSubCh = opts.Monitor.Events()
+		}
 	}
 
 	m.wg.Add(1)
@@ -195,7 +198,9 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 func (m *Manager) Close() error {
 	m.cancel()
 	m.wg.Wait()
-	if m.monUnsubscribe != nil { m.monUnsubscribe() }
+	if m.monUnsubscribe != nil {
+		m.monUnsubscribe()
+	}
 
 	m.mu.Lock()
 	cl := m.client
@@ -579,12 +584,20 @@ func (m *Manager) pickUnlimitedInterface(preferredID string) (netif.Interface, e
 
 func (m *Manager) ensureClientLocked(preferredIfaceID, saveDir string) (netif.Interface, error) {
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	existing := m.client
 	bound := m.ks.BoundInterface()
 	tripped := m.ks.IsTripped()
-	m.mu.Unlock()
-
-	if existing != nil && !tripped && (preferredIfaceID == "" || strings.EqualFold(preferredIfaceID, bound.StableID()) || strings.EqualFold(preferredIfaceID, bound.FriendlyName)) {
+	if existing != nil {
+		if tripped {
+			return netif.Interface{}, ErrKillSwitchTripped
+		}
+		if preferredIfaceID != "" && !strings.EqualFold(preferredIfaceID, bound.StableID()) && !strings.EqualFold(preferredIfaceID, bound.FriendlyName) {
+			return netif.Interface{}, fmt.Errorf("torrent client already bound to %s", bound.FriendlyName)
+		}
+		if !strings.EqualFold(filepath.Clean(saveDir), filepath.Clean(m.clientSaveDir)) {
+			return netif.Interface{}, fmt.Errorf("torrent client already uses save directory %s", m.clientSaveDir)
+		}
 		return bound, nil
 	}
 
@@ -594,12 +607,6 @@ func (m *Manager) ensureClientLocked(preferredIfaceID, saveDir string) (netif.In
 	}
 	if err := m.ks.Arm(ifc); err != nil {
 		return netif.Interface{}, err
-	}
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.client != nil && !m.ks.IsTripped() {
-		return m.ks.BoundInterface(), nil
 	}
 
 	storeImpl := btstorage.NewFileOpts(btstorage.NewFileClientOpts{
@@ -635,6 +642,7 @@ func (m *Manager) ensureClientLocked(preferredIfaceID, saveDir string) (netif.In
 	}
 	cl.AddDialer(torrentDialerAdapter{ks: m.ks})
 	m.client = cl
+	m.clientSaveDir = saveDir
 	m.storeImpl = storeImpl
 	return ifc, nil
 }
@@ -736,6 +744,9 @@ func (m *Manager) loop() {
 				m.HandleInterfaceEvent(ev)
 			} else {
 				m.monSubCh = nil
+				if m.ctx.Err() == nil {
+					m.TripKillSwitch("network monitor subscription closed")
+				}
 			}
 		case <-ticker.C:
 			m.refreshMetrics()

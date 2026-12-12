@@ -16,6 +16,7 @@ import (
 	"github.com/nexora-dl/nexora/internal/daemon"
 	"github.com/nexora-dl/nexora/internal/dialer"
 	"github.com/nexora-dl/nexora/internal/ipc"
+	"github.com/nexora-dl/nexora/internal/media"
 	"github.com/nexora-dl/nexora/internal/netif"
 	"github.com/nexora-dl/nexora/internal/queue"
 	"github.com/nexora-dl/nexora/internal/torrent"
@@ -56,6 +57,9 @@ func runDaemon(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "warning: could not acquire single-instance mutex: %v\n", lockErr)
 	} else if releaseLock != nil {
 		defer releaseLock()
+	}
+	if err := media.CleanupStaleCookies(); err != nil {
+		fmt.Fprintf(stderr, "warning: cookie cleanup: %v\n", err)
 	}
 
 	store, err := queue.OpenStore(filepath.Join(dataDir, "nexora.db"))

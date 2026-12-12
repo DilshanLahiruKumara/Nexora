@@ -18,17 +18,25 @@ interface Props {
   job: Job | null;
   settings: Settings | null;
   onSettingsUpdated: (next: Settings) => void;
+  acknowledgeTransfer?: boolean;
 }
 
 export const CompletePopupView: React.FC<Props> = ({
   job,
   settings,
   onSettingsUpdated,
+  acknowledgeTransfer,
 }) => {
   const [copiedFile, setCopiedFile] = useState(false);
   const [copiedSha, setCopiedSha] = useState(false);
   const [dontShowAgain, setDontShowAgain] = useState(false);
   const [errMsg, setErrMsg] = useState('');
+
+  useEffect(() => {
+    if (acknowledgeTransfer && job?.id) {
+      api.completionDisplayed(job.id).catch(() => {});
+    }
+  }, [acknowledgeTransfer, job?.id]);
 
   useEffect(() => {
     if (job?.filename) {
@@ -87,7 +95,7 @@ export const CompletePopupView: React.FC<Props> = ({
   };
 
   return (
-    <div className="h-screen w-screen overflow-hidden bg-[#090D16] text-slate-100 flex flex-col justify-between p-4 select-none">
+    <div className="h-screen w-screen overflow-y-auto bg-[#090D16] text-slate-100 flex flex-col justify-between p-4 select-none">
       <div className="space-y-3 min-h-0">
         {/* Completion Hero Header */}
         <div className="flex items-start justify-between gap-3 p-3 rounded-xl bg-gradient-to-r from-emerald-500/15 via-cyan-500/10 to-slate-900 border border-emerald-500/35">

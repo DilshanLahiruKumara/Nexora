@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "1.3.1"
+  #define MyAppVersion "1.4.0"
 #endif
 #ifndef ChromeStoreExtID
   #define ChromeStoreExtID "acndbinkfmakejpabikfkhhbmmbbicii"
@@ -32,7 +32,7 @@ WizardStyle=modern
 OutputDir=..\release
 OutputBaseFilename=Nexora-Setup-v{#MyAppVersion}-windows-amd64
 ChangesEnvironment=yes
-CloseApplications=force
+CloseApplications=no
 RestartApplications=yes
 
 [Languages]
@@ -75,19 +75,35 @@ Filename: "{app}\nexora.exe"; Parameters: "uninstall-native-host"; Flags: runhid
 const
   EnvSubKey = 'Environment';
 
-procedure StopRunningNexora();
+function StopRunningNexora(): Boolean;
 var
   Res: Integer;
+  ScriptPath, ScriptText, Params: String;
 begin
-  Exec('taskkill.exe', '/F /IM nexora-gui.exe', '', SW_HIDE, ewWaitUntilTerminated, Res);
-  Exec('taskkill.exe', '/F /IM nexora.exe', '', SW_HIDE, ewWaitUntilTerminated, Res);
-  Sleep(250);
+  ScriptPath := ExpandConstant('{tmp}\nexora-stop-installed.ps1');
+  ScriptText :=
+    'param([string]$InstallDir)' + #13#10 +
+    '$ErrorActionPreference = "Stop"' + #13#10 +
+    '$targets = @([IO.Path]::GetFullPath((Join-Path $InstallDir "nexora.exe")), [IO.Path]::GetFullPath((Join-Path $InstallDir "nexora-gui.exe")))' + #13#10 +
+    'function installed { Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and ($targets -contains $_.ExecutablePath) } }' + #13#10 +
+    '$infoPath = Join-Path $env:LOCALAPPDATA "Nexora\daemon.json"' + #13#10 +
+    'if (Test-Path -LiteralPath $infoPath) {' + #13#10 +
+    '  try { $info = Get-Content -LiteralPath $infoPath -Raw | ConvertFrom-Json; $proc = installed | Where-Object { $_.ProcessId -eq $info.pid -and $_.ExecutablePath -ieq $targets[0] }; if ($proc) { Invoke-RestMethod -Method Post -Uri ("http://127.0.0.1:{0}/api/v1/shutdown" -f [int]$info.port) -Headers @{ Authorization = "Bearer " + $info.token } -TimeoutSec 3 | Out-Null } } catch { }' + #13#10 +
+    '}' + #13#10 +
+    '$until = (Get-Date).AddSeconds(8); do { $remaining = @(installed); if ($remaining.Count -eq 0) { exit 0 }; Start-Sleep -Milliseconds 200 } while ((Get-Date) -lt $until)' + #13#10 +
+    'foreach ($p in $remaining) { $current = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $p.ProcessId); if ($current -and $current.ExecutablePath -and ($targets -contains $current.ExecutablePath)) { Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop } }' + #13#10 +
+    'Start-Sleep -Milliseconds 500; if (@(installed).Count -ne 0) { exit 1 }; exit 0';
+  Result := False;
+  if not SaveStringToFile(ScriptPath, ScriptText, False) then Exit;
+  Params := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + ScriptPath + '" "' + ExpandConstant('{app}') + '"';
+  if Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Params, '', SW_HIDE, ewWaitUntilTerminated, Res) then
+    Result := Res = 0;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
-  StopRunningNexora();
-  Result := '';
+  if StopRunningNexora() then Result := ''
+  else Result := 'Unable to stop the installed Nexora processes. Close Nexora and try again.';
 end;
 
 procedure AddDirToUserPath(DirToAdd: string);
@@ -135,7 +151,7 @@ end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then
-    StopRunningNexora();
+    if not StopRunningNexora() then MsgBox('Unable to stop the installed Nexora processes. Close Nexora before uninstalling.', mbError, MB_OK);
   if CurUninstallStep = usPostUninstall then
     RemoveDirFromUserPath(ExpandConstant('{app}'));
 end;

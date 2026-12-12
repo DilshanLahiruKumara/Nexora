@@ -613,11 +613,13 @@ import { isValidMediaItem } from '../shared/media';
         const row = document.createElement('div');
         row.innerHTML = `
           <div style="display:flex;justify-content:space-between;gap:6px;">
-            <span class="nx-title">${it.filename}</span>
+            <span class="nx-title"></span>
             <span class="nx-muted">${pct.toFixed(0)}% • ${fmtSpeed(it.speed_bps)}</span>
           </div>
           <div class="nx-bar-bg"><div class="nx-bar-fill" style="width:${pct}%"></div></div>
         `;
+        const title = row.querySelector('.nx-title');
+        if (title) title.textContent = it.filename;
         card.appendChild(row);
       }
     }

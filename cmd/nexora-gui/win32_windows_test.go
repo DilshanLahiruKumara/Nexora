@@ -4,6 +4,25 @@ package main
 
 import "testing"
 
+func TestPhysicalWindowSizeForTargetDPI(t *testing.T) {
+	for _, tc := range []struct{ dpi, width, height int }{{96, 580, 430}, {120, 725, 538}, {144, 870, 645}} {
+		w, h := calcPhysicalWindowSizeForDPI(0, 580, 430, tc.dpi)
+		if w != int32(tc.width) || h != int32(tc.height) {
+			t.Fatalf("dpi %d: got %d x %d", tc.dpi, w, h)
+		}
+	}
+}
+
+func TestEnumerationCallbackReused(t *testing.T) {
+	callback := enumWindowCallback
+	for i := 0; i < 128; i++ {
+		_ = countVisibleNexoraPopups(0)
+	}
+	if enumWindowCallback != callback || callback == 0 {
+		t.Fatal("enumeration callback changed")
+	}
+}
+
 func TestComputeCascadedOrigin(t *testing.T) {
 	work96 := winRect{Left: 0, Top: 0, Right: 1920, Bottom: 1040}
 	w, h := int32(580), int32(430)

@@ -372,13 +372,9 @@ func (m *Manager) DownloadUpdate(ctx context.Context) (Status, error) {
 		return m.failStatus(fmt.Errorf("%w: %s", ErrUpdateChecksumMissing, cur.AssetName))
 	}
 
-	if err := os.MkdirAll(m.cfg.UpdatesDir, 0o755); err != nil {
+	if err := prepareUpdateDir(m.cfg.UpdatesDir); err != nil {
 		return m.failStatus(fmt.Errorf("create updates dir: %w", err))
 	}
-
-	finalPath := filepath.Join(m.cfg.UpdatesDir, filepath.Base(cur.AssetName))
-	partPath := finalPath + ".part"
-	_ = os.Remove(partPath)
 
 	m.setStatus(func(s *Status) {
 		s.State = "downloading"
@@ -410,10 +406,11 @@ func (m *Manager) DownloadUpdate(ctx context.Context) (Status, error) {
 		total = cur.AssetSize
 	}
 
-	f, err := os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	f, err := createUpdateStage(m.cfg.UpdatesDir, cur.AssetName)
 	if err != nil {
 		return m.failStatus(fmt.Errorf("open temp update file: %w", err))
 	}
+	partPath := f.Name()
 
 	hasher := sha256.New()
 	buf := make([]byte, 64*1024)
@@ -448,6 +445,21 @@ func (m *Manager) DownloadUpdate(ctx context.Context) (Status, error) {
 			break
 		}
 	}
+	if writeErr == nil {
+		writeErr = f.Sync()
+	}
+	if writeErr == nil {
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			writeErr = err
+		} else {
+			diskHash := sha256.New()
+			if _, err := io.Copy(diskHash, f); err != nil {
+				writeErr = err
+			} else if !constantTimeHexEqual(hex.EncodeToString(diskHash.Sum(nil)), expectedHex) {
+				writeErr = ErrUpdateChecksumMismatch
+			}
+		}
+	}
 	closeErr := f.Close()
 	if writeErr != nil {
 		_ = os.Remove(partPath)
@@ -464,16 +476,10 @@ func (m *Manager) DownloadUpdate(ctx context.Context) (Status, error) {
 		return m.failStatus(fmt.Errorf("%w: got %s, expected %s", ErrUpdateChecksumMismatch, actualHex, expectedHex))
 	}
 
-	_ = os.Remove(finalPath)
-	if err := os.Rename(partPath, finalPath); err != nil {
-		_ = os.Remove(partPath)
-		return m.failStatus(fmt.Errorf("finalize verified update file: %w", err))
-	}
-
 	st := m.setStatus(func(s *Status) {
 		s.State = "verified"
 		s.VerifiedSHA256 = actualHex
-		s.DownloadedPath = finalPath
+		s.DownloadedPath = partPath
 		s.DownloadedBytes = written
 		if total > 0 {
 			s.TotalBytes = total
@@ -504,11 +510,19 @@ func (m *Manager) ApplyUpdate(_ context.Context) (Status, error) {
 		return m.failStatus(ErrUpdateChecksumMissing)
 	}
 
-	actual, err := hashFileSHA256(cur.DownloadedPath)
+	lockedFile, unlockDirs, err := openLockedUpdate(cur.DownloadedPath)
 	if err != nil {
 		return m.failStatus(fmt.Errorf("re-verify update checksum: %w", err))
 	}
+	defer unlockDirs()
+	defer lockedFile.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, lockedFile); err != nil {
+		return m.failStatus(fmt.Errorf("re-verify update checksum: %w", err))
+	}
+	actual := hex.EncodeToString(h.Sum(nil))
 	if !constantTimeHexEqual(actual, expected) {
+		_ = lockedFile.Close()
 		_ = os.Remove(cur.DownloadedPath)
 		m.setStatus(func(s *Status) {
 			s.DownloadedPath = ""

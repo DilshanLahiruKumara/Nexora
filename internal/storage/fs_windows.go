@@ -91,7 +91,7 @@ func CheckDiskSpaceAndFS(dir string, expectedSize int64) error {
 }
 
 // AtomicFinalize atomically moves tempPath to finalPath after all file handles
-// are closed, replacing any existing destination with write-through semantics.
+// are closed, without replacing an existing destination.
 func AtomicFinalize(tempPath, finalPath string) error {
 	srcPtr, err := windows.UTF16PtrFromString(NormalizeLongPath(tempPath))
 	if err != nil {
@@ -102,7 +102,7 @@ func AtomicFinalize(tempPath, finalPath string) error {
 		return err
 	}
 
-	const flags = windows.MOVEFILE_REPLACE_EXISTING | windows.MOVEFILE_WRITE_THROUGH
+	const flags = windows.MOVEFILE_WRITE_THROUGH
 	if err := windows.MoveFileEx(srcPtr, dstPtr, flags); err != nil {
 		return fmt.Errorf("MoveFileEx(%q -> %q): %w", tempPath, finalPath, err)
 	}

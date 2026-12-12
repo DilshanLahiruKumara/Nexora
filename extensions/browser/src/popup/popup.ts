@@ -24,6 +24,7 @@ function formatSize(bytes?: number): string {
 async function render(): Promise<void> {
   const statusPill = document.getElementById('status-pill')!;
   const statusError = document.getElementById('status-error')!;
+  const handoffState = await chrome.storage.local.get('lastHandoff');
   const toggleIntercept = document.getElementById('toggle-intercept') as HTMLInputElement;
   const toggleVideoPanel = document.getElementById('toggle-video-panel') as HTMLInputElement;
   const toggleBatchBtn = document.getElementById('toggle-batch-btn') as HTMLInputElement;
@@ -82,7 +83,12 @@ async function render(): Promise<void> {
     if (state?.daemon?.ok && state.daemon.payload) {
       statusPill.textContent = 'Connected';
       statusPill.className = 'pill pill-ok';
-      statusError.classList.add('hidden');
+      if (handoffState.lastHandoff?.state === 'uncertain') {
+        statusError.textContent = `Last handoff could not be confirmed. Check Nexora before trying again. ${handoffState.lastHandoff.error || ''}`;
+        statusError.classList.remove('hidden');
+      } else {
+        statusError.classList.add('hidden');
+      }
       statActive.textContent = String(activeJobsCount);
       statCompleted.textContent = String(state.daemon.payload.completed_jobs ?? 0);
       statRoute.textContent = state.daemon.payload.routing_label || 'Smart Auto';

@@ -372,11 +372,25 @@ func TestPopupStormAndDedupGuards(t *testing.T) {
 	srv.markJobSessionInitiated("session-job-2")
 	srv.recordTransferHeartbeat("session-job-2")
 	srv.handleJobCompletedNotification(queue.Job{ID: "session-job-2"})
-	time.Sleep(50 * time.Millisecond)
+	if !srv.markCompletePopupShownOnce("session-job-2") {
+		t.Fatal("display acknowledgment rejected")
+	}
+	time.Sleep(3200 * time.Millisecond)
 	mu.Lock()
 	if len(launched) != 0 {
 		mu.Unlock()
 		t.Fatalf("expected 0 separate complete popups while transfer popup active, got %v", launched)
 	}
 	mu.Unlock()
+
+	// A crashed transfer view must not suppress the completion popup forever.
+	srv.markJobSessionInitiated("session-job-3")
+	srv.recordTransferHeartbeat("session-job-3")
+	srv.handleJobCompletedNotification(queue.Job{ID: "session-job-3"})
+	time.Sleep(3200 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(launched) != 1 || launched[0] != "complete:session-job-3" {
+		t.Fatalf("expected fallback popup, got %v", launched)
+	}
 }

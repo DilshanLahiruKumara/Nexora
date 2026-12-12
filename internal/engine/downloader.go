@@ -246,7 +246,11 @@ func Download(ctx context.Context, cfg Config) (*Result, error) {
 	}
 	primaryRT.setResolvedURL(pre.ResolvedURL)
 
-	finalPath, err := resolveOutputPath(cfg.OutputPath, cfg.OutputDir, pre.SuggestedFilename)
+	suggestedName := pre.SuggestedFilename
+	if cfg.JobID != "" && cfg.OutputPath != "" {
+		suggestedName = ""
+	}
+	finalPath, err := resolveOutputPath(cfg.OutputPath, cfg.OutputDir, suggestedName)
 	if err != nil {
 		return nil, err
 	}
@@ -258,8 +262,7 @@ func Download(ctx context.Context, cfg Config) (*Result, error) {
 	if dlID == "" {
 		dlID = storage.DownloadID(cfg.URL, finalPath)
 	}
-	tempPath := storage.TempPathFor(finalPath)
-	dbPath := storage.JournalPathFor(finalPath)
+	tempPath, dbPath := storage.StagingPaths(finalPath, cfg.JobID)
 
 	journal, err := storage.OpenJournal(dbPath)
 	if err != nil {
@@ -287,7 +290,8 @@ func Download(ctx context.Context, cfg Config) (*Result, error) {
 		})
 		_ = journal.Close()
 		journalClosed = true
-		if err := storage.AtomicFinalize(tempPath, finalPath); err != nil {
+		finalPath, err = finalizeUnique(tempPath, finalPath)
+		if err != nil {
 			return nil, err
 		}
 		_ = storage.RemoveSidecarFiles(dbPath)
@@ -325,7 +329,6 @@ func Download(ctx context.Context, cfg Config) (*Result, error) {
 	if loadErr == nil &&
 		existing.SupportsRange &&
 		existing.ExpectedSize == targetSize &&
-		existing.State != storage.StateCompleted &&
 		canResumeEntity(existing, pre) {
 		if _, statErr := os.Stat(storage.NormalizeLongPath(tempPath)); statErr == nil {
 			partCheck, openErr := os.OpenFile(storage.NormalizeLongPath(tempPath), os.O_RDWR, 0o644)
@@ -474,7 +477,8 @@ func Download(ctx context.Context, cfg Config) (*Result, error) {
 	_ = journal.Close()
 	journalClosed = true
 
-	if err := storage.AtomicFinalize(tempPath, finalPath); err != nil {
+	finalPath, err = finalizeUnique(tempPath, finalPath)
+	if err != nil {
 		return nil, err
 	}
 	_ = storage.RemoveSidecarFiles(dbPath)
@@ -599,7 +603,9 @@ func (c *coordinator) run(ctx context.Context) error {
 			var unsubscribe func()
 			monitorCh, unsubscribe = sub.Subscribe()
 			defer unsubscribe()
-		} else { monitorCh = c.cfg.Monitor.Events() }
+		} else {
+			monitorCh = c.cfg.Monitor.Events()
+		}
 	}
 
 	dispatchTicker := time.NewTicker(40 * time.Millisecond)
@@ -645,8 +651,9 @@ func (c *coordinator) run(ctx context.Context) error {
 
 		case ev, ok := <-monitorCh:
 			if !ok {
-				monitorCh = nil
-				continue
+				loopCancel()
+				workersWG.Wait()
+				return fmt.Errorf("network monitor subscription closed; pause to avoid stale routing")
 			}
 			c.handleMonitorEvent(loopCtx, ev)
 
@@ -1353,7 +1360,8 @@ func downloadSingleStream(
 	_ = journal.Close()
 	*journalClosed = true
 
-	if err := storage.AtomicFinalize(tempPath, finalPath); err != nil {
+	finalPath, err = finalizeUnique(tempPath, finalPath)
+	if err != nil {
 		return nil, err
 	}
 	_ = storage.RemoveSidecarFiles(dbPath)
@@ -1459,12 +1467,29 @@ func resolveOutputPath(explicitPath, outputDir, suggestedName string) (string, e
 	return filepath.Abs(filepath.Join(dir, suggestedName))
 }
 
+func finalizeUnique(tempPath, finalPath string) (string, error) {
+	ext := filepath.Ext(finalPath)
+	stem := strings.TrimSuffix(finalPath, ext)
+	for n := 0; n < 10000; n++ {
+		candidate := finalPath
+		if n > 0 {
+			candidate = fmt.Sprintf("%s (%d)%s", stem, n, ext)
+		}
+		if err := storage.AtomicFinalize(tempPath, candidate); err == nil {
+			return candidate, nil
+		} else if !errors.Is(err, os.ErrExist) {
+			return "", err
+		}
+	}
+	return "", fmt.Errorf("too many destination collisions: %s", finalPath)
+}
+
 func canResumeEntity(existing storage.DownloadRecord, pre *PreflightInfo) bool {
 	if existing.ETag != "" && pre.ETag != "" {
 		if existing.ETag == pre.ETag {
 			return true
 		}
-		return existing.LastModified != "" && existing.LastModified == pre.LastModified
+		return false
 	}
 	if existing.LastModified != "" && pre.LastModified != "" {
 		return existing.LastModified == pre.LastModified

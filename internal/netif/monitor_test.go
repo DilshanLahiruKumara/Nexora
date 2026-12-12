@@ -110,3 +110,26 @@ func TestWindowsMonitorLifecycle(t *testing.T) {
 		t.Fatalf("Monitor.Close failed: %v", err)
 	}
 }
+
+func TestMonitorBroadcastSubscribers(t *testing.T) {
+	m := NewMonitor(MonitorOptions{}).(*windowsMonitor)
+	a, stopA := m.Subscribe()
+	b, stopB := m.Subscribe()
+	defer stopA()
+	defer stopB()
+	ev := InterfaceEvent{Type: EventRemoved, Interface: Interface{GUID: "test"}}
+	m.emit(ev)
+	for _, ch := range []<-chan InterfaceEvent{a, b} {
+		select {
+		case got := <-ch:
+			if got.Type != ev.Type || got.Interface.GUID != ev.Interface.GUID {
+				t.Fatalf("unexpected event: %+v", got)
+			}
+		default:
+			t.Fatal("subscriber missed event")
+		}
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+}

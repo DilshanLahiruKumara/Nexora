@@ -78,6 +78,31 @@ func JournalPathFor(finalPath string) string {
 	return finalPath + ".nexora.db"
 }
 
+// StagingPaths returns per-job staging names, retaining an existing legacy
+// journal only when it belongs to this job.
+func StagingPaths(finalPath, jobID string) (string, string) {
+	if jobID == "" {
+		return TempPathFor(finalPath), JournalPathFor(finalPath)
+	}
+	sum := sha256.Sum256([]byte(jobID))
+	base := filepath.Join(filepath.Dir(finalPath), ".nexora-"+hex.EncodeToString(sum[:16]))
+	part, db := base+".part", base+".journal"
+	if _, err := os.Stat(NormalizeLongPath(db)); err == nil {
+		return part, db
+	}
+	legacyDB := JournalPathFor(finalPath)
+	if _, err := os.Stat(NormalizeLongPath(legacyDB)); err == nil {
+		if j, err := OpenJournal(legacyDB); err == nil {
+			_, loadErr := j.LoadDownload(jobID)
+			_ = j.Close()
+			if loadErr == nil {
+				return TempPathFor(finalPath), legacyDB
+			}
+		}
+	}
+	return part, db
+}
+
 // OpenJournal opens or creates the SQLite WAL journal at dbPath.
 func OpenJournal(dbPath string) (*Journal, error) {
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {

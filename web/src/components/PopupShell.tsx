@@ -102,6 +102,7 @@ export const PopupShell: React.FC<Props> = ({ initialView, initialId }) => {
       <CompletePopupView
         job={activeJob}
         settings={settings}
+        acknowledgeTransfer={initialView !== 'complete'}
         onSettingsUpdated={setSettings}
       />
     );

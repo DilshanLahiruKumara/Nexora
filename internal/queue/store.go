@@ -188,7 +188,7 @@ func OpenStore(dbPath string) (*Store, error) {
 
 	for _, p := range []string{
 		"PRAGMA journal_mode=WAL;",
-		"PRAGMA synchronous=NORMAL;",
+		"PRAGMA synchronous=FULL;",
 		"PRAGMA busy_timeout=5000;",
 	} {
 		if _, err := db.Exec(p); err != nil {
@@ -264,6 +264,16 @@ CREATE TABLE IF NOT EXISTS settings (
 	key   TEXT PRIMARY KEY,
 	value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS browser_handoffs (
+ request_id TEXT PRIMARY KEY,
+ payload_hash TEXT NOT NULL,
+ response TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS browser_pending (
+ id TEXT PRIMARY KEY,
+ encrypted_data TEXT NOT NULL
+);
 `
 	if _, err := db.Exec(schema); err != nil {
 		_ = db.Close()
@@ -292,6 +302,62 @@ CREATE TABLE IF NOT EXISTS settings (
 		return nil, err
 	}
 	return s, nil
+}
+
+// BeginBrowserHandoff reserves a request ID before any side effect occurs.
+// An empty response on a duplicate means an earlier attempt had an uncertain outcome.
+func (s *Store) BeginBrowserHandoff(id, digest string) (bool, string, error) {
+	res, err := s.db.Exec(`INSERT OR IGNORE INTO browser_handoffs(request_id,payload_hash) VALUES (?,?)`, id, digest)
+	if err != nil {
+		return false, "", err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, "", err
+	}
+	if n == 1 {
+		return false, "", nil
+	}
+	var storedDigest, response string
+	if err := s.db.QueryRow(`SELECT payload_hash,response FROM browser_handoffs WHERE request_id=?`, id).Scan(&storedDigest, &response); err != nil {
+		return false, "", err
+	}
+	if storedDigest != digest {
+		return true, "", fmt.Errorf("request ID reused with different payload")
+	}
+	return true, response, nil
+}
+
+func (s *Store) FinishBrowserHandoff(id, response string) error {
+	_, err := s.db.Exec(`UPDATE browser_handoffs SET response=? WHERE request_id=?`, response, id)
+	return err
+}
+
+func (s *Store) SaveBrowserPending(id, encrypted string) error {
+	_, err := s.db.Exec(`INSERT OR REPLACE INTO browser_pending(id,encrypted_data) VALUES (?,?)`, id, encrypted)
+	return err
+}
+
+func (s *Store) LoadBrowserPending() ([]string, error) {
+	rows, err := s.db.Query(`SELECT encrypted_data FROM browser_pending`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var data string
+		if err := rows.Scan(&data); err != nil {
+			return nil, err
+		}
+		out = append(out, data)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteBrowserPending(id string) error {
+	_, err := s.db.Exec(`DELETE FROM browser_pending WHERE id=?`, id)
+	return err
 }
 
 const excludedSitesMigrationV131Key = "migration_excluded_sites_v131"

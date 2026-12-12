@@ -395,7 +395,7 @@ func WriteNetscapeCookieFile(rawURL, cookieHeader string) (string, error) {
 		b.WriteString(fmt.Sprintf("%s\tFALSE\t/\t%s\t%s\t%s\t%s\n", host, secure, exp, name, val))
 	}
 
-	f, err := os.CreateTemp("", "nexora-cookies-*.txt")
+	f, err := createCookieTemp()
 	if err != nil {
 		return "", err
 	}
