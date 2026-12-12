@@ -20,7 +20,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-var version = "1.3.0"
+var version = "1.3.1"
 
 const (
 	defaultTitle   = "Nexora — Multi-Network Download Manager"

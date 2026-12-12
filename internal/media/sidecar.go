@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -90,37 +91,59 @@ func CheckToolsStatus(ctx context.Context) ToolsStatusReport {
 		{name: "ffprobe", flag: "-version"},
 	}
 
-	statuses := make([]ToolStatus, 0, len(names))
-	hasYtDlp := false
-	hasFFmpeg := false
-
-	for _, item := range names {
-		p, src, ok := ResolveTool(item.name)
-		ts := ToolStatus{
-			Name:      item.name,
-			Available: ok,
-			Path:      p,
-			Source:    src,
-		}
-		if ok {
-			tCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-			out, err := exec.CommandContext(tCtx, p, item.flag).Output()
-			cancel()
-			if err != nil {
-				ts.Error = err.Error()
-			} else {
-				line := strings.TrimSpace(strings.Split(string(out), "\n")[0])
-				ts.Version = line
-			}
-		}
-		if item.name == "yt-dlp" && ok {
-			hasYtDlp = true
-		}
-		if item.name == "ffmpeg" && ok {
-			hasFFmpeg = true
-		}
-		statuses = append(statuses, ts)
+	type probeResult struct {
+		version string
+		err     error
 	}
+
+	statuses := make([]ToolStatus, len(names))
+	var wg sync.WaitGroup
+
+	for i, item := range names {
+		i, item := i, item
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			p, src, ok := ResolveTool(item.name)
+			ts := ToolStatus{
+				Name:      item.name,
+				Available: ok,
+				Path:      p,
+				Source:    src,
+			}
+			if ok {
+				tCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+				ch := make(chan probeResult, 1)
+				go func() {
+					defer cancel()
+					cmd := exec.CommandContext(tCtx, p, item.flag)
+					cmd.WaitDelay = 500 * time.Millisecond
+					out, err := cmd.Output()
+					if err != nil {
+						ch <- probeResult{err: err}
+						return
+					}
+					line := strings.TrimSpace(strings.Split(string(out), "\n")[0])
+					ch <- probeResult{version: line}
+				}()
+				select {
+				case res := <-ch:
+					if res.err != nil {
+						ts.Error = res.err.Error()
+					} else {
+						ts.Version = res.version
+					}
+				case <-tCtx.Done():
+					ts.Error = "version check timed out"
+				}
+			}
+			statuses[i] = ts
+		}()
+	}
+	wg.Wait()
+
+	hasYtDlp := len(statuses) > 0 && statuses[0].Available
+	hasFFmpeg := len(statuses) > 1 && statuses[1].Available
 
 	return ToolsStatusReport{
 		LocalBinDir: LocalBinDir(),
