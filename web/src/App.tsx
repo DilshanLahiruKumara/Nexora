@@ -901,12 +901,12 @@ const DashboardApp: React.FC = () => {
                 ) : compactView ? (
                   /* Dense Compact List View */
                   <div className="rounded-xl border border-slate-200 dark:border-slate-800/80 bg-white/90 dark:bg-[#0B1221]/90 overflow-hidden divide-y divide-slate-200/70 dark:divide-slate-800/70 shadow-sm">
-                    <div className="hidden md:grid grid-cols-[24px_minmax(0,1.7fr)_90px_145px_150px_auto] items-center gap-3 px-3 py-2 text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500 bg-slate-50/80 dark:bg-[#080D18]">
+                    <div className="hidden md:grid grid-cols-[20px_minmax(0,2fr)_75px_130px_minmax(0,1fr)_auto] items-center gap-2 px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500 bg-slate-50/80 dark:bg-[#080D18]">
                       <span />
                       <span>Name &amp; Source</span>
-                      <span>Category</span>
-                      <span>Progress</span>
-                      <span className="text-right">Status / Speed</span>
+                      <span>Size</span>
+                      <span>Status / Progress</span>
+                      <span>Host / Speed</span>
                       <span className="text-right">Actions</span>
                     </div>
 
@@ -927,7 +927,7 @@ const DashboardApp: React.FC = () => {
                           <div
                             onDoubleClick={() => api.popoutJob(job.id)}
                             title="Double-click to open Standalone Mini-Window"
-                            className="grid grid-cols-1 md:grid-cols-[24px_minmax(0,1.7fr)_90px_145px_150px_auto] items-center gap-3 px-3 py-2 hover:bg-slate-100/70 dark:hover:bg-slate-800/35 cursor-pointer transition-colors"
+                            className="grid grid-cols-[20px_minmax(0,1fr)_auto] md:grid-cols-[20px_minmax(0,2fr)_75px_130px_minmax(0,1fr)_auto] items-center gap-2 px-3 min-h-[40px] hover:bg-slate-100/70 dark:hover:bg-slate-800/35 cursor-pointer transition-colors"
                           >
                             <button
                               type="button"
@@ -954,32 +954,17 @@ const DashboardApp: React.FC = () => {
                                 <div className="text-xs font-semibold truncate text-slate-900 dark:text-slate-100">
                                   {job.filename}
                                 </div>
-                                <div
-                                  className="text-[11px] text-slate-500 truncate"
-                                  title={job.error || job.url}
-                                >
-                                  {friendlyErr ? (
-                                    <span className="text-rose-400">{friendlyErr}</span>
-                                  ) : (
-                                    shortHost
-                                  )}
-                                </div>
                               </div>
                             </div>
 
-                            <div>
-                              <span className="inline-block text-[10px] px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 truncate max-w-full">
-                                {job.category}
-                              </span>
-                            </div>
+                            <div className="hidden md:block text-[11px] text-slate-500 tabular-nums">{formatBytes(job.total_size || job.downloaded_bytes)}</div>
 
-                            <div className="space-y-1">
-                              <div className="h-1.5 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                            <div className="hidden md:flex items-center gap-2 min-w-0">
+                              <span className="text-[10px] capitalize truncate">{job.status === 'active' ? `${pct.toFixed(0)}%` : job.status === 'needs_refresh' ? 'Expired' : job.status}</span>
+                              {job.status !== 'completed' && <div className="h-1 flex-1 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
                                 <div
                                   className={`h-full transition-all duration-300 ${
-                                    job.status === 'completed'
-                                      ? 'bg-emerald-500'
-                                      : job.status === 'muxing'
+                                    job.status === 'muxing'
                                       ? 'bg-violet-500'
                                       : job.status === 'needs_refresh'
                                       ? 'bg-amber-500'
@@ -995,31 +980,16 @@ const DashboardApp: React.FC = () => {
                                     }%`,
                                   }}
                                 />
-                              </div>
-                              <div className="flex items-center justify-between text-[10px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                                <span>{pct.toFixed(0)}%</span>
-                                <span>{formatBytes(job.total_size || job.downloaded_bytes)}</span>
-                              </div>
+                              </div>}
                             </div>
 
-                            <div className="text-left md:text-right font-mono tabular-nums">
+                            <div className="hidden md:block min-w-0 truncate text-[11px] text-slate-500 font-mono tabular-nums" title={job.error || job.url}>
                               {job.status === 'active' ? (
                                 <div className="text-[11px] text-cyan-500 dark:text-cyan-300 font-semibold">
                                   {formatSpeed(job.speed_bps)}
                                 </div>
                               ) : (
-                                <span
-                                  className={`inline-block text-[10px] px-2 py-0.5 rounded-full border capitalize ${statusBadge(
-                                    job.status
-                                  )}`}
-                                >
-                                  {job.status === 'needs_refresh' ? 'Expired' : job.status}
-                                </span>
-                              )}
-                              {job.status === 'active' && (
-                                <div className="text-[10px] text-slate-500">
-                                  ETA {formatETA(job.eta_seconds)}
-                                </div>
+                                <span>{friendlyErr || shortHost}</span>
                               )}
                             </div>
 
@@ -1129,7 +1099,7 @@ const DashboardApp: React.FC = () => {
                   </div>
                 ) : (
                   /* Pro-Grade Card View */
-                  <div className="space-y-2.5">
+                  <div className="space-y-1">
                     {filteredJobs.map((job) => {
                       const pct =
                         job.total_size > 0
@@ -1147,10 +1117,10 @@ const DashboardApp: React.FC = () => {
                           key={job.id}
                           onDoubleClick={() => api.popoutJob(job.id)}
                           title="Double-click to open Standalone Mini-Window"
-                          className="rounded-xl border border-slate-200 dark:border-slate-800/80 bg-white/90 dark:bg-[#0B1221]/90 hover:border-slate-300 dark:hover:border-slate-700/90 shadow-sm cursor-pointer p-3.5 transition-colors"
+                          className="rounded-lg border border-slate-200 dark:border-slate-800/80 bg-white/90 dark:bg-[#0B1221]/90 hover:border-slate-300 dark:hover:border-slate-700/90 shadow-sm cursor-pointer px-3 py-1.5 transition-colors"
                         >
-                          <div className="flex flex-wrap items-center justify-between gap-3">
-                            <div className="flex items-center gap-3 min-w-0 flex-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 min-w-0 flex-1">
                               <button
                                 type="button"
                                 onClick={(e) => {
@@ -1166,15 +1136,15 @@ const DashboardApp: React.FC = () => {
                                 )}
                               </button>
 
-                              <FileBadgeIcon filename={job.filename} category={job.category} />
+                              <FileBadgeIcon filename={job.filename} category={job.category} compact />
 
                               <div className="min-w-0 flex-1">
-                                <div className="flex flex-wrap items-center gap-2">
-                                  <span className="font-semibold text-sm truncate text-slate-900 dark:text-slate-100">
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <span className="font-semibold text-sm truncate min-w-0 text-slate-900 dark:text-slate-100">
                                     {job.filename}
                                   </span>
                                   <span
-                                    className={`text-[11px] px-2 py-0.5 rounded-full border ${
+                                    className={`hidden sm:inline shrink-0 text-[10px] px-1.5 rounded-full border ${
                                       job.status === 'needs_refresh' || job.status === 'muxing'
                                         ? ''
                                         : 'capitalize'
@@ -1186,16 +1156,17 @@ const DashboardApp: React.FC = () => {
                                       ? 'Muxing / Converting'
                                       : job.status}
                                   </span>
-                                  <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                                  <span className="hidden lg:inline shrink-0 text-[10px] px-1.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
                                     {job.category}
                                   </span>
-                                  {job.reliability_score > 0 && (
+                                  {job.status !== 'completed' && job.reliability_score > 0 && (
                                     <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-500 dark:text-emerald-400 border border-emerald-500/20">
                                       <ShieldCheck className="w-3 h-3" /> {job.reliability_score}/100
                                     </span>
                                   )}
                                 </div>
-                                <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+                                <div className="flex items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                                  <span className="shrink-0">{formatBytes(job.total_size || job.downloaded_bytes)} &bull;</span>
                                   <span className="truncate" title={job.url}>
                                     {shortHost}
                                   </span>
@@ -1313,13 +1284,11 @@ const DashboardApp: React.FC = () => {
                             </div>
                           </div>
 
-                          <div className="mt-2.5 space-y-1.5">
-                            <div className="h-1.5 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                          {job.status !== 'completed' && <div className="mt-1 space-y-1">
+                            <div className="h-1 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
                               <div
                                 className={`h-full transition-all duration-300 ${
-                                  job.status === 'completed'
-                                    ? 'bg-emerald-500'
-                                    : job.status === 'muxing'
+                                  job.status === 'muxing'
                                     ? 'bg-violet-500'
                                     : job.status === 'needs_refresh'
                                     ? 'bg-amber-500'
@@ -1346,12 +1315,10 @@ const DashboardApp: React.FC = () => {
                                   ? `${formatSpeed(job.speed_bps)} • ETA ${formatETA(job.eta_seconds)} • Steals: ${job.total_steals}`
                                   : job.status === 'muxing'
                                   ? `Muxing / Converting... ${(job.mux_progress ?? 0).toFixed(0)}%`
-                                  : job.sha256
-                                  ? `SHA-256: ${job.sha256.slice(0, 16)}...`
                                   : friendlyErr || job.final_path}
                               </span>
                             </div>
-                          </div>
+                          </div>}
 
                           {expanded && <JobInspector job={job} onUpdated={loadInitial} />}
                         </div>
