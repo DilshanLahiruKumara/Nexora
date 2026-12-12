@@ -3,6 +3,8 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 function Invoke-Checked {
     param(
@@ -13,6 +15,74 @@ function Invoke-Checked {
     & $Action
     if ($LASTEXITCODE -ne 0) {
         throw "Failed: $Description (exit code $LASTEXITCODE)"
+    }
+}
+
+function Assert-PosixZipEntries {
+    param([string]$Path)
+
+    $archive = [System.IO.Compression.ZipFile]::OpenRead($Path)
+    try {
+        foreach ($entry in $archive.Entries) {
+            if ($entry.FullName.Contains('\')) {
+                throw "ZIP entry contains a backslash in ${Path}: $($entry.FullName)"
+            }
+        }
+    } finally {
+        $archive.Dispose()
+    }
+}
+
+function New-ExtensionZip {
+    param(
+        [string]$Root,
+        [string[]]$Includes,
+        [string]$Destination
+    )
+
+    $rootPath = [System.IO.Path]::GetFullPath($Root).TrimEnd([char[]]@('\', '/'))
+    $rootPrefix = $rootPath + [System.IO.Path]::DirectorySeparatorChar
+    $tempPath = Join-Path ([System.IO.Path]::GetDirectoryName($Destination)) ([System.IO.Path]::GetRandomFileName())
+    try {
+        $archive = [System.IO.Compression.ZipFile]::Open($tempPath, [System.IO.Compression.ZipArchiveMode]::Create)
+        try {
+            foreach ($include in $Includes) {
+                $item = Get-Item -LiteralPath (Join-Path $rootPath $include) -Force
+                $files = if ($item.PSIsContainer) {
+                    Get-ChildItem -LiteralPath $item.FullName -Recurse -File -Force
+                } else {
+                    @($item)
+                }
+                foreach ($file in $files) {
+                    $filePath = [System.IO.Path]::GetFullPath($file.FullName)
+                    if (-not $filePath.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        throw "ZIP input is outside its root: $filePath"
+                    }
+                    $entryName = $filePath.Substring($rootPrefix.Length).Replace('\', '/')
+                    [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                        $archive, $filePath, $entryName, [System.IO.Compression.CompressionLevel]::Optimal)
+                }
+            }
+        } finally {
+            $archive.Dispose()
+        }
+
+        Assert-PosixZipEntries $tempPath
+        $backupPath = $null
+        if ([System.IO.File]::Exists($Destination)) {
+            $backupPath = Join-Path ([System.IO.Path]::GetDirectoryName($Destination)) ([System.IO.Path]::GetRandomFileName())
+            [System.IO.File]::Replace($tempPath, $Destination, $backupPath)
+        } else {
+            [System.IO.File]::Move($tempPath, $Destination)
+        }
+        Assert-PosixZipEntries $Destination
+        if ($backupPath -and [System.IO.File]::Exists($backupPath)) {
+            [System.IO.File]::Delete($backupPath)
+        }
+    } finally {
+        if ([System.IO.File]::Exists($tempPath)) {
+            [System.IO.File]::Delete($tempPath)
+        }
     }
 }
 
@@ -88,10 +158,13 @@ try {
     foreach ($browser in @("chrome", "edge", "firefox")) {
         $srcDir = Join-Path $extRoot "dist\$browser"
         $zipOut = Join-Path $releaseDir "nexora-extension-$browser-v$Version.zip"
-        if (Test-Path $zipOut) { Remove-Item -Force $zipOut }
         Write-Host "==> Package extension zip: $zipOut" -ForegroundColor Cyan
-        Compress-Archive -Path (Join-Path $srcDir "*") -DestinationPath $zipOut -CompressionLevel Optimal
+        New-ExtensionZip -Root $srcDir -Includes @("background.js", "content.js", "popup.js", "popup.html", "popup.css", "manifest.json", "icons") -Destination $zipOut
     }
+
+    $sourceZip = Join-Path $releaseDir "nexora-extension-source-v$Version.zip"
+    Write-Host "==> Package extension source zip: $sourceZip" -ForegroundColor Cyan
+    New-ExtensionZip -Root $extRoot -Includes @("package.json", "package-lock.json", "tsconfig.json", "build.mjs", "src", "manifests", "icons") -Destination $sourceZip
 
     # 4. Build stripped, reproducible, zero-CGO Windows binaries (NEVER use UPX)
     $cliOut = Join-Path $binDir "nexora.exe"
