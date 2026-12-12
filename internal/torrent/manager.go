@@ -129,6 +129,7 @@ type Manager struct {
 	ulLimiter  *rate.Limiter
 	entries    map[string]*managedEntry
 	monSubCh   <-chan netif.InterfaceEvent
+	monUnsubscribe func()
 	ctx        context.Context
 	cancel     context.CancelFunc
 	wg         sync.WaitGroup
@@ -180,7 +181,9 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 	}
 
 	if opts.Monitor != nil {
-		m.monSubCh = opts.Monitor.Events()
+		if sub, ok := opts.Monitor.(netif.Subscriber); ok {
+			m.monSubCh, m.monUnsubscribe = sub.Subscribe()
+		} else { m.monSubCh = opts.Monitor.Events() }
 	}
 
 	m.wg.Add(1)
@@ -192,6 +195,7 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 func (m *Manager) Close() error {
 	m.cancel()
 	m.wg.Wait()
+	if m.monUnsubscribe != nil { m.monUnsubscribe() }
 
 	m.mu.Lock()
 	cl := m.client

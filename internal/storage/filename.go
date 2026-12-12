@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"unicode/utf16"
 )
 
 var windowsReservedNames = map[string]struct{}{
@@ -21,7 +22,7 @@ var (
 )
 
 // ExtractFilenameFromContentDisposition extracts a filename from HTTP
-// Content-Disposition headers, supporting RFC 5987 filename*=UTF-8''... and
+// Content-Disposition headers, supporting RFC 5987 filename*=UTF-8”... and
 // quoted/unquoted filename= parameters.
 func ExtractFilenameFromContentDisposition(cd string) string {
 	cd = strings.TrimSpace(cd)
@@ -205,6 +206,32 @@ func SanitizeFilename(name string) string {
 	stem := strings.TrimSuffix(cleaned, ext)
 	if _, reserved := windowsReservedNames[strings.ToUpper(stem)]; reserved {
 		cleaned = "_" + cleaned
+	}
+	const maxUnits = 220
+	if len(utf16.Encode([]rune(cleaned))) > maxUnits {
+		ext = filepath.Ext(cleaned)
+		// Bound pathological extensions too, keeping room for at least one stem rune.
+		if len(utf16.Encode([]rune(ext))) > 80 {
+			ext = ""
+		}
+		stem = strings.TrimSuffix(cleaned, filepath.Ext(cleaned))
+		if ext == "" {
+			stem = cleaned
+		}
+		limit := maxUnits - len(utf16.Encode([]rune(ext)))
+		var out strings.Builder
+		for _, r := range stem {
+			n := 1
+			if r > 0xffff {
+				n = 2
+			}
+			if limit < n {
+				break
+			}
+			out.WriteRune(r)
+			limit -= n
+		}
+		cleaned = strings.TrimRight(out.String(), ". ") + ext
 	}
 	return cleaned
 }

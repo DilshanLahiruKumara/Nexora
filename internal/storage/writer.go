@@ -71,10 +71,20 @@ type BlockWrite struct {
 	Data       []byte
 	IfaceID    string
 	Release    func()
+	ack        chan error
 }
 
 type flushReq struct {
 	done chan error
+}
+
+// WriteBlockAndWait waits for a durable checkpoint once the write is accepted.
+func (w *CoalescingWriter) WriteBlockAndWait(ctx context.Context, req BlockWrite) error {
+	req.ack = make(chan error, 1)
+	if err := w.WriteBlock(ctx, req); err != nil {
+		return err
+	}
+	return <-req.ack
 }
 
 // CoalescingWriter owns the open .nexora.part file and serializes all writes,
@@ -293,6 +303,22 @@ func (w *CoalescingWriter) loop() {
 		}
 		return nil
 	}
+	processWrite := func(req BlockWrite) {
+		if w.Err() != nil {
+			if req.Release != nil {
+				req.Release()
+			}
+		} else if err := handleWrite(req); err != nil {
+			w.setErr(err)
+		} else if req.ack != nil {
+			if err := checkpoint(); err != nil {
+				w.setErr(err)
+			}
+		}
+		if req.ack != nil {
+			req.ack <- w.Err()
+		}
+	}
 
 	for {
 		select {
@@ -304,15 +330,7 @@ func (w *CoalescingWriter) loop() {
 				}
 				return
 			}
-			if w.Err() != nil {
-				if req.Release != nil {
-					req.Release()
-				}
-				continue
-			}
-			if err := handleWrite(req); err != nil {
-				w.setErr(err)
-			}
+			processWrite(req)
 
 		case fReq := <-w.flushCh:
 			// Drain all currently queued writes first so Flush guarantees visibility.
@@ -327,15 +345,7 @@ func (w *CoalescingWriter) loop() {
 						fReq.done <- w.Err()
 						return
 					}
-					if w.Err() != nil {
-						if req.Release != nil {
-							req.Release()
-						}
-						continue
-					}
-					if err := handleWrite(req); err != nil {
-						w.setErr(err)
-					}
+					processWrite(req)
 				default:
 					drainLoop = false
 				}

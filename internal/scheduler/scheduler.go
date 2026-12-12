@@ -159,11 +159,11 @@ type Scheduler struct {
 	completedBytes  int64
 	frontierBlock   int64
 
-	ifaces   map[string]*ifaceState
-	leases   map[uint64]*Lease
-	nextID   uint64
-	nextGen  uint64
-	steals   int64
+	ifaces  map[string]*ifaceState
+	leases  map[uint64]*Lease
+	nextID  uint64
+	nextGen uint64
+	steals  int64
 }
 
 // New creates a Scheduler from cfg.
@@ -414,11 +414,11 @@ func (s *Scheduler) tryStealOrDuplicateLocked(thiefID string, thief *ifaceState)
 	now := s.nowFunc()
 
 	type candidate struct {
-		lease          *Lease
-		etaSec         float64
-		firstUnfin     int64
-		unfinishedCnt  int64
-		victimIface    *ifaceState
+		lease         *Lease
+		etaSec        float64
+		firstUnfin    int64
+		unfinishedCnt int64
+		victimIface   *ifaceState
 	}
 
 	var best *candidate
@@ -626,6 +626,23 @@ func (s *Scheduler) RecordProgress(leaseID, generation uint64, bytesDelta int64,
 func (s *Scheduler) CompleteBlock(leaseID, generation uint64, blockIdx int64, bytesWritten int64) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.completeBlockLocked(leaseID, generation, blockIdx, bytesWritten)
+}
+
+// WriteAndComplete holds the lease fence until the durable write finishes.
+func (s *Scheduler) WriteAndComplete(leaseID, generation uint64, blockIdx, bytesWritten int64, write func() error) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.validateLeaseWriteLocked(leaseID, generation, blockIdx) || bytesWritten != s.blockLength(blockIdx) {
+		return false, nil
+	}
+	if err := write(); err != nil {
+		return false, err
+	}
+	return s.completeBlockLocked(leaseID, generation, blockIdx, bytesWritten), nil
+}
+
+func (s *Scheduler) completeBlockLocked(leaseID, generation uint64, blockIdx int64, bytesWritten int64) bool {
 
 	if !s.validateLeaseWriteLocked(leaseID, generation, blockIdx) {
 		return false

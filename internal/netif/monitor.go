@@ -70,6 +70,11 @@ type Monitor interface {
 	Close() error
 }
 
+// Subscriber provides a dedicated stream of interface events.
+type Subscriber interface {
+	Subscribe() (<-chan InterfaceEvent, func())
+}
+
 const (
 	degradedThreshold  = 2
 	downThreshold      = 5

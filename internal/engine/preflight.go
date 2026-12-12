@@ -282,9 +282,6 @@ func VerifyEntityMatch(expectedSize int64, expectedETag, expectedLastMod string,
 	if IsStrongETag(expectedETag) && respETag != "" && respETag != expectedETag {
 		// Multi-ISP CDN edges sometimes emit edge-specific strong ETags for the
 		// exact same object; tolerate only if Last-Modified & total size match.
-		if expectedLastMod != "" && respLastMod == expectedLastMod && expectedSize > 0 && rangeTotal == expectedSize {
-			return nil
-		}
 		return fmt.Errorf("%w: ETag %q != %q", ErrEntityMismatch, respETag, expectedETag)
 	}
 

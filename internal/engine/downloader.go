@@ -48,24 +48,24 @@ type Config struct {
 	URL                  string
 	Headers              map[string]string
 	OutputPath           string
-	OutputDir          string
+	OutputDir            string
 	Interfaces           []InterfaceSpec
 	GlobalLimitBps       int64
 	ExternalGlobalBucket *scheduler.TokenBucket // optional shared bucket (e.g. Polite Mode)
 	JobBucket            *scheduler.TokenBucket // optional per-job live speed cap
 	Budget               scheduler.BoostBudgetPolicy
 	MaxConnsPerIface     int
-	SlidingWindowBytes int64
-	MaxBytes           int64 // optional cap on scheduled prefix [0..MaxBytes) for ranged benchmarks
-	CheckpointBytes    int64 // optional override for CoalescingWriter checkpoint threshold
-	StallDuration      time.Duration
-	WriteHook          func(offset int64, data []byte) error
-	ComputeSHA256      bool
-	UseChromeTLS       bool
-	Routing            dialer.RoutingConfig
-	ClientFactory      ClientFactory
-	Monitor            netif.Monitor
-	OnProgress         func(ProgressSnapshot)
+	SlidingWindowBytes   int64
+	MaxBytes             int64 // optional cap on scheduled prefix [0..MaxBytes) for ranged benchmarks
+	CheckpointBytes      int64 // optional override for CoalescingWriter checkpoint threshold
+	StallDuration        time.Duration
+	WriteHook            func(offset int64, data []byte) error
+	ComputeSHA256        bool
+	UseChromeTLS         bool
+	Routing              dialer.RoutingConfig
+	ClientFactory        ClientFactory
+	Monitor              netif.Monitor
+	OnProgress           func(ProgressSnapshot)
 }
 
 // InterfaceProgress captures live per-interface progress for CLI/UI display.
@@ -595,7 +595,11 @@ func (c *coordinator) run(ctx context.Context) error {
 	var workersWG sync.WaitGroup
 	var monitorCh <-chan netif.InterfaceEvent
 	if c.cfg.Monitor != nil {
-		monitorCh = c.cfg.Monitor.Events()
+		if sub, ok := c.cfg.Monitor.(netif.Subscriber); ok {
+			var unsubscribe func()
+			monitorCh, unsubscribe = sub.Subscribe()
+			defer unsubscribe()
+		} else { monitorCh = c.cfg.Monitor.Events() }
 	}
 
 	dispatchTicker := time.NewTicker(40 * time.Millisecond)
@@ -982,8 +986,8 @@ func (c *coordinator) runLeaseWorker(ctx context.Context, rt *ifaceRuntime, leas
 			continue
 		}
 
-		crStart, _, crTotal, crErr := ParseContentRange(resp.Header.Get("Content-Range"))
-		if crErr != nil || crStart != startOff {
+		crStart, crEnd, crTotal, crErr := ParseContentRange(resp.Header.Get("Content-Range"))
+		if crErr != nil || crStart != startOff || crEnd != endOff || (resp.ContentLength >= 0 && resp.ContentLength != endOff-startOff+1) {
 			_ = resp.Body.Close()
 			rt.aimd.OnTimeout(time.Now())
 			continue
@@ -1101,20 +1105,22 @@ func (c *coordinator) consumeBlocksFromStream(
 			}
 		}
 
-		if !c.sched.CompleteBlock(lease.ID, lease.Generation, bIdx, int64(bLen)) {
-			// Lease was stolen or completed first by another duplicate worker.
+		completed, writeErr := c.sched.WriteAndComplete(lease.ID, lease.Generation, bIdx, int64(bLen), func() error {
+			return c.writer.WriteBlockAndWait(ctx, storage.BlockWrite{
+				BlockIndex: bIdx,
+				Offset:     bStart,
+				Data:       target,
+				IfaceID:    rt.id,
+				Release:    func() { c.pool.Put(buf) },
+			})
+		})
+		if writeErr != nil {
+			c.setFatal(writeErr)
+			return writeErr
+		}
+		if !completed {
 			c.pool.Put(buf)
 			return nil
-		}
-
-		if err := c.writer.WriteBlock(ctx, storage.BlockWrite{
-			BlockIndex: bIdx,
-			Offset:     bStart,
-			Data:       target,
-			IfaceID:    rt.id,
-			Release:    func() { c.pool.Put(buf) },
-		}); err != nil {
-			return err
 		}
 
 		*curBlock++
@@ -1248,8 +1254,11 @@ func downloadSingleStream(
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("single-stream GET returned HTTP %d", resp.StatusCode)
+	}
+	if err := VerifyEntityMatch(pre.TotalSize, pre.ETag, pre.LastModified, resp, resp.ContentLength); err != nil {
+		return nil, err
 	}
 
 	outFile, err := os.Create(storage.NormalizeLongPath(tempPath))
@@ -1329,6 +1338,9 @@ func downloadSingleStream(
 		}
 	}
 
+	if pre.TotalSize >= 0 && written != pre.TotalSize {
+		return nil, fmt.Errorf("single-stream size mismatch: received %d bytes, expected %d", written, pre.TotalSize)
+	}
 	if err := outFile.Sync(); err != nil {
 		return nil, fmt.Errorf("sync single-stream file: %w", err)
 	}
