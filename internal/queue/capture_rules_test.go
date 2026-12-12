@@ -168,3 +168,104 @@ func TestListJobsDeterministicOrdering(t *testing.T) {
 		}
 	}
 }
+
+func TestBrowserExtensionAndCDNExclusions(t *testing.T) {
+	patterns := DefaultExcludedSites()
+	cdnCases := []struct {
+		url  string
+		want bool
+	}{
+		{"https://msedgeextensions.sf.tlu.dl.delivery.mp.microsoft.com/filestreamingservice/files/odpeamgoacnacdcoejdfdecohgjpmafm_19327.crx", true},
+		{"https://edge.msedge.net/updates/extension.crx", true},
+		{"https://clients2.google.com/service/update2/crx", true},
+		{"https://clients2.googleusercontent.com/crx/blobs/abc/ext.crx", true},
+		{"https://update.googleapis.com/service/update2", true},
+		{"https://r1---sn-abcd.gvt1.com/edgedl/chrome/extension.crx", true},
+		{"https://addons.mozilla.org/firefox/downloads/file/1234/addon.xpi", true},
+		{"https://files.addons.mozilla.net/user-media/addons/123.xpi", true},
+		{"https://github.com/DilshanLahiruKumara/Nexora/releases/download/v1.3.0/nexora.zip", false},
+	}
+	for _, tc := range cdnCases {
+		if got := MatchesExcludedSite(tc.url, patterns); got != tc.want {
+			t.Errorf("MatchesExcludedSite(%q) = %v, want %v", tc.url, got, tc.want)
+		}
+	}
+
+	artifactCases := []struct {
+		url      string
+		filename string
+		want     bool
+	}{
+		{"https://example.com/ext.crx?v=1", "", true},
+		{"https://example.com/download", "addon.xpi", true},
+		{"https://example.com/file.crdownload", "", true},
+		{"https://example.com/file.PART", "", true},
+		{"https://example.com/blob", "temp.tmp", true},
+		{"https://example.com/release/nexora.zip?token=123", "nexora.zip", false},
+		{"https://example.com/video.mp4", "video.mp4", false},
+		{"https://example.com/setup.exe", "setup.exe", false},
+	}
+	for _, tc := range artifactCases {
+		if got := IsInternalBrowserArtifact(tc.url, tc.filename); got != tc.want {
+			t.Errorf("IsInternalBrowserArtifact(%q, %q) = %v, want %v", tc.url, tc.filename, got, tc.want)
+		}
+	}
+}
+
+func TestExcludedSitesMigrationV131(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "nexora.db")
+
+	st, err := OpenStore(dbPath)
+	if err != nil {
+		t.Fatalf("initial OpenStore: %v", err)
+	}
+	// Simulate pre-v1.3.1 database without the v1.3.1 migration marker and with old excluded_sites + custom site.
+	if _, err := st.db.Exec(`DELETE FROM settings WHERE key = ?;`, excludedSitesMigrationV131Key); err != nil {
+		t.Fatalf("delete migration marker: %v", err)
+	}
+	if _, err := st.db.Exec(`INSERT OR REPLACE INTO settings (key, value) VALUES ('global', '{"download_dir":"C:\\Downloads","excluded_sites":["*.update.microsoft.com","custom.local.example"]}');`); err != nil {
+		t.Fatalf("seed pre-v1.3.1 settings: %v", err)
+	}
+	_ = st.Close()
+
+	// Reopen store: one-time migration must merge new CDNs while preserving custom.local.example.
+	st2, err := OpenStore(dbPath)
+	if err != nil {
+		t.Fatalf("migrated OpenStore: %v", err)
+	}
+	loaded, err := st2.LoadSettings(dir)
+	if err != nil {
+		t.Fatalf("LoadSettings after migration: %v", err)
+	}
+	if !slices.Contains(loaded.ExcludedSites, "custom.local.example") {
+		t.Fatalf("migration lost user custom exclusion: %v", loaded.ExcludedSites)
+	}
+	for _, wantSite := range DefaultExcludedSites() {
+		if !slices.Contains(loaded.ExcludedSites, wantSite) {
+			t.Fatalf("migration missing default exclusion %q: %v", wantSite, loaded.ExcludedSites)
+		}
+	}
+
+	// Remove one site explicitly and save; reopening Store must NOT re-add it (one-time migration).
+	loaded.ExcludedSites = slices.DeleteFunc(loaded.ExcludedSites, func(s string) bool {
+		return s == "addons.mozilla.org"
+	})
+	if err := st2.SaveSettings(loaded); err != nil {
+		t.Fatalf("SaveSettings: %v", err)
+	}
+	_ = st2.Close()
+
+	st3, err := OpenStore(dbPath)
+	if err != nil {
+		t.Fatalf("third OpenStore: %v", err)
+	}
+	defer st3.Close()
+	reloaded, err := st3.LoadSettings(dir)
+	if err != nil {
+		t.Fatalf("LoadSettings third open: %v", err)
+	}
+	if slices.Contains(reloaded.ExcludedSites, "addons.mozilla.org") {
+		t.Fatalf("one-time migration re-added user-removed site: %v", reloaded.ExcludedSites)
+	}
+}

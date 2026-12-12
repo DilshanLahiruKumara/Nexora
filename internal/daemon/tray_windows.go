@@ -12,9 +12,11 @@ import (
 )
 
 const (
-	wmNull        = 0x0000
-	wmClose       = 0x0010
-	wmDestroy     = 0x0002
+	wmNull            = 0x0000
+	wmClose           = 0x0010
+	wmQueryEndSession = 0x0011
+	wmEndSession      = 0x0016
+	wmDestroy         = 0x0002
 	wmCommand     = 0x0111
 	wmAppTray     = 0x8000 + 1
 	wmLButtonDbl  = 0x0203
@@ -245,6 +247,21 @@ func initTrayWndProc() {
 					tc.dispatchCommand(hwnd, id)
 				}
 				return 0
+			case wmQueryEndSession:
+				return 1
+			case wmEndSession:
+				if wParam != 0 {
+					trayRegistryMu.Lock()
+					tc := trayRegistry[hwnd]
+					trayRegistryMu.Unlock()
+					if tc != nil {
+						tc.RemoveIconOnly()
+						if tc.cb.OnQuit != nil {
+							go tc.cb.OnQuit()
+						}
+					}
+				}
+				return 0
 			case wmClose:
 				trayRegistryMu.Lock()
 				tc := trayRegistry[hwnd]
@@ -369,6 +386,8 @@ func (t *TrayController) run(ready chan struct{}) {
 	t.iconMu.Lock()
 	t.nid = nid
 	t.iconMu.Unlock()
+	// Defensively delete any leftover stale tray icon for this HWND/ID before adding.
+	_, _, _ = procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
 	_, _, _ = procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))
 	close(ready)
 

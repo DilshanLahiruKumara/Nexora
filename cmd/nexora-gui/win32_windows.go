@@ -27,6 +27,7 @@ const (
 	hwndNoTopMost               = ^uintptr(1)
 	monitorDefaultToNearest     = 0x00000002
 	createNoWindow              = 0x08000000
+	nexoraPopupProp             = "NexoraPopupWindow_v1"
 )
 
 type winRect struct {
@@ -56,6 +57,7 @@ var (
 	procSetPropW            = user32DLL.NewProc("SetPropW")
 	procGetPropW            = user32DLL.NewProc("GetPropW")
 	procEnumWindows         = user32DLL.NewProc("EnumWindows")
+	procIsWindowVisible     = user32DLL.NewProc("IsWindowVisible")
 	procGetWindowRect       = user32DLL.NewProc("GetWindowRect")
 	procGetClientRect       = user32DLL.NewProc("GetClientRect")
 	procGetDpiForWindow     = user32DLL.NewProc("GetDpiForWindow")
@@ -225,9 +227,70 @@ func activeMonitorWorkArea(fallbackHwnd uintptr) (winRect, bool) {
 	return winRect{}, false
 }
 
+func countVisibleNexoraPopups(excludeHwnd uintptr) int {
+	ptr, err := windows.UTF16PtrFromString(nexoraPopupProp)
+	if err != nil {
+		return 0
+	}
+	count := 0
+	cb := windows.NewCallback(func(hwnd, _ uintptr) uintptr {
+		if hwnd == 0 || hwnd == excludeHwnd {
+			return 1
+		}
+		if vis, _, _ := procIsWindowVisible.Call(hwnd); vis == 0 {
+			return 1
+		}
+		val, _, _ := procGetPropW.Call(hwnd, uintptr(unsafe.Pointer(ptr)))
+		if val == 1 {
+			count++
+		}
+		return 1
+	})
+	_, _, _ = procEnumWindows.Call(cb, 0)
+	return count
+}
+
+func computeCascadedOrigin(work winRect, physW, physH int32, dpi, visiblePopups int) (int32, int32) {
+	if dpi <= 0 {
+		dpi = 96
+	}
+	workW := work.Right - work.Left
+	workH := work.Bottom - work.Top
+	if physW > workW {
+		physW = workW
+	}
+	if physH > workH {
+		physH = workH
+	}
+
+	x := work.Left + (workW-physW)/2
+	y := work.Top + (workH-physH)/2
+
+	if visiblePopups > 0 {
+		step := int32((32*dpi + 48) / 96)
+		offset := int32(visiblePopups%5) * step
+		x += offset
+		y += offset
+	}
+
+	if x+physW > work.Right {
+		x = work.Right - physW
+	}
+	if y+physH > work.Bottom {
+		y = work.Bottom - physH
+	}
+	if x < work.Left {
+		x = work.Left
+	}
+	if y < work.Top {
+		y = work.Top
+	}
+	return x, y
+}
+
 // positionAndSizeOnActiveMonitor sizes hwnd in DPI-scaled logical CSS pixels
-// and centers it cleanly on the monitor under the cursor / foreground browser.
-func positionAndSizeOnActiveMonitor(hwnd uintptr, widthDIP, heightDIP int) {
+// and centers/cascades it cleanly on the monitor under the cursor / foreground browser.
+func positionAndSizeOnActiveMonitor(hwnd uintptr, widthDIP, heightDIP int, isPopup bool) {
 	if hwnd == 0 || widthDIP <= 0 || heightDIP <= 0 {
 		return
 	}
@@ -247,14 +310,12 @@ func positionAndSizeOnActiveMonitor(hwnd uintptr, widthDIP, heightDIP int) {
 	if physH > workH {
 		physH = workH
 	}
-	x := work.Left + (workW-physW)/2
-	y := work.Top + (workH-physH)/2
-	if x < work.Left {
-		x = work.Left
+
+	visiblePopups := 0
+	if isPopup {
+		visiblePopups = countVisibleNexoraPopups(hwnd)
 	}
-	if y < work.Top {
-		y = work.Top
-	}
+	x, y := computeCascadedOrigin(work, physW, physH, getWindowDPI(hwnd), visiblePopups)
 
 	_, _, _ = procSetWindowPos.Call(hwnd, 0, uintptr(x), uintptr(y), uintptr(physW), uintptr(physH), swpNoZOrder|swpShowWindow)
 }

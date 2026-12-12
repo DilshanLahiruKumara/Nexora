@@ -47,6 +47,17 @@ func runDaemon(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
+	releaseLock, alreadyRunning, lockErr := acquireDaemonSingleInstance()
+	if alreadyRunning {
+		fmt.Fprintln(stdout, "Nexora daemon is already running.")
+		return 0
+	}
+	if lockErr != nil {
+		fmt.Fprintf(stderr, "warning: could not acquire single-instance mutex: %v\n", lockErr)
+	} else if releaseLock != nil {
+		defer releaseLock()
+	}
+
 	store, err := queue.OpenStore(filepath.Join(dataDir, "nexora.db"))
 	if err != nil {
 		fmt.Fprintf(stderr, "error opening queue store: %v\n", err)

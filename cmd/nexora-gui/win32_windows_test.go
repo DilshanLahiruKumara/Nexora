@@ -1,0 +1,39 @@
+//go:build windows
+
+package main
+
+import "testing"
+
+func TestComputeCascadedOrigin(t *testing.T) {
+	work96 := winRect{Left: 0, Top: 0, Right: 1920, Bottom: 1040}
+	w, h := int32(580), int32(430)
+
+	x0, y0 := computeCascadedOrigin(work96, w, h, 96, 0)
+	if x0 != 670 || y0 != 305 {
+		t.Fatalf("visible=0 origin = (%d,%d), want (670,305)", x0, y0)
+	}
+
+	x1, y1 := computeCascadedOrigin(work96, w, h, 96, 1)
+	if x1 != x0+32 || y1 != y0+32 {
+		t.Fatalf("visible=1 96dpi origin = (%d,%d), want (%d,%d)", x1, y1, x0+32, y0+32)
+	}
+
+	x2, y2 := computeCascadedOrigin(work96, w, h, 96, 2)
+	if x2 != x0+64 || y2 != y0+64 {
+		t.Fatalf("visible=2 96dpi origin = (%d,%d), want (%d,%d)", x2, y2, x0+64, y0+64)
+	}
+
+	// Modulo 5 wrap check: visiblePopups=5 starts back at base center cleanly.
+	x5, y5 := computeCascadedOrigin(work96, w, h, 96, 5)
+	if x5 != x0 || y5 != y0 {
+		t.Fatalf("visible=5 modulo wrap = (%d,%d), want (%d,%d)", x5, y5, x0, y0)
+	}
+
+	// 150% DPI scaling: step = 48px, and verify strict clamping inside tight work area.
+	tightWork := winRect{Left: 100, Top: 50, Right: 1100, Bottom: 750}
+	physW150, physH150 := int32(870), int32(645)
+	cx, cy := computeCascadedOrigin(tightWork, physW150, physH150, 144, 3)
+	if cx < tightWork.Left || cy < tightWork.Top || cx+physW150 > tightWork.Right || cy+physH150 > tightWork.Bottom {
+		t.Fatalf("clamping failed at 144 DPI: (%d,%d) with size (%d,%d) outside %+v", cx, cy, physW150, physH150, tightWork)
+	}
+}

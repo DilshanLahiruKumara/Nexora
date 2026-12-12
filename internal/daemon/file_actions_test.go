@@ -227,3 +227,156 @@ func TestCaptureRulesAndPopupLifecycleAndFileActionValidation(t *testing.T) {
 		t.Fatalf("expected 404 for nonexistent job open-file, got %d", rNotFound.StatusCode)
 	}
 }
+
+func TestIPCRejectsInternalExtensionsAndSystemCDNs(t *testing.T) {
+	dir := t.TempDir()
+	store, err := queue.OpenStore(filepath.Join(dir, "queue.db"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer store.Close()
+
+	mgr, err := queue.NewManager(queue.ManagerOptions{
+		Store:       store,
+		FallbackDir: filepath.Join(dir, "downloads"),
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	var popupCalls int
+	srv, err := NewServer(Config{
+		Port:        0,
+		DataDir:     filepath.Join(dir, "data"),
+		Manager:     mgr,
+		DisablePipe: true,
+		LaunchPopup: func(_, _, _ string) error {
+			popupCalls++
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	srv.Start()
+	defer srv.Close()
+
+	cases := []ipc.AddDownloadPayload{
+		{
+			URL:      "https://msedgeextensions.sf.tlu.dl.delivery.mp.microsoft.com/filestreamingservice/files/odpeamgoacnacdcoejdfdecohgjpmafm_19327.crx",
+			Filename: "odpeamgoacnacdcoejdfdecohgjpmafm_19327.crx",
+		},
+		{
+			URL:      "https://example.com/updates/pkg.crx?v=2",
+			Filename: "pkg.crx",
+		},
+		{
+			URL:      "https://addons.mozilla.org/firefox/downloads/file/999/ext.xpi",
+			Filename: "ext.xpi",
+		},
+	}
+
+	for i, tc := range cases {
+		resp := srv.handlePipeMessage(context.Background(), ipc.Message{
+			Version:   ipc.ProtocolVersion,
+			RequestID: string(rune('a' + i)),
+			Type:      ipc.MsgAddDownload,
+			Payload:   ipc.MarshalPayload(tc),
+		})
+		if resp.OK {
+			t.Fatalf("case %d: expected rejection of %s, got OK", i, tc.URL)
+		}
+	}
+	time.Sleep(50 * time.Millisecond)
+	if popupCalls != 0 {
+		t.Fatalf("expected 0 popups for internal browser/CDN downloads, got %d", popupCalls)
+	}
+}
+
+func TestPopupStormAndDedupGuards(t *testing.T) {
+	dir := t.TempDir()
+	store, err := queue.OpenStore(filepath.Join(dir, "queue.db"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer store.Close()
+
+	mgr, err := queue.NewManager(queue.ManagerOptions{
+		Store:       store,
+		FallbackDir: filepath.Join(dir, "downloads"),
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	var mu sync.Mutex
+	var launched []string
+	srv, err := NewServer(Config{
+		Port:        0,
+		DataDir:     filepath.Join(dir, "data"),
+		Manager:     mgr,
+		DisablePipe: true,
+		LaunchPopup: func(mode, targetID, _ string) error {
+			mu.Lock()
+			launched = append(launched, mode+":"+targetID)
+			mu.Unlock()
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	srv.Start()
+	defer srv.Close()
+
+	waitLen := func(want int) {
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			mu.Lock()
+			n := len(launched)
+			mu.Unlock()
+			if n >= want {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+
+	// 1. Background / startup-recovered job (NOT in sessionInitiatedJobs) MUST NOT spawn complete popup.
+	srv.handleJobCompletedNotification(queue.Job{ID: "recovered-job-1"})
+	time.Sleep(50 * time.Millisecond)
+	mu.Lock()
+	if len(launched) != 0 {
+		mu.Unlock()
+		t.Fatalf("expected 0 popups for non-session job, got %v", launched)
+	}
+	mu.Unlock()
+
+	// 2. Session-initiated job shows complete popup AT MOST ONCE.
+	srv.markJobSessionInitiated("session-job-1")
+	srv.handleJobCompletedNotification(queue.Job{ID: "session-job-1"})
+	srv.handleJobCompletedNotification(queue.Job{ID: "session-job-1"})
+	waitLen(1)
+	time.Sleep(50 * time.Millisecond)
+	mu.Lock()
+	if len(launched) != 1 || launched[0] != "complete:session-job-1" {
+		mu.Unlock()
+		t.Fatalf("expected exactly 1 complete popup for session-job-1, got %v", launched)
+	}
+	launched = nil
+	mu.Unlock()
+
+	// 3. Session-initiated job with active transfer heartbeat MUST NOT spawn a separate complete popup.
+	srv.markJobSessionInitiated("session-job-2")
+	srv.recordTransferHeartbeat("session-job-2")
+	srv.handleJobCompletedNotification(queue.Job{ID: "session-job-2"})
+	time.Sleep(50 * time.Millisecond)
+	mu.Lock()
+	if len(launched) != 0 {
+		mu.Unlock()
+		t.Fatalf("expected 0 separate complete popups while transfer popup active, got %v", launched)
+	}
+	mu.Unlock()
+}

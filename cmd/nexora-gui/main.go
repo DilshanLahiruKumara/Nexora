@@ -188,9 +188,13 @@ func run() int {
 	hwnd := uintptr(w.Window())
 	var pinnedTopMost atomic.Bool
 	setWindowPropKey(hwnd, spec.mutexName)
+	isPopup := spec.view != ""
+	if isPopup {
+		setWindowPropKey(hwnd, nexoraPopupProp)
+	}
 	applyDarkTheme(hwnd)
 	applyWindowIcon(hwnd)
-	positionAndSizeOnActiveMonitor(hwnd, spec.width, spec.height)
+	positionAndSizeOnActiveMonitor(hwnd, spec.width, spec.height, isPopup)
 	forceForegroundWindow(hwnd, false)
 
 	_ = w.Bind("nexoraSetTitle", func(title string) {

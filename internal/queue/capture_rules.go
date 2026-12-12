@@ -23,7 +23,50 @@ func DefaultExcludedSites() []string {
 		"*.update.microsoft.com",
 		"*.windowsupdate.com",
 		"download.windowsupdate.com",
+		"*.delivery.mp.microsoft.com",
+		"*.msedge.net",
+		"clients2.google.com",
+		"clients2.googleusercontent.com",
+		"update.googleapis.com",
+		"*.gvt1.com",
+		"addons.mozilla.org",
+		"*.addons.mozilla.net",
 	}
+}
+
+// MergeDefaultExcludedSites merges DefaultExcludedSites into an existing user exclusion slice cleanly.
+func MergeDefaultExcludedSites(existing []string) []string {
+	combined := make([]string, 0, len(existing)+12)
+	combined = append(combined, existing...)
+	combined = append(combined, DefaultExcludedSites()...)
+	return NormalizeExcludedSites(combined)
+}
+
+// IsInternalBrowserArtifact checks if rawURL or filename ends in a browser extension package
+// or browser partial/temporary download extension that should never be auto-intercepted.
+func IsInternalBrowserArtifact(rawURL, filename string) bool {
+	hasInternalExt := func(s string) bool {
+		ext := strings.ToLower(strings.TrimSpace(filepath.Ext(strings.TrimSpace(s))))
+		switch ext {
+		case ".crx", ".xpi", ".crdownload", ".part", ".tmp":
+			return true
+		default:
+			return false
+		}
+	}
+	if hasInternalExt(filename) {
+		return true
+	}
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return false
+	}
+	if u, err := url.Parse(trimmed); err == nil {
+		if hasInternalExt(u.Path) {
+			return true
+		}
+	}
+	return hasInternalExt(trimmed)
 }
 
 // NormalizeCaptureFileTypes uppercases, strips leading dots, deduplicates, and sorts extensions.

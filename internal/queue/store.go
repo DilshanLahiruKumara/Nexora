@@ -287,7 +287,54 @@ CREATE TABLE IF NOT EXISTS settings (
 		_ = db.Close()
 		return nil, err
 	}
+	if err := s.migrateExcludedSitesV131(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	return s, nil
+}
+
+const excludedSitesMigrationV131Key = "migration_excluded_sites_v131"
+
+func (s *Store) migrateExcludedSitesV131() error {
+	var done string
+	if err := s.db.QueryRow(`SELECT value FROM settings WHERE key = ?;`, excludedSitesMigrationV131Key).Scan(&done); err == nil {
+		return nil
+	} else if err != sql.ErrNoRows {
+		return err
+	}
+
+	var raw string
+	err := s.db.QueryRow(`SELECT value FROM settings WHERE key = 'global';`).Scan(&raw)
+	if err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	if err == nil {
+		var rawMap map[string]json.RawMessage
+		if uErr := json.Unmarshal([]byte(raw), &rawMap); uErr == nil {
+			if rawExcl, ok := rawMap["excluded_sites"]; ok {
+				var existing []string
+				if exErr := json.Unmarshal(rawExcl, &existing); exErr == nil {
+					merged := MergeDefaultExcludedSites(existing)
+					if encodedExcl, mErr := json.Marshal(merged); mErr == nil {
+						rawMap["excluded_sites"] = encodedExcl
+						if updatedGlobal, gErr := json.Marshal(rawMap); gErr == nil {
+							if _, execErr := s.db.Exec(`
+INSERT INTO settings (key, value) VALUES ('global', ?)
+ON CONFLICT(key) DO UPDATE SET value = excluded.value;`, string(updatedGlobal)); execErr != nil {
+								return execErr
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	_, err = s.db.Exec(`
+INSERT INTO settings (key, value) VALUES (?, '1')
+ON CONFLICT(key) DO UPDATE SET value = excluded.value;`, excludedSitesMigrationV131Key)
+	return err
 }
 
 func (s *Store) ensureJobColumns() error {

@@ -62,6 +62,10 @@ type Server struct {
 	transferViewsMu sync.Mutex
 	transferViews   map[string]time.Time
 
+	popupStateMu         sync.Mutex
+	sessionInitiatedJobs map[string]struct{}
+	completePopupShown   map[string]struct{}
+
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
@@ -102,9 +106,11 @@ func NewServer(cfg Config) (*Server, error) {
 		port:          actualPort,
 		listener:      ln,
 		ui:            webUIHandler(),
-		wsClients:     make(map[*websocket.Conn]struct{}),
-		transferViews: make(map[string]time.Time),
-		ctx:           ctx,
+		wsClients:            make(map[*websocket.Conn]struct{}),
+		transferViews:        make(map[string]time.Time),
+		sessionInitiatedJobs: make(map[string]struct{}),
+		completePopupShown:   make(map[string]struct{}),
+		ctx:                  ctx,
 		cancel:        cancel,
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  1024,
@@ -239,6 +245,46 @@ func (s *Server) recordTransferHeartbeat(jobID string) {
 	s.transferViewsMu.Unlock()
 }
 
+func (s *Server) markJobSessionInitiated(jobID string) {
+	if jobID == "" {
+		return
+	}
+	s.popupStateMu.Lock()
+	if s.sessionInitiatedJobs != nil {
+		s.sessionInitiatedJobs[jobID] = struct{}{}
+	}
+	if s.completePopupShown != nil {
+		delete(s.completePopupShown, jobID)
+	}
+	s.popupStateMu.Unlock()
+}
+
+func (s *Server) isJobSessionInitiated(jobID string) bool {
+	if jobID == "" {
+		return false
+	}
+	s.popupStateMu.Lock()
+	_, ok := s.sessionInitiatedJobs[jobID]
+	s.popupStateMu.Unlock()
+	return ok
+}
+
+func (s *Server) markCompletePopupShownOnce(jobID string) bool {
+	if jobID == "" {
+		return false
+	}
+	s.popupStateMu.Lock()
+	defer s.popupStateMu.Unlock()
+	if s.completePopupShown == nil {
+		s.completePopupShown = make(map[string]struct{})
+	}
+	if _, already := s.completePopupShown[jobID]; already {
+		return false
+	}
+	s.completePopupShown[jobID] = struct{}{}
+	return true
+}
+
 func (s *Server) isTransferPopupActive(jobID string) bool {
 	s.transferViewsMu.Lock()
 	defer s.transferViewsMu.Unlock()
@@ -246,7 +292,7 @@ func (s *Server) isTransferPopupActive(jobID string) bool {
 	if !ok {
 		return false
 	}
-	return time.Since(last) < 5*time.Second
+	return time.Since(last) < 8*time.Second
 }
 
 func (s *Server) handleJobCompletedNotification(job queue.Job) {
@@ -258,7 +304,15 @@ func (s *Server) handleJobCompletedNotification(job queue.Job) {
 	if act != "" && act != "none" && act != "notify" && act != "show_complete" {
 		return
 	}
+	if !s.isJobSessionInitiated(job.ID) {
+		return
+	}
 	if s.isTransferPopupActive(job.ID) {
+		// Transfer popup is actively morphing directly into complete; prevent any follow-up duplicate.
+		s.markCompletePopupShownOnce(job.ID)
+		return
+	}
+	if !s.markCompletePopupShownOnce(job.ID) {
 		return
 	}
 	s.launchPopup("complete", job.ID)
@@ -476,6 +530,7 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, err)
 			return
 		}
+		s.markJobSessionInitiated(job.ID)
 		writeJSON(w, http.StatusCreated, job)
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -539,11 +594,13 @@ func (s *Server) handleJobAction(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, err)
 			return
 		}
+		s.markJobSessionInitiated(id)
 	case action == "retry" && r.Method == http.MethodPost:
 		if err := s.cfg.Manager.RetryJob(id); err != nil {
 			writeError(w, http.StatusNotFound, err)
 			return
 		}
+		s.markJobSessionInitiated(id)
 	case action == "cancel" && r.Method == http.MethodPost:
 		if err := s.cfg.Manager.CancelJob(id); err != nil {
 			writeError(w, http.StatusNotFound, err)
@@ -567,6 +624,7 @@ func (s *Server) handleJobAction(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, err)
 			return
 		}
+		s.markJobSessionInitiated(id)
 		writeJSON(w, http.StatusOK, updated)
 		return
 	case action == "priority" && r.Method == http.MethodPut:
@@ -651,6 +709,7 @@ func (s *Server) handleJobAction(w http.ResponseWriter, r *http.Request) {
 				mode = "transfer"
 			}
 		}
+		s.markJobSessionInitiated(id)
 		s.launchPopup(mode, id)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "mode": mode})
 		return
@@ -851,6 +910,7 @@ func (s *Server) handlePendingAction(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, err)
 			return
 		}
+		s.markJobSessionInitiated(job.ID)
 		writeJSON(w, http.StatusCreated, job)
 		return
 	}
@@ -1053,6 +1113,7 @@ func (s *Server) handleMediaDownload(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	s.markJobSessionInitiated(job.ID)
 	writeJSON(w, http.StatusCreated, job)
 }
 
@@ -1110,6 +1171,15 @@ func (s *Server) handlePipeMessage(ctx context.Context, msg ipc.Message) ipc.Res
 		if err := json.Unmarshal(msg.Payload, &p); err != nil {
 			return ipc.Response{Version: ipc.ProtocolVersion, RequestID: msg.RequestID, OK: false, Error: err.Error()}
 		}
+		st := s.cfg.Manager.GetSettings()
+		if queue.IsInternalBrowserArtifact(p.URL, p.Filename) || queue.MatchesExcludedSite(p.URL, st.ExcludedSites) {
+			return ipc.Response{
+				Version:   ipc.ProtocolVersion,
+				RequestID: msg.RequestID,
+				OK:        false,
+				Error:     "ignored internal browser/system update download",
+			}
+		}
 		req := queue.AddJobRequest{
 			URL:           p.URL,
 			Filename:      p.Filename,
@@ -1117,7 +1187,6 @@ func (s *Server) handlePipeMessage(ctx context.Context, msg ipc.Message) ipc.Res
 			TotalSize:     p.ContentLength,
 			Headers:       p.Headers,
 		}
-		st := s.cfg.Manager.GetSettings()
 		if st.ConfirmBrowserDownloads {
 			pc := s.cfg.Manager.QueuePendingConfirmation(req)
 			s.launchPopup("capture", pc.ID)
@@ -1132,6 +1201,7 @@ func (s *Server) handlePipeMessage(ctx context.Context, msg ipc.Message) ipc.Res
 		if err != nil {
 			return ipc.Response{Version: ipc.ProtocolVersion, RequestID: msg.RequestID, OK: false, Error: err.Error()}
 		}
+		s.markJobSessionInitiated(job.ID)
 		if st.ShowTransferPopup {
 			s.launchPopup("transfer", job.ID)
 		}
@@ -1161,9 +1231,13 @@ func (s *Server) handlePipeMessage(ctx context.Context, msg ipc.Message) ipc.Res
 		if err := json.Unmarshal(msg.Payload, &p); err != nil {
 			return ipc.Response{Version: ipc.ProtocolVersion, RequestID: msg.RequestID, OK: false, Error: err.Error()}
 		}
+		st := s.cfg.Manager.GetSettings()
 		var ids []string
 		for _, item := range p.Items {
 			if strings.TrimSpace(item.URL) == "" {
+				continue
+			}
+			if queue.IsInternalBrowserArtifact(item.URL, item.Filename) || queue.MatchesExcludedSite(item.URL, st.ExcludedSites) {
 				continue
 			}
 			j, err := s.cfg.Manager.AddJob(queue.AddJobRequest{
@@ -1174,6 +1248,7 @@ func (s *Server) handlePipeMessage(ctx context.Context, msg ipc.Message) ipc.Res
 				Headers:       item.Headers,
 			})
 			if err == nil {
+				s.markJobSessionInitiated(j.ID)
 				ids = append(ids, j.ID)
 			}
 		}
