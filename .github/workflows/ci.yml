@@ -61,6 +61,6 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path bin | Out-Null
-          go build -trimpath -ldflags="-s -w -X main.version=1.0.0" -o bin/nexora.exe ./cmd/nexora
-          go build -trimpath -ldflags="-H=windowsgui -s -w -X main.version=1.0.0" -o bin/nexora-gui.exe ./cmd/nexora-gui
+          go build -trimpath -ldflags="-s -w" -o bin/nexora.exe ./cmd/nexora
+          go build -trimpath -ldflags="-H=windowsgui -s -w" -o bin/nexora-gui.exe ./cmd/nexora-gui
           Get-Item bin/nexora.exe, bin/nexora-gui.exe | Select-Object Name, Length

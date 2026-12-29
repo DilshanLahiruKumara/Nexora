@@ -84,7 +84,7 @@ func NewServer(cfg Config) (*Server, error) {
 		cfg.DataDir = DefaultDataDir()
 	}
 	if cfg.Version == "" {
-		cfg.Version = "0.4.0"
+		cfg.Version = "1.5.0"
 	}
 
 	tok := cfg.Token
