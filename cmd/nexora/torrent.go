@@ -180,9 +180,9 @@ func runTorrentAdd(args []string, stdout, stderr io.Writer) int {
 				if cur.ID != snap.ID {
 					continue
 				}
-				fmt.Fprintf(stdout, "\r[%s] %s / %s (↓ %.1f KiB/s | Peers:%d | Seeders:%d | KS:%v)   ",
+				fmt.Fprintf(stdout, "\r[%s] %s / %s (↓ %s/s | Peers:%d | Seeders:%d | KS:%v)   ",
 					cur.Status, formatBytes(cur.DownloadedBytes), formatBytes(cur.TotalBytes),
-					cur.DownloadBps/1024.0, cur.PeersConnected, cur.Seeders, cur.KillSwitchArmed)
+					formatBytes(int64(cur.DownloadBps)), cur.PeersConnected, cur.Seeders, cur.KillSwitchArmed)
 				if cur.Status == torrent.StatusCompleted || cur.Status == torrent.StatusPausedKillSwitch {
 					fmt.Fprintln(stdout)
 					if cur.Status == torrent.StatusPausedKillSwitch {

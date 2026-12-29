@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { RefreshCw, Wifi, Usb, Network, ShieldCheck, Shield, Globe } from 'lucide-react';
 import { api } from '../api';
-import { formatBytes } from '../format';
+import { formatBytes, unitLabel } from '../format';
 import { InterfaceOverview, InterfacePref, RoutingStatus, Settings } from '../types';
 import { RoutingModeCard } from './RoutingModeCard';
 
@@ -51,30 +51,30 @@ export const InterfacesView: React.FC<Props> = ({
   };
 
   const renderIcon = (kind: string) => {
-    if (kind === 'vpn') return <Shield className="w-5 h-5 text-emerald-400" />;
-    if (kind === 'proxy') return <Globe className="w-5 h-5 text-violet-400" />;
-    if (kind === 'wifi') return <Wifi className="w-5 h-5 text-cyan-400" />;
-    if (kind === 'usb_tether' || kind === 'cellular') return <Usb className="w-5 h-5 text-amber-400" />;
-    return <Network className="w-5 h-5 text-emerald-400" />;
+    if (kind === 'vpn') return <Shield className="w-5 h-5 text-ok" />;
+    if (kind === 'proxy') return <Globe className="w-5 h-5 text-accent" />;
+    if (kind === 'wifi') return <Wifi className="w-5 h-5 text-accent" />;
+    if (kind === 'usb_tether' || kind === 'cellular') return <Usb className="w-5 h-5 text-warn" />;
+    return <Network className="w-5 h-5 text-ok" />;
   };
 
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-xl font-bold">Interfaces &amp; Boost Budgets</h2>
-          <p className="text-xs text-slate-500 dark:text-slate-400">
-            Driverless OS socket binding via IP_UNICAST_IF + per-interface Geo-DNS &amp; DoH
+          <h2 className="text-xl font-bold">Adapters &amp; Data Limits</h2>
+          <p className="text-xs text-fg3">
+            Choose which connections Nexora uses and how much data each may use
           </p>
         </div>
         <button
           type="button"
           onClick={handleReprobe}
           disabled={probing}
-          className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-sm font-medium"
+          className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-hover hover:bg-line text-sm font-medium"
         >
           <RefreshCw className={`w-4 h-4 ${probing ? 'animate-spin' : ''}`} />
-          {probing ? 'Probing...' : 'Re-Probe Interfaces'}
+          {probing ? 'Probing...' : 'Refresh Adapters'}
         </button>
       </div>
 
@@ -89,31 +89,31 @@ export const InterfacesView: React.FC<Props> = ({
         {interfaces.map((ov) => {
           const pref = settings?.interface_prefs[ov.stable_id] ?? ov.pref;
           const capMB = Math.round((pref.cap_bytes || 0) / (1024 * 1024));
-          const limitMBs = Math.round((pref.rate_limit_bps || 0) / (1000 * 1000));
+          const limitMBs = Number(((pref.rate_limit_bps || 0) / (1024 * 1024)).toFixed(2));
 
           return (
             <div
               key={ov.stable_id}
-              className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white/80 dark:bg-slate-900/70 p-5 space-y-4 shadow-sm"
+              className="rounded-2xl border border-line bg-surface p-5 space-y-4"
             >
               <div className="flex items-start justify-between gap-3">
                 <div className="flex items-start gap-3">
-                  <div className="p-2.5 rounded-xl bg-slate-100 dark:bg-slate-800/80">
+                  <div className="p-2.5 rounded-xl bg-hover">
                     {renderIcon(ov.interface.kind)}
                   </div>
                   <div>
                     <div className="flex items-center gap-2">
                       <span className="font-semibold">{ov.interface.friendly_name}</span>
-                      <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-300">
+                      <span className="text-[11px] px-2 py-0.5 rounded bg-hover text-fg3 text-fg2">
                         #{ov.interface.if_index} &bull; {ov.interface.kind}
                       </span>
                       {ov.interface.likely_metered && (
-                        <span className="text-[11px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-400 border border-amber-500/30">
+                        <span className="text-[11px] px-2 py-0.5 rounded bg-warn/10 text-warn border border-warn/30">
                           Metered
                         </span>
                       )}
                     </div>
-                    <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                    <div className="text-xs text-fg3 mt-0.5">
                       {ov.interface.description}
                     </div>
                   </div>
@@ -124,37 +124,37 @@ export const InterfacesView: React.FC<Props> = ({
                     type="checkbox"
                     checked={pref.enabled}
                     onChange={(e) => updatePref(ov.stable_id, { enabled: e.target.checked })}
-                    className="w-4 h-4 accent-cyan-500 rounded"
+                    className="w-4 h-4 accent-accent rounded"
                   />
                   Active
                 </label>
               </div>
 
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 text-xs bg-slate-50 dark:bg-slate-950/60 rounded-xl p-3">
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 text-xs bg-surface rounded-xl p-3">
                 <div>
-                  <div className="text-slate-500">Local IPv4</div>
+                  <div className="text-fg3">Local IPv4</div>
                   <div className="font-mono font-medium">{ov.interface.local_ipv4 || '-'}</div>
                 </div>
                 <div>
-                  <div className="text-slate-500">Public Egress IP</div>
-                  <div className="font-mono font-medium text-cyan-400">{ov.public_ip || 'Unprobed'}</div>
+                  <div className="text-fg3">Public Egress IP</div>
+                  <div className="font-mono font-medium text-accent">{ov.public_ip || 'Unprobed'}</div>
                 </div>
                 <div>
-                  <div className="text-slate-500">Probe RTT</div>
+                  <div className="text-fg3">Probe RTT</div>
                   <div className="font-mono font-medium">
                     {ov.rtt_ms > 0 ? `${ov.rtt_ms.toFixed(1)} ms` : '-'}
                   </div>
                 </div>
                 <div>
-                  <div className="text-slate-500">OS Rx Total</div>
+                  <div className="text-fg3">OS Rx Total</div>
                   <div className="font-mono">{formatBytes(ov.counters.rx_bytes)}</div>
                 </div>
                 <div>
-                  <div className="text-slate-500">OS Tx Total</div>
+                  <div className="text-fg3">OS Tx Total</div>
                   <div className="font-mono">{formatBytes(ov.counters.tx_bytes)}</div>
                 </div>
                 <div>
-                  <div className="text-slate-500">Stable ID</div>
+                  <div className="text-fg3">Stable ID</div>
                   <div className="font-mono truncate" title={ov.stable_id}>
                     {ov.stable_id}
                   </div>
@@ -163,8 +163,8 @@ export const InterfacesView: React.FC<Props> = ({
 
               <div className="grid grid-cols-2 gap-3 text-xs">
                 <div>
-                  <label className="block text-slate-500 mb-1">
-                    Per-Job Data Cap (MiB, 0 = unlimited)
+                  <label className="block text-fg3 mb-1">
+                    Data Limit per Download ({unitLabel('MB')}, 0 = unlimited)
                   </label>
                   <input
                     type="number"
@@ -176,12 +176,12 @@ export const InterfacesView: React.FC<Props> = ({
                         cap_bytes: Math.max(0, Number(e.target.value) || 0) * 1024 * 1024,
                       })
                     }
-                    className="w-full px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 font-mono"
+                    className="w-full px-3 py-1.5 rounded-lg border border-line bg-surface font-mono"
                   />
                 </div>
                 <div>
-                  <label className="block text-slate-500 mb-1">
-                    Speed Limit (MB/s, 0 = unlimited)
+                  <label className="block text-fg3 mb-1">
+                    Speed Limit ({unitLabel('MB')}/s, 0 = unlimited)
                   </label>
                   <input
                     type="number"
@@ -190,10 +190,10 @@ export const InterfacesView: React.FC<Props> = ({
                     defaultValue={limitMBs}
                     onBlur={(e) =>
                       updatePref(ov.stable_id, {
-                        rate_limit_bps: Math.max(0, Number(e.target.value) || 0) * 1000 * 1000,
+                        rate_limit_bps: Math.round(Math.max(0, Number(e.target.value) || 0) * 1024 * 1024),
                       })
                     }
-                    className="w-full px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 font-mono"
+                    className="w-full px-3 py-1.5 rounded-lg border border-line bg-surface font-mono"
                   />
                 </div>
               </div>
@@ -206,11 +206,11 @@ export const InterfacesView: React.FC<Props> = ({
         settings?.routing_mode === 'direct_multi_nic' ||
         routingStatus?.reason === 'single_nic_os_default') &&
         interfaces.length < 2 && (
-        <div className="flex items-start gap-2.5 rounded-xl border border-cyan-500/30 bg-cyan-500/10 p-3.5 text-xs text-cyan-700 dark:text-cyan-300">
+        <div className="flex items-start gap-2.5 rounded-xl border border-accent/30 bg-accent/10 p-3.5 text-xs text-accent">
           <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5" />
           <span>
             Connect a second distinct ISP uplink (such as USB Tethering or a second router) and click{' '}
-            <strong>Re-Probe Interfaces</strong> to unlock live multi-network bandwidth aggregation.
+            <strong>Refresh Adapters</strong> to use both at once.
           </span>
         </div>
       )}

@@ -15,19 +15,17 @@ export const XRayBlockMap: React.FC<Props> = ({ cells, interfaces, workers = [] 
 
   if (!cells || cells.length === 0) {
     return (
-      <div className="text-xs text-slate-500 dark:text-slate-400 py-2">
-        X-Ray block map will appear once segmented blocks begin transferring.
+      <div className="text-xs text-fg3 py-2">
+        File segments appear once the download starts in parts.
       </div>
     );
   }
 
   return (
-    <div className="mt-3 pt-3 border-t border-slate-200 dark:border-slate-800/80">
+    <div>
       <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
-        <span className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-          Live Per-Interface X-Ray Block Map ({cells.length} regions)
-        </span>
-        <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-600 dark:text-slate-300">
+        <span className="text-xs font-semibold text-fg2">File Segments ({cells.length})</span>
+        <div className="flex flex-wrap items-center gap-3 text-[11px] text-fg2">
           {interfaces.map((ifc) => {
             const c = colorForInterface(ifc.id, ifaceIds);
             return (
@@ -38,32 +36,32 @@ export const XRayBlockMap: React.FC<Props> = ({ cells, interfaces, workers = [] 
             );
           })}
           <span className="inline-flex items-center gap-1">
-            <span className="w-2.5 h-2.5 rounded-sm bg-amber-400" />
-            Tail-Stolen / Raced
+            <span className="w-2.5 h-2.5 rounded-sm bg-dot-wait" />
+            Reassigned parts
           </span>
           <span className="inline-flex items-center gap-1">
-            <span className="w-2.5 h-2.5 rounded-sm bg-slate-300 dark:bg-slate-700" />
+            <span className="w-2.5 h-2.5 rounded-sm bg-line" />
             Pending
           </span>
         </div>
       </div>
 
-      <div className="grid grid-cols-12 sm:grid-cols-20 md:grid-cols-24 lg:grid-cols-30 gap-1" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(12px, 1fr))' }}>
+      <div className="grid gap-1" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(12px, 1fr))' }}>
         {cells.map((cell) => {
           const ifaceName = cell.iface_id ? nameById.get(cell.iface_id) || cell.iface_id : 'Unassigned';
           const isWorkerActive = activeRegions.has(cell.index);
-          const title = `Region #${cell.index + 1}: ${formatBytes(cell.start_offset)} – ${formatBytes(cell.end_offset)}\nState: ${cell.state}\nInterface: ${ifaceName}`;
+          const title = `Segment ${cell.index + 1}: ${formatBytes(cell.start_offset)} – ${formatBytes(cell.end_offset)}\nState: ${cell.state}\nAdapter: ${ifaceName}`;
 
           let bgStyle: React.CSSProperties | undefined;
-          let cls = 'h-3 rounded-[3px] transition-all duration-200 ';
+          let cls = 'h-3 rounded-[2px] ';
 
           if (cell.state === 'pending' && !isWorkerActive) {
-            cls += 'bg-slate-200 dark:bg-slate-800';
+            cls += 'bg-line';
           } else if (cell.state === 'stolen') {
-            cls += 'bg-amber-400 ring-1 ring-amber-300/60';
+            cls += 'bg-dot-wait';
           } else if (cell.state === 'active' || isWorkerActive) {
             const c = colorForInterface(cell.iface_id || '', ifaceIds);
-            cls += 'animate-pulse ring-2 ring-white/80';
+            cls += 'ring-1 ring-fg';
             bgStyle = { backgroundColor: c.hex, opacity: 0.9 };
           } else {
             const c = colorForInterface(cell.iface_id || '', ifaceIds);

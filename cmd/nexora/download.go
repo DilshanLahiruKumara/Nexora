@@ -6,8 +6,10 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -418,25 +420,35 @@ func printCompletionSummary(w io.Writer, res *engine.Result) {
 	}
 }
 
+// formatBytes renders a size with a 1024 divisor and B/KB/MB/GB/TB labels
+// (Windows Explorer convention). Trailing zeros are stripped.
 func formatBytes(b int64) string {
 	if b < 0 {
 		return "unknown"
 	}
-	const (
-		kib = 1024
-		mib = 1024 * kib
-		gib = 1024 * mib
-	)
-	switch {
-	case b >= gib:
-		return fmt.Sprintf("%.2f GiB", float64(b)/gib)
-	case b >= mib:
-		return fmt.Sprintf("%.2f MiB", float64(b)/mib)
-	case b >= kib:
-		return fmt.Sprintf("%.1f KiB", float64(b)/kib)
-	default:
-		return fmt.Sprintf("%d B", b)
+	units := []string{"B", "KB", "MB", "GB", "TB"}
+	v, i := float64(b), 0
+	for v >= 1024 && i < len(units)-1 {
+		v /= 1024
+		i++
 	}
+	r := roundUnit(v, i)
+	if r >= 1024 && i < len(units)-1 {
+		i++
+		r = roundUnit(r/1024, i)
+	}
+	return strconv.FormatFloat(r, 'f', -1, 64) + " " + units[i]
+}
+
+func roundUnit(v float64, unit int) float64 {
+	scale := 100.0
+	switch {
+	case unit == 0 || v >= 100:
+		scale = 1
+	case v >= 10:
+		scale = 10
+	}
+	return math.Round(v*scale) / scale
 }
 
 func formatTotalSize(b int64) string {

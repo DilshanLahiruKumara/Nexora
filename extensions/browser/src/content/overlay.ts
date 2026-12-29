@@ -1,6 +1,7 @@
 import { DetectedMediaItem, ProgressSummaryItem } from '../shared/protocol';
 import { DEFAULT_INTERCEPTION_SETTINGS, InterceptionSettings } from '../shared/interception';
 import { isValidMediaItem, prioritizeMediaItems } from '../shared/media';
+import { formatBytes, formatSpeed } from '../shared/format';
 
 (() => {
   if (window.top !== window.self && document.querySelectorAll('video').length === 0) {
@@ -197,21 +198,9 @@ import { isValidMediaItem, prioritizeMediaItems } from '../shared/media';
     }
   }
 
+  // Media of unknown length (live or segmented streams) has no size to show.
   function fmtSize(bytes: number): string {
-    if (!bytes || bytes <= 0) return 'Stream';
-    const units = ['B', 'KiB', 'MiB', 'GiB'];
-    let v = bytes;
-    let i = 0;
-    while (v >= 1024 && i < units.length - 1) {
-      v /= 1024;
-      i++;
-    }
-    return `${v.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
-  }
-
-  function fmtSpeed(bps: number): string {
-    if (!bps || bps <= 0) return '0 KiB/s';
-    return `${fmtSize(bps)}/s`;
+    return bytes > 0 ? formatBytes(bytes) : 'Stream';
   }
 
   function clampCoords(left: number, top: number, pillW: number, pillH: number): { left: number; top: number } {
@@ -643,7 +632,7 @@ import { isValidMediaItem, prioritizeMediaItems } from '../shared/media';
         row.innerHTML = `
           <div style="display:flex;justify-content:space-between;gap:6px;">
             <span class="nx-title"></span>
-            <span class="nx-muted">${pct.toFixed(0)}% • ${fmtSpeed(it.speed_bps)}</span>
+            <span class="nx-muted">${pct.toFixed(0)}% • ${formatSpeed(it.speed_bps)}</span>
           </div>
           <div class="nx-bar-bg"><div class="nx-bar-fill" style="width:${pct}%"></div></div>
         `;

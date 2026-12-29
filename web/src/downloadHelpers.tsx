@@ -94,54 +94,19 @@ function detectFileVisualKind(filename: string, category?: string): FileVisualKi
   return 'other';
 }
 
-export const FileBadgeIcon: React.FC<{
-  filename: string;
-  category?: string;
-  compact?: boolean;
-}> = ({ filename, category, compact = false }) => {
-  const kind = detectFileVisualKind(filename, category);
-  const boxCls = compact ? 'w-7 h-7 rounded-lg' : 'w-9 h-9 rounded-xl';
-  const iconCls = compact ? 'w-3.5 h-3.5' : 'w-4 h-4';
+const FILE_ICONS: Record<FileVisualKind, typeof File> = {
+  video: Film,
+  archive: FileArchive,
+  program: Package,
+  document: FileText,
+  audio: Music,
+  torrent: Magnet,
+  other: File,
+};
 
-  const palette: Record<FileVisualKind, { wrapper: string; icon: React.ReactNode }> = {
-    video: {
-      wrapper: 'bg-indigo-500/15 text-indigo-400 border-indigo-500/25',
-      icon: <Film className={iconCls} />,
-    },
-    archive: {
-      wrapper: 'bg-amber-500/15 text-amber-400 border-amber-500/25',
-      icon: <FileArchive className={iconCls} />,
-    },
-    program: {
-      wrapper: 'bg-cyan-500/15 text-cyan-400 border-cyan-500/25',
-      icon: <Package className={iconCls} />,
-    },
-    document: {
-      wrapper: 'bg-rose-500/15 text-rose-400 border-rose-500/25',
-      icon: <FileText className={iconCls} />,
-    },
-    audio: {
-      wrapper: 'bg-emerald-500/15 text-emerald-400 border-emerald-500/25',
-      icon: <Music className={iconCls} />,
-    },
-    torrent: {
-      wrapper: 'bg-violet-500/15 text-violet-400 border-violet-500/25',
-      icon: <Magnet className={iconCls} />,
-    },
-    other: {
-      wrapper: 'bg-slate-500/15 text-slate-400 border-slate-500/25',
-      icon: <File className={iconCls} />,
-    },
-  };
-
-  const style = palette[kind];
-  return (
-    <div
-      className={`${boxCls} border flex items-center justify-center shrink-0 ${style.wrapper}`}
-    >
-      {style.icon}
-    </div>
-  );
+export const FileBadgeIcon: React.FC<{ filename: string; category?: string }> = ({ filename, category }) => {
+  const Icon = FILE_ICONS[detectFileVisualKind(filename, category)];
+  return <Icon className="h-4 w-4 shrink-0 text-fg3" />;
 };
 
 export function extractShortHost(rawUrl: string): string {
@@ -153,6 +118,16 @@ export function extractShortHost(rawUrl: string): string {
   } catch {
     return trimmed.length > 48 ? `${trimmed.slice(0, 45)}...` : trimmed;
   }
+}
+
+/** Turns a Show in Folder / Open failure from the daemon into plain guidance. */
+export function formatFileActionError(err: unknown): string {
+  const msg = err instanceof Error ? err.message : '';
+  if (/cannot find|no such file|not found/i.test(msg)) {
+    return 'The file is no longer at its saved location. It may have been moved, renamed or deleted.';
+  }
+  if (/access is denied/i.test(msg)) return 'Windows denied access to this file.';
+  return msg || 'Action failed';
 }
 
 export function formatFriendlyError(raw?: string): string {

@@ -179,28 +179,28 @@ export const RoutingModeCard: React.FC<Props> = ({
       title: 'Smart Auto',
       badge: 'Recommended',
       desc: 'Auto-uses VPN/OS Proxy if active, aggregates 2+ ISPs cleanly when direct, or follows OS routing on 1 link.',
-      icon: <Sparkles className="w-4 h-4 text-emerald-400" />,
+      icon: <Sparkles className="w-4 h-4 text-ok" />,
     },
     {
       id: 'direct_multi_nic',
       title: 'Direct Multi-NIC',
-      badge: 'IP_UNICAST_IF',
-      desc: 'Force direct physical adapter socket binding (bypasses virtual TUN/VPN adapters for raw multi-ISP aggregation).',
-      icon: <Network className="w-4 h-4 text-cyan-400" />,
+      badge: 'Combine',
+      desc: 'Use physical adapters directly, bypassing any VPN, and combine their speed.',
+      icon: <Network className="w-4 h-4 text-accent" />,
     },
     {
       id: 'system_vpn',
       title: 'System VPN / OS Proxy',
-      badge: 'Zero Leak',
-      desc: 'Force OS routing + OS DNS + Windows System Proxy (sing-tun, WireGuard, OpenVPN). Zero physical bypass.',
-      icon: <Shield className="w-4 h-4 text-sky-400" />,
+      badge: 'VPN only',
+      desc: 'Follow your VPN or Windows proxy settings. Nothing goes around them.',
+      icon: <Shield className="w-4 h-4 text-accent" />,
     },
     {
       id: 'custom_proxy',
       title: 'Custom Proxy',
       badge: 'HTTP / SOCKS5',
       desc: 'Force all downloads, media probing & DNS strictly through an explicit HTTP, HTTPS, or SOCKS5 endpoint.',
-      icon: <Globe className="w-4 h-4 text-violet-400" />,
+      icon: <Globe className="w-4 h-4 text-accent" />,
     },
   ];
 
@@ -212,16 +212,16 @@ export const RoutingModeCard: React.FC<Props> = ({
       proxyPass !== '');
 
   return (
-    <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white/80 dark:bg-slate-900/70 p-5 space-y-4 shadow-sm">
+    <div className="rounded-2xl border border-line bg-surface p-5 space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h3 className="text-sm font-semibold flex items-center gap-2">
-            <Shield className="w-4 h-4 text-emerald-400" />
+            <Shield className="w-4 h-4 text-ok" />
             Network Routing &amp; VPN / Proxy Mode
           </h3>
-          <p className="text-xs text-slate-500 dark:text-slate-400">
+          <p className="text-xs text-fg3">
             {autoResolvedLabel ||
-              'Zero-config Smart Auto protects VPN privacy and unlocks multi-ISP speed automatically'}
+              'Smart Auto uses your VPN when one is on, and combines connections when it is safe'}
           </p>
         </div>
 
@@ -229,7 +229,7 @@ export const RoutingModeCard: React.FC<Props> = ({
           type="button"
           onClick={handleTestExitIP}
           disabled={testing || saving}
-          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-500 dark:text-emerald-300 border border-emerald-500/30 text-xs font-semibold"
+          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-ok/10 hover:bg-ok/20 text-ok border border-ok/30 text-xs font-semibold"
         >
           <RefreshCw className={`w-3.5 h-3.5 ${testing ? 'animate-spin' : ''}`} />
           {testing ? 'Testing Exit IP...' : 'Test Exit IP'}
@@ -248,8 +248,8 @@ export const RoutingModeCard: React.FC<Props> = ({
               onClick={() => handleSelectCard(m.id)}
               className={`text-left rounded-xl p-3.5 border transition ${
                 selected
-                  ? 'border-cyan-500 bg-cyan-500/10 ring-1 ring-cyan-500/40'
-                  : 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 hover:border-slate-400 dark:hover:border-slate-600'
+                  ? 'border-accent bg-accent/10 ring-1 ring-accent/40'
+                  : 'border-line bg-surface hover:border-line'
               }`}
             >
               <div className="flex items-center justify-between gap-1.5">
@@ -260,14 +260,14 @@ export const RoutingModeCard: React.FC<Props> = ({
                 <span
                   className={`text-[10px] px-1.5 py-0.5 rounded font-mono ${
                     activeOnBackend
-                      ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
-                      : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                      ? 'bg-ok/10 text-ok border border-ok/30'
+                      : 'bg-hover text-fg2'
                   }`}
                 >
                   {activeOnBackend ? 'Active' : m.badge}
                 </span>
               </div>
-              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1.5 leading-relaxed">
+              <p className="text-[11px] text-fg3 mt-1.5 leading-relaxed">
                 {m.desc}
               </p>
             </button>
@@ -276,16 +276,16 @@ export const RoutingModeCard: React.FC<Props> = ({
       </div>
 
       {selectedMode === 'custom_proxy' && (
-        <div className="space-y-3 pt-2 border-t border-slate-200 dark:border-slate-800 text-xs">
+        <div className="space-y-3 pt-2 border-t border-line text-xs">
           {isCustomDraftUnsaved && (
-            <div className="text-[11px] text-amber-400">
+            <div className="text-[11px] text-warn">
               Draft selected — enter your proxy URL below and click{' '}
               <strong>Save &amp; Activate Proxy</strong> to apply.
             </div>
           )}
           <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
             <div className="md:col-span-5">
-              <label className="block text-slate-500 mb-1">
+              <label className="block text-fg3 mb-1">
                 Proxy URL (<code>socks5://</code> or <code>http://</code>)
               </label>
               <input
@@ -293,27 +293,27 @@ export const RoutingModeCard: React.FC<Props> = ({
                 value={proxyUrl}
                 onChange={(e) => setProxyUrl(e.target.value)}
                 placeholder="socks5://127.0.0.1:10808"
-                className="w-full px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 font-mono"
+                className="w-full px-3 py-1.5 rounded-lg border border-line bg-surface font-mono"
               />
             </div>
             <div className="md:col-span-3">
-              <label className="block text-slate-500 mb-1">Username (optional)</label>
+              <label className="block text-fg3 mb-1">Username (optional)</label>
               <input
                 type="text"
                 value={proxyUser}
                 onChange={(e) => setProxyUser(e.target.value)}
                 placeholder="username"
-                className="w-full px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
+                className="w-full px-3 py-1.5 rounded-lg border border-line bg-surface"
               />
             </div>
             <div className="md:col-span-2">
-              <label className="block text-slate-500 mb-1">Password</label>
+              <label className="block text-fg3 mb-1">Password</label>
               <input
                 type="password"
                 value={proxyPass}
                 onChange={(e) => setProxyPass(e.target.value)}
                 placeholder={settings.has_proxy_password ? 'Saved (DPAPI)' : 'optional'}
-                className="w-full px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
+                className="w-full px-3 py-1.5 rounded-lg border border-line bg-surface"
               />
             </div>
             <div className="md:col-span-2">
@@ -321,7 +321,7 @@ export const RoutingModeCard: React.FC<Props> = ({
                 type="button"
                 disabled={saving}
                 onClick={() => void saveRouting('custom_proxy', proxyUrl, proxyUser, proxyPass)}
-                className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold"
+                className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-accent hover:bg-accent/90 text-white font-semibold"
               >
                 <Save className="w-3.5 h-3.5" />
                 {saving ? 'Saving...' : 'Save & Activate'}
@@ -332,7 +332,7 @@ export const RoutingModeCard: React.FC<Props> = ({
       )}
 
       {errorMsg && (
-        <div className="flex items-center gap-2 text-xs text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded-xl px-3 py-2">
+        <div className="flex items-center gap-2 text-xs text-bad bg-bad/10 border border-bad/30 rounded-xl px-3 py-2">
           <AlertTriangle className="w-4 h-4 shrink-0" />
           <span>{errorMsg}</span>
         </div>
@@ -342,8 +342,8 @@ export const RoutingModeCard: React.FC<Props> = ({
         <div
           className={`flex flex-wrap items-center justify-between gap-2 text-xs rounded-xl px-3.5 py-2.5 border ${
             testResult.ok
-              ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-600 dark:text-emerald-300'
-              : 'bg-rose-500/10 border-rose-500/30 text-rose-500 dark:text-rose-300'
+              ? 'bg-ok/10 border-ok/30 text-ok'
+              : 'bg-bad/10 border-bad/30 text-bad'
           }`}
         >
           <div className="flex items-center gap-2">

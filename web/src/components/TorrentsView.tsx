@@ -113,21 +113,21 @@ export const TorrentsView: React.FC<Props> = ({
       {/* Add Magnet / .torrent Card */}
       <form
         onSubmit={handleAdd}
-        className="rounded-2xl border border-slate-200 dark:border-slate-800/80 bg-white/80 dark:bg-slate-900/70 p-5 space-y-4"
+        className="rounded-2xl border border-line bg-surface p-5 space-y-4"
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
-            <Magnet className="w-5 h-5 text-cyan-400" />
+            <Magnet className="w-5 h-5 text-accent" />
             <div>
-              <h2 className="text-sm font-semibold">BitTorrent &amp; Magnet Engine (Kill-Switch Protected)</h2>
-              <p className="text-xs text-slate-500">
-                Strictly bound to a single unlimited network interface — never leaks traffic onto metered links.
+              <h2 className="text-sm font-semibold">Torrents</h2>
+              <p className="text-xs text-fg3">
+                Uses only the adapter you choose and pauses if it drops, so traffic never moves to a metered connection.
               </p>
             </div>
           </div>
 
-          <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-medium cursor-pointer hover:bg-slate-100 dark:hover:bg-slate-800">
-            <Upload className="w-3.5 h-3.5 text-cyan-400" />
+          <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-line text-xs font-medium cursor-pointer hover:bg-hover">
+            <Upload className="w-3.5 h-3.5 text-accent" />
             Load .torrent File
             <input
               type="file"
@@ -150,19 +150,19 @@ export const TorrentsView: React.FC<Props> = ({
               setTorrentB64('');
             }}
             placeholder="Paste magnet:?xt=urn:btih:... or upload a .torrent file"
-            className="flex-1 min-w-[260px] px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-sm focus:outline-none focus:ring-2 focus:ring-cyan-500"
+            className="flex-1 min-w-[260px] px-3.5 py-2 rounded-xl border border-line bg-surface text-sm focus:outline-none focus:ring-2 focus:ring-accent"
           />
           <button
             type="button"
             onClick={handleProbeMagnet}
-            className="px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-medium hover:bg-slate-800"
+            className="px-3.5 py-2 rounded-xl border border-line text-xs font-medium hover:bg-hover"
           >
             Inspect
           </button>
           <button
             type="submit"
             disabled={busy || (!magnetInput.trim() && !torrentB64)}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 disabled:opacity-50 text-slate-950 font-semibold text-sm"
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-accent hover:bg-accent/90 disabled:opacity-50 text-white font-semibold text-sm"
           >
             <Download className="w-4 h-4" />
             {busy ? 'Starting...' : 'Add Torrent'}
@@ -171,11 +171,11 @@ export const TorrentsView: React.FC<Props> = ({
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
           <div className="space-y-1">
-            <label className="block text-slate-400 font-medium">Bind Unlimited Interface</label>
+            <label className="block text-fg3 font-medium">Bind Unlimited Interface</label>
             <select
               value={interfaceId}
               onChange={(e) => setInterfaceId(e.target.value)}
-              className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
+              className="w-full px-3 py-2 rounded-xl border border-line bg-surface"
             >
               <option value="">Auto-select best unlimited NIC</option>
               {unlimitedIfaces.map((i) => (
@@ -187,14 +187,14 @@ export const TorrentsView: React.FC<Props> = ({
           </div>
 
           <div className="space-y-1">
-            <label className="block text-slate-400 font-medium">Seed Ratio Cap</label>
+            <label className="block text-fg3 font-medium">Seed Ratio Cap</label>
             <input
               type="number"
               min={0}
               step={0.1}
               value={seedRatio}
               onChange={(e) => setSeedRatio(Number(e.target.value))}
-              className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 font-mono"
+              className="w-full px-3 py-2 rounded-xl border border-line bg-surface font-mono"
             />
           </div>
 
@@ -203,17 +203,17 @@ export const TorrentsView: React.FC<Props> = ({
               type="checkbox"
               checked={autoStopSeeding}
               onChange={(e) => setAutoStopSeeding(e.target.checked)}
-              className="rounded border-slate-600 text-cyan-500"
+              className="rounded border-line text-accent"
             />
             <span>Auto-stop seeding at completion / cap</span>
           </label>
         </div>
 
         {probeInfo && probeInfo.files && probeInfo.files.length > 0 && (
-          <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-3 bg-slate-50/70 dark:bg-slate-950/60 space-y-2 text-xs">
+          <div className="rounded-xl border border-line p-3 bg-surface space-y-2 text-xs">
             <div className="font-semibold flex items-center justify-between">
               <span>Select Files in &ldquo;{probeInfo.name}&rdquo; ({formatBytes(probeInfo.total_bytes)})</span>
-              <span className="text-slate-400">{selectedFiles.length} / {probeInfo.files.length} selected</span>
+              <span className="text-fg3">{selectedFiles.length} / {probeInfo.files.length} selected</span>
             </div>
             <div className="max-h-40 overflow-y-auto space-y-1">
               {probeInfo.files.map((f) => {
@@ -223,13 +223,13 @@ export const TorrentsView: React.FC<Props> = ({
                     key={f.index}
                     type="button"
                     onClick={() => toggleProbeFile(f.index)}
-                    className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg hover:bg-slate-800/60 text-left"
+                    className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg hover:bg-hover text-left"
                   >
                     <span className="inline-flex items-center gap-2 truncate">
-                      {checked ? <CheckSquare className="w-3.5 h-3.5 text-cyan-400" /> : <Square className="w-3.5 h-3.5 text-slate-500" />}
+                      {checked ? <CheckSquare className="w-3.5 h-3.5 text-accent" /> : <Square className="w-3.5 h-3.5 text-fg3" />}
                       <span className="truncate">{f.path}</span>
                     </span>
-                    <span className="font-mono text-slate-400 shrink-0 ml-2">{formatBytes(f.length)}</span>
+                    <span className="font-mono text-fg3 shrink-0 ml-2">{formatBytes(f.length)}</span>
                   </button>
                 );
               })}
@@ -238,7 +238,7 @@ export const TorrentsView: React.FC<Props> = ({
         )}
 
         {error && (
-          <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-300">
+          <div className="rounded-xl border border-bad/30 bg-bad/10 p-3 text-xs text-bad">
             {error}
           </div>
         )}
@@ -247,7 +247,7 @@ export const TorrentsView: React.FC<Props> = ({
       {/* Active & Saved Torrents List */}
       <div className="space-y-3">
         {torrents.length === 0 ? (
-          <div className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-800 p-10 text-center text-xs text-slate-500">
+          <div className="rounded-2xl border border-dashed border-line p-10 text-center text-xs text-fg3">
             No torrents queued yet. Paste a magnet link or upload a <code>.torrent</code> file above.
           </div>
         ) : (
@@ -256,28 +256,28 @@ export const TorrentsView: React.FC<Props> = ({
             return (
               <div
                 key={t.id}
-                className="rounded-2xl border border-slate-200 dark:border-slate-800/80 bg-white/80 dark:bg-slate-900/70 p-4 space-y-3"
+                className="rounded-2xl border border-line bg-surface p-4 space-y-3"
               >
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="min-w-0 flex-1 space-y-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="font-semibold text-sm truncate">{t.name}</span>
-                      <span className="text-[11px] px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-400 border border-cyan-500/30 capitalize">
+                      <span className="text-[11px] px-2 py-0.5 rounded bg-accent/10 text-accent border border-accent/30 capitalize">
                         {t.status.replace('_', ' ')}
                       </span>
                       {t.kill_switch_tripped ? (
-                        <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-300 border border-rose-500/30">
+                        <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded bg-bad/10 text-bad border border-bad/30">
                           <ShieldAlert className="w-3 h-3" />
                           Kill-Switch Tripped
                         </span>
                       ) : (
-                        <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
+                        <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded bg-ok/10 text-ok border border-ok/30">
                           <ShieldCheck className="w-3 h-3" />
                           Kill-Switch Armed ({t.bound_iface_name})
                         </span>
                       )}
                     </div>
-                    <div className="text-xs text-slate-500 font-mono">
+                    <div className="text-xs text-fg3 font-mono">
                       Hash: {t.info_hash} &bull; Peers: {t.peers_connected} (Seeders: {t.seeders}, Leechers: {t.leechers}) &bull; Ratio: {t.share_ratio.toFixed(2)}
                     </div>
                   </div>
@@ -288,7 +288,7 @@ export const TorrentsView: React.FC<Props> = ({
                         type="button"
                         onClick={() => api.torrentAction(t.id, 'pause').then(onChanged)}
                         title="Pause"
-                        className="p-2 rounded-xl hover:bg-slate-800 text-amber-400"
+                        className="p-2 rounded-xl hover:bg-hover text-warn"
                       >
                         <Pause className="w-4 h-4" />
                       </button>
@@ -297,7 +297,7 @@ export const TorrentsView: React.FC<Props> = ({
                         type="button"
                         onClick={() => api.torrentAction(t.id, 'resume').then(onChanged)}
                         title="Resume"
-                        className="p-2 rounded-xl hover:bg-slate-800 text-emerald-400"
+                        className="p-2 rounded-xl hover:bg-hover text-ok"
                       >
                         <Play className="w-4 h-4" />
                       </button>
@@ -307,7 +307,7 @@ export const TorrentsView: React.FC<Props> = ({
                         type="button"
                         onClick={() => api.torrentAction(t.id, 'stop-seeding').then(onChanged)}
                         title="Stop Seeding"
-                        className="p-2 rounded-xl hover:bg-slate-800 text-cyan-400"
+                        className="p-2 rounded-xl hover:bg-hover text-accent"
                       >
                         <StopCircle className="w-4 h-4" />
                       </button>
@@ -316,7 +316,7 @@ export const TorrentsView: React.FC<Props> = ({
                       type="button"
                       onClick={() => api.deleteTorrent(t.id, false).then(onChanged)}
                       title="Remove Torrent"
-                      className="p-2 rounded-xl hover:bg-slate-800 text-rose-400"
+                      className="p-2 rounded-xl hover:bg-hover text-bad"
                     >
                       <Trash2 className="w-4 h-4" />
                     </button>
@@ -324,13 +324,13 @@ export const TorrentsView: React.FC<Props> = ({
                 </div>
 
                 <div className="space-y-1">
-                  <div className="h-2 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                  <div className="h-2 w-full rounded-full bg-hover overflow-hidden">
                     <div
-                      className="h-full bg-gradient-to-r from-cyan-500 to-emerald-500 transition-all duration-300"
+                      className="h-full bg-accent"
                       style={{ width: `${pct}%` }}
                     />
                   </div>
-                  <div className="flex flex-wrap justify-between text-xs text-slate-400 font-mono">
+                  <div className="flex flex-wrap justify-between text-xs text-fg3 font-mono">
                     <span>
                       {pct.toFixed(1)}% &bull; {formatBytes(t.downloaded_bytes)} / {formatBytes(t.total_bytes)} (Pieces {t.completed_pieces}/{t.total_pieces})
                     </span>
@@ -341,7 +341,7 @@ export const TorrentsView: React.FC<Props> = ({
                 </div>
 
                 {t.files && t.files.length > 0 && (
-                  <div className="pt-2 border-t border-slate-200 dark:border-slate-800/80 grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-xs">
+                  <div className="pt-2 border-t border-line grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-xs">
                     {t.files.map((f) => {
                       const nextSel = f.selected
                         ? t.files!.filter((x) => x.selected && x.index !== f.index).map((x) => x.index)
@@ -351,17 +351,17 @@ export const TorrentsView: React.FC<Props> = ({
                           key={f.index}
                           type="button"
                           onClick={() => api.updateTorrentFiles(t.id, nextSel).then(onChanged)}
-                          className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-slate-100/70 dark:bg-slate-950/60 hover:bg-slate-800/60 text-left"
+                          className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-surface hover:bg-hover text-left"
                         >
                           <span className="inline-flex items-center gap-2 truncate">
                             {f.selected ? (
-                              <CheckSquare className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                              <CheckSquare className="w-3.5 h-3.5 text-accent shrink-0" />
                             ) : (
-                              <Square className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                              <Square className="w-3.5 h-3.5 text-fg3 shrink-0" />
                             )}
                             <span className="truncate">{f.path}</span>
                           </span>
-                          <span className="font-mono text-slate-500 ml-2 shrink-0">
+                          <span className="font-mono text-fg3 ml-2 shrink-0">
                             {formatBytes(f.bytes_completed)}/{formatBytes(f.length)}
                           </span>
                         </button>

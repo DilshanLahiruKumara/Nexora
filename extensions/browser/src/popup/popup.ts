@@ -7,6 +7,7 @@ import {
 } from '../shared/protocol';
 import { InterceptionSettings } from '../shared/interception';
 import { prioritizeMediaItems } from '../shared/media';
+import { formatBytes, formatSpeed } from '../shared/format';
 
 interface PopupStateResponse {
   settings: InterceptionSettings;
@@ -14,18 +15,6 @@ interface PopupStateResponse {
   daemon: IpcResponse<StatusPayload>;
   progress?: ProgressSummaryItem[];
   media: DetectedMediaItem[];
-}
-
-function formatSize(bytes?: number): string {
-  if (!bytes || bytes <= 0) return 'Stream';
-  const units = ['B', 'KiB', 'MiB', 'GiB'];
-  let v = bytes;
-  let i = 0;
-  while (v >= 1024 && i < units.length - 1) {
-    v /= 1024;
-    i++;
-  }
-  return `${v.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
 }
 
 async function render(): Promise<void> {
@@ -100,20 +89,20 @@ async function render(): Promise<void> {
       statusPill.textContent = 'Connected';
       statusPill.className = 'pill pill-ok';
       if (handoffState.lastHandoff?.state === 'uncertain') {
-        statusError.textContent = `Last handoff could not be confirmed. Check Nexora before trying again. ${handoffState.lastHandoff.error || ''}`;
+        statusError.textContent = `The last download could not be confirmed. Check Nexora before trying again. ${handoffState.lastHandoff.error || ''}`;
         statusError.classList.remove('hidden');
       } else {
         statusError.classList.add('hidden');
       }
       statActive.textContent = String(activeJobsCount);
       statCompleted.textContent = String(state.daemon.payload.completed_jobs ?? 0);
-      statRoute.textContent = state.daemon.payload.routing_label || 'Smart Auto';
+      statRoute.textContent = state.daemon.payload.routing_label || 'Auto';
     } else {
       statusPill.textContent = 'Offline';
       statusPill.className = 'pill pill-offline';
       statusError.textContent =
         state?.daemon?.error ||
-        'Native host offline. Check Settings -> Browser Integration Status or run: nexora install-native-host --auto';
+        'Nexora is not reachable. Open Nexora, then check Settings → Browser Integration.';
       statusError.classList.remove('hidden');
     }
 
@@ -133,7 +122,7 @@ async function render(): Promise<void> {
           : 0;
       liveCard.classList.remove('hidden');
       liveName.textContent = first.filename;
-      livePct.textContent = `${pct.toFixed(0)}% • ${formatSize(first.speed_bps)}/s`;
+      livePct.textContent = `${pct.toFixed(0)}% • ${formatSpeed(first.speed_bps)}`;
       liveBar.style.width = `${pct}%`;
     } else {
       liveCard.classList.add('hidden');
@@ -150,7 +139,7 @@ async function render(): Promise<void> {
       if (items.length === 0) {
         const empty = document.createElement('div');
         empty.className = 'empty';
-        empty.textContent = 'No HTML5 media streams detected on this tab yet.';
+        empty.textContent = 'No media detected on this tab yet.';
         mediaList.appendChild(empty);
       } else {
         for (const item of items) {
@@ -172,7 +161,7 @@ async function render(): Promise<void> {
           fmtChip.textContent = (item.mime_type || 'media').split('/').pop() || 'stream';
           const szChip = document.createElement('span');
           szChip.className = 'chip';
-          szChip.textContent = formatSize(item.content_length);
+          szChip.textContent = item.content_length ? formatBytes(item.content_length) : 'Stream';
           chips.appendChild(fmtChip);
           chips.appendChild(szChip);
 

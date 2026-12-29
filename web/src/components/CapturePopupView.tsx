@@ -12,7 +12,6 @@ import {
   Plus,
   Clock,
   ShieldCheck,
-  Sparkles,
   X,
 } from 'lucide-react';
 import { api } from '../api';
@@ -41,22 +40,22 @@ interface Props {
 export function FileTypeIcon({ filename, className = 'w-5 h-5' }: { filename: string; className?: string }) {
   const lower = filename.toLowerCase();
   if (/\.(mp4|mkv|webm|mov|avi|flv|3gp|m4v|mpeg|mpg|wmv)$/.test(lower)) {
-    return <Film className={`${className} text-cyan-400`} />;
+    return <Film className={`${className} text-accent`} />;
   }
   if (/\.(mp3|m4a|aac|flac|wav|ogg)$/.test(lower)) {
-    return <Music className={`${className} text-emerald-400`} />;
+    return <Music className={`${className} text-ok`} />;
   }
   if (/\.(zip|rar|7z|tar|gz|bz2|tgz|iso|img|dmg)$/.test(lower)) {
-    return <FileArchive className={`${className} text-amber-400`} />;
+    return <FileArchive className={`${className} text-warn`} />;
   }
   if (/\.(pdf|ppt|pptx|doc|docx|txt)$/.test(lower)) {
-    return <FileText className={`${className} text-sky-400`} />;
+    return <FileText className={`${className} text-accent`} />;
   }
-  return <File className={`${className} text-cyan-400`} />;
+  return <File className={`${className} text-accent`} />;
 }
 
 export function routeBadgeLabel(routingStatus: RoutingStatus | null): { label: string; tunneled: boolean } {
-  if (!routingStatus) return { label: 'Smart Auto', tunneled: false };
+  if (!routingStatus) return { label: 'Auto', tunneled: false };
   const reason = routingStatus.reason;
   const eff = routingStatus.effective_mode;
   if (eff === 'custom_proxy') return { label: 'Custom Proxy', tunneled: true };
@@ -67,7 +66,7 @@ export function routeBadgeLabel(routingStatus: RoutingStatus | null): { label: s
     return { label: 'Direct', tunneled: false };
   }
   if ((routingStatus.active_nic_count || 0) >= 2) {
-    return { label: `Dual-ISP (${routingStatus.active_nic_count})`, tunneled: false };
+    return { label: `${routingStatus.active_nic_count} adapters`, tunneled: false };
   }
   return { label: 'Direct', tunneled: false };
 }
@@ -99,7 +98,7 @@ export const CapturePopupView: React.FC<Props> = ({
   const userEditedCatRef = useRef(false);
 
   useEffect(() => {
-    nativeSetTitle('Download File Info — Nexora');
+    nativeSetTitle('New Download — Nexora');
   }, []);
 
   useEffect(() => {
@@ -240,12 +239,12 @@ export const CapturePopupView: React.FC<Props> = ({
     : 'Default category folder';
 
   return (
-    <div className="h-screen w-screen overflow-y-auto bg-[#090D16] text-slate-100 flex flex-col justify-between p-4 select-none">
+    <div className="h-screen w-screen overflow-y-auto bg-canvas text-fg flex flex-col justify-between p-4 select-none">
       <div className="space-y-3 min-h-0">
         {/* Header */}
-        <div className="flex items-start justify-between gap-3 p-3 rounded-xl bg-slate-900/80 border border-cyan-500/25 shadow-lg shadow-cyan-950/20">
+        <div className="flex items-start justify-between gap-3 p-3 rounded-xl bg-surface border border-accent/30">
           <div className="flex items-center gap-3 min-w-0">
-            <div className="w-10 h-10 rounded-xl bg-cyan-500/10 border border-cyan-500/30 flex items-center justify-center shrink-0">
+            <div className="w-10 h-10 rounded-xl bg-accent/10 border border-accent/30 flex items-center justify-center shrink-0">
               <FileTypeIcon filename={displayName} className="w-5 h-5" />
             </div>
             <div className="min-w-0">
@@ -253,12 +252,12 @@ export const CapturePopupView: React.FC<Props> = ({
                 {displayName}
               </div>
               <div className="flex flex-wrap items-center gap-1.5 mt-1 text-[11px]">
-                <span className="px-2 py-0.5 rounded-full bg-slate-800 text-slate-200 font-mono">
-                  {pending?.estimated_size ? formatBytes(pending.estimated_size) : 'Probing size...'}
+                <span className="px-2 py-0.5 rounded bg-hover text-fg font-mono">
+                  {pending?.estimated_size ? formatBytes(pending.estimated_size) : 'Checking size…'}
                 </span>
                 {(pending?.reliability_score ?? 0) > 0 && (
-                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/25">
-                    <ShieldCheck className="w-3 h-3" /> {pending?.reliability_score}/100
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-ok/10 text-ok border border-ok/30">
+                    <ShieldCheck className="w-3 h-3" /> Resume Support {pending?.reliability_score}/100
                   </span>
                 )}
               </div>
@@ -266,13 +265,13 @@ export const CapturePopupView: React.FC<Props> = ({
           </div>
 
           <span
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium border shrink-0 ${
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] font-medium border shrink-0 ${
               route.tunneled
-                ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
-                : 'bg-cyan-500/15 border-cyan-500/30 text-cyan-300'
+                ? 'bg-ok/10 border-ok/30 text-ok'
+                : 'bg-accent/10 border-accent/30 text-accent'
             }`}
           >
-            <span className={`w-1.5 h-1.5 rounded-full ${route.tunneled ? 'bg-emerald-400' : 'bg-cyan-400'}`} />
+            <span className={`w-1.5 h-1.5 rounded-full ${route.tunneled ? 'bg-ok' : 'bg-accent'}`} />
             {route.label}
           </span>
         </div>
@@ -281,8 +280,8 @@ export const CapturePopupView: React.FC<Props> = ({
         <div className="space-y-2.5 text-xs">
           {/* Source URL Pill */}
           <div>
-            <label className="block text-[11px] text-slate-400 mb-1">Download URL</label>
-            <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-900/90 border border-slate-800 font-mono text-[11px] text-slate-300">
+            <label className="block text-[11px] text-fg3 mb-1">Download URL</label>
+            <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-surface border border-line font-mono text-[11px] text-fg2">
               <span className="truncate flex-1 select-text">{pending?.request.url || 'Loading...'}</span>
               <button
                 type="button"
@@ -293,9 +292,9 @@ export const CapturePopupView: React.FC<Props> = ({
                   window.setTimeout(() => setCopiedURL(false), 1400);
                 }}
                 title="Copy URL"
-                className="p-1 rounded hover:bg-slate-800 text-slate-400 hover:text-cyan-400 shrink-0"
+                className="p-1 rounded hover:bg-hover text-fg3 hover:text-accent shrink-0"
               >
-                {copiedURL ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                {copiedURL ? <Check className="w-3.5 h-3.5 text-ok" /> : <Copy className="w-3.5 h-3.5" />}
               </button>
             </div>
           </div>
@@ -303,7 +302,7 @@ export const CapturePopupView: React.FC<Props> = ({
           {/* Filename + Category */}
           <div className="grid grid-cols-12 gap-2.5">
             <div className="col-span-7">
-              <label className="block text-[11px] text-slate-400 mb-1">Save As</label>
+              <label className="block text-[11px] text-fg3 mb-1">Save As</label>
               <input
                 type="text"
                 value={filename}
@@ -311,11 +310,11 @@ export const CapturePopupView: React.FC<Props> = ({
                   userEditedNameRef.current = true;
                   setFilename(e.target.value);
                 }}
-                className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800 focus:border-cyan-500/60 focus:outline-none text-slate-100"
+                className="w-full px-2.5 py-1.5 rounded-lg bg-surface border border-line focus:border-accent/30 focus:outline-none text-fg"
               />
             </div>
             <div className="col-span-5">
-              <label className="block text-[11px] text-slate-400 mb-1">Category</label>
+              <label className="block text-[11px] text-fg3 mb-1">Category</label>
               <div className="flex items-center gap-1">
                 <select
                   value={category}
@@ -323,7 +322,7 @@ export const CapturePopupView: React.FC<Props> = ({
                     userEditedCatRef.current = true;
                     setCategory(e.target.value);
                   }}
-                  className="flex-1 min-w-0 px-2 py-1.5 rounded-lg bg-slate-900 border border-slate-800 focus:border-cyan-500/60 focus:outline-none text-slate-100"
+                  className="flex-1 min-w-0 px-2 py-1.5 rounded-lg bg-surface border border-line focus:border-accent/30 focus:outline-none text-fg"
                 >
                   {categories.map((c) => (
                     <option key={c.id} value={c.name}>
@@ -338,7 +337,7 @@ export const CapturePopupView: React.FC<Props> = ({
                   type="button"
                   onClick={() => setNewCatOpen((v) => !v)}
                   title="New Category"
-                  className="p-1.5 rounded-lg bg-slate-900 border border-slate-800 hover:border-cyan-500/50 text-cyan-400"
+                  className="p-1.5 rounded-lg bg-surface border border-line hover:border-accent/30 text-accent"
                 >
                   <Plus className="w-3.5 h-3.5" />
                 </button>
@@ -353,9 +352,9 @@ export const CapturePopupView: React.FC<Props> = ({
                 value={newCatName}
                 onChange={(e) => setNewCatName(e.target.value)}
                 placeholder="New category name..."
-                className="flex-1 px-2.5 py-1 rounded-lg bg-slate-900 border border-cyan-500/40 text-xs focus:outline-none"
+                className="flex-1 px-2.5 py-1 rounded-lg bg-surface border border-accent/30 text-xs focus:outline-none"
               />
-              <button type="submit" className="px-3 py-1 rounded-lg bg-cyan-500 text-slate-950 font-semibold">
+              <button type="submit" className="px-3 py-1 rounded-lg bg-accent text-white font-semibold">
                 Add
               </button>
             </form>
@@ -364,13 +363,13 @@ export const CapturePopupView: React.FC<Props> = ({
           {/* Save Path + Native Folder Picker */}
           <div>
             <div className="flex items-center justify-between mb-1">
-              <label className="text-[11px] text-slate-400">Save To Folder</label>
-              <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-400 cursor-pointer">
+              <label className="text-[11px] text-fg3">Save To Folder</label>
+              <label className="inline-flex items-center gap-1.5 text-[11px] text-fg3 cursor-pointer">
                 <input
                   type="checkbox"
                   checked={rememberPath}
                   onChange={(e) => setRememberPath(e.target.checked)}
-                  className="accent-cyan-500"
+                  className="accent-accent"
                 />
                 Remember path for {category}
               </label>
@@ -381,29 +380,29 @@ export const CapturePopupView: React.FC<Props> = ({
                 value={saveDir}
                 onChange={(e) => setSaveDir(e.target.value)}
                 placeholder={defaultPlaceholder}
-                className="flex-1 px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800 focus:border-cyan-500/60 focus:outline-none font-mono text-[11px]"
+                className="flex-1 px-2.5 py-1.5 rounded-lg bg-surface border border-line focus:border-accent/30 focus:outline-none font-mono text-[11px]"
               />
               <button
                 type="button"
                 onClick={handlePickFolder}
                 title="Browse Folder"
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-cyan-400 font-semibold"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-surface hover:bg-hover border border-line text-accent font-semibold"
               >
                 <FolderOpen className="w-3.5 h-3.5" /> ...
               </button>
             </div>
           </div>
 
-          {/* 1-Click Recipe + Description */}
+          {/* Preset + Description */}
           <div className="grid grid-cols-12 gap-2.5">
             <div className="col-span-5">
-              <label className="flex items-center gap-1 text-[11px] text-slate-400 mb-1">
-                <Sparkles className="w-3 h-3 text-cyan-400" /> Network Recipe
+              <label className="flex items-center gap-1 text-[11px] text-fg3 mb-1">
+                Download Preset
               </label>
               <select
                 value={recipeId}
                 onChange={(e) => setRecipeId(e.target.value)}
-                className="w-full px-2 py-1.5 rounded-lg bg-slate-900 border border-slate-800 focus:border-cyan-500/60 focus:outline-none"
+                className="w-full px-2 py-1.5 rounded-lg bg-surface border border-line focus:border-accent/30 focus:outline-none"
               >
                 {recipes.map((r) => (
                   <option key={r.id} value={r.id}>
@@ -413,31 +412,31 @@ export const CapturePopupView: React.FC<Props> = ({
               </select>
             </div>
             <div className="col-span-7">
-              <label className="block text-[11px] text-slate-400 mb-1">Description (optional)</label>
+              <label className="block text-[11px] text-fg3 mb-1">Description (optional)</label>
               <input
                 type="text"
                 value={description}
                 onChange={(e) => setDescription(e.target.value)}
                 placeholder="Notes or referer..."
-                className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800 focus:border-cyan-500/60 focus:outline-none"
+                className="w-full px-2.5 py-1.5 rounded-lg bg-surface border border-line focus:border-accent/30 focus:outline-none"
               />
             </div>
           </div>
         </div>
 
         {errMsg && (
-          <div className="px-3 py-1.5 rounded-lg bg-rose-500/15 border border-rose-500/30 text-rose-300 text-xs">
+          <div className="px-3 py-1.5 rounded-lg bg-bad/10 border border-bad/30 text-bad text-xs">
             {errMsg}
           </div>
         )}
       </div>
 
       {/* Footer Actions */}
-      <div className="flex items-center justify-between gap-2 pt-3 border-t border-slate-800/80 text-xs">
+      <div className="flex items-center justify-between gap-2 pt-3 border-t border-line text-xs">
         <button
           type="button"
           onClick={handleCancel}
-          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-700 hover:bg-slate-800 text-slate-300"
+          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-line hover:bg-hover text-fg2"
         >
           <X className="w-3.5 h-3.5" /> Cancel
         </button>
@@ -447,7 +446,7 @@ export const CapturePopupView: React.FC<Props> = ({
             type="button"
             disabled={submitting || !pending}
             onClick={() => handleSubmit(true)}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-hover hover:bg-line text-fg font-medium disabled:opacity-50"
           >
             <Clock className="w-3.5 h-3.5" /> Download Later
           </button>
@@ -455,7 +454,7 @@ export const CapturePopupView: React.FC<Props> = ({
             type="button"
             disabled={submitting || !pending}
             onClick={() => handleSubmit(false)}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-gradient-to-r from-cyan-500 to-emerald-400 hover:brightness-110 text-slate-950 font-bold shadow-lg shadow-cyan-500/20 disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded text-white font-medium disabled:opacity-50 bg-accent hover:bg-accent/90"
           >
             <Play className="w-3.5 h-3.5 fill-current" />
             {submitting ? 'Starting...' : 'Start Download'}

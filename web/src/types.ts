@@ -1,5 +1,6 @@
 export type JobStatus =
   | 'queued'
+  | 'waiting_network'
   | 'active'
   | 'muxing'
   | 'paused'

@@ -1,10 +1,47 @@
+export type UnitStyle = 'standard' | 'iec';
+
+const UNIT_STYLE_KEY = 'nexora_unit_style';
+
+export function getUnitStyle(): UnitStyle {
+  try {
+    return window.localStorage.getItem(UNIT_STYLE_KEY) === 'iec' ? 'iec' : 'standard';
+  } catch {
+    return 'standard';
+  }
+}
+
+export function setUnitStyle(style: UnitStyle): void {
+  try {
+    window.localStorage.setItem(UNIT_STYLE_KEY, style);
+  } catch {
+    // storage unavailable: keep the default
+  }
+}
+
+/** Display label for a binary (1024-based) unit: "MB" or "MiB" per preference. */
+export function unitLabel(unit: 'B' | 'KB' | 'MB' | 'GB' | 'TB'): string {
+  return unit === 'B' || getUnitStyle() === 'standard' ? unit : `${unit[0]}iB`;
+}
+
+const UNITS = ['B', 'KB', 'MB', 'GB', 'TB'] as const;
+
+const roundUnit = (value: number, index: number): number =>
+  Number(value.toFixed(index === 0 || value >= 100 ? 0 : value >= 10 ? 1 : 2));
+
 export function formatBytes(bytes: number | undefined | null): string {
-  if (bytes === undefined || bytes === null || bytes < 0) return 'Unknown';
-  if (bytes === 0) return '0 B';
-  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
-  const exp = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
-  const val = bytes / Math.pow(1024, exp);
-  return `${val >= 100 || exp === 0 ? val.toFixed(0) : val.toFixed(2)} ${units[exp]}`;
+  if (bytes === undefined || bytes === null || !Number.isFinite(bytes) || bytes < 0) return 'Unknown';
+  let value = bytes;
+  let index = 0;
+  while (value >= 1024 && index < UNITS.length - 1) {
+    value /= 1024;
+    index++;
+  }
+  let rounded = roundUnit(value, index);
+  if (rounded >= 1024 && index < UNITS.length - 1) {
+    index++;
+    rounded = roundUnit(rounded / 1024, index);
+  }
+  return `${rounded} ${unitLabel(UNITS[index])}`;
 }
 
 export function formatSpeed(bps: number | undefined | null): string {
@@ -32,12 +69,8 @@ export function formatETA(seconds: number | undefined | null): string {
   return `${h}h ${m % 60}m`;
 }
 
-const IFACE_PALETTE = [
-  { name: 'Cyan', bg: 'bg-cyan-500', text: 'text-cyan-400', stroke: '#06b6d4', hex: '#06b6d4' },
-  { name: 'Emerald', bg: 'bg-emerald-500', text: 'text-emerald-400', stroke: '#10b981', hex: '#10b981' },
-  { name: 'Violet', bg: 'bg-violet-500', text: 'text-violet-400', stroke: '#8b5cf6', hex: '#8b5cf6' },
-  { name: 'Rose', bg: 'bg-rose-500', text: 'text-rose-400', stroke: '#f43f5e', hex: '#f43f5e' },
-];
+// Per-adapter data colours, used only by the chart and segment map.
+const IFACE_PALETTE = ['#3B82F6', '#14B8A6', '#8B5CF6', '#D97706'].map((hex) => ({ hex }));
 
 export function colorForInterface(ifaceId: string, allIds: string[]) {
   const idx = Math.max(0, allIds.indexOf(ifaceId));

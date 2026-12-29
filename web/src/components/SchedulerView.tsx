@@ -84,9 +84,9 @@ export const SchedulerView: React.FC<Props> = ({ queues, jobs, onChanged }) => {
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
       {/* Queues List */}
-      <div className="lg:col-span-4 rounded-2xl border border-slate-200 dark:border-slate-800/80 bg-white/80 dark:bg-slate-900/70 p-4 space-y-3">
+      <div className="lg:col-span-4 rounded-2xl border border-line bg-surface p-4 space-y-3">
         <div className="flex items-center gap-2 text-sm font-semibold">
-          <CalendarClock className="w-4 h-4 text-cyan-400" />
+          <CalendarClock className="w-4 h-4 text-accent" />
           <span>Download Queues</span>
         </div>
 
@@ -98,15 +98,15 @@ export const SchedulerView: React.FC<Props> = ({ queues, jobs, onChanged }) => {
                 key={q.id}
                 className={`flex items-center justify-between px-3 py-2 rounded-xl text-xs cursor-pointer transition ${
                   q.id === selectedId
-                    ? 'bg-cyan-500/15 text-cyan-400 border border-cyan-500/30 font-semibold'
-                    : 'hover:bg-slate-100 dark:hover:bg-slate-800/70'
+                    ? 'bg-accent/10 text-accent border border-accent/30 font-semibold'
+                    : 'hover:bg-hover'
                 }`}
                 onClick={() => setSelectedId(q.id)}
               >
                 <span>
-                  {q.name} {!q.enabled && <span className="text-slate-500">(Paused)</span>}
+                  {q.name} {!q.enabled && <span className="text-fg3">(Paused)</span>}
                 </span>
-                <span className="px-1.5 py-0.5 rounded bg-slate-800 font-mono text-slate-300">
+                <span className="px-1.5 py-0.5 rounded bg-hover font-mono text-fg2">
                   {count}
                 </span>
               </div>
@@ -114,18 +114,18 @@ export const SchedulerView: React.FC<Props> = ({ queues, jobs, onChanged }) => {
           })}
         </div>
 
-        <div className="flex gap-1.5 pt-2 border-t border-slate-200 dark:border-slate-800 text-xs">
+        <div className="flex gap-1.5 pt-2 border-t border-line text-xs">
           <input
             type="text"
             value={newQueueName}
             onChange={(e) => setNewQueueName(e.target.value)}
             placeholder="New queue name..."
-            className="flex-1 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
+            className="flex-1 px-2.5 py-1.5 rounded-lg border border-line bg-surface"
           />
           <button
             type="button"
             onClick={handleCreateQueue}
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-cyan-500 text-slate-950 font-semibold"
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-accent text-white font-semibold"
           >
             <Plus className="w-3.5 h-3.5" /> Add
           </button>
@@ -135,7 +135,7 @@ export const SchedulerView: React.FC<Props> = ({ queues, jobs, onChanged }) => {
       {/* Queue Schedule & Ordering */}
       <div className="lg:col-span-8 space-y-4">
         {draft && (
-          <div className="rounded-2xl border border-slate-200 dark:border-slate-800/80 bg-white/80 dark:bg-slate-900/70 p-5 space-y-4 text-xs">
+          <div className="rounded-2xl border border-line bg-surface p-5 space-y-4 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-sm font-semibold">{draft.name} Schedule &amp; Rules</h3>
               <div className="flex items-center gap-2">
@@ -143,7 +143,7 @@ export const SchedulerView: React.FC<Props> = ({ queues, jobs, onChanged }) => {
                   <button
                     type="button"
                     onClick={() => api.deleteQueue(draft.id).then(onChanged)}
-                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl border border-rose-500/30 text-rose-400 hover:bg-rose-500/10"
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl border border-bad/30 text-bad hover:bg-bad/10"
                   >
                     <Trash2 className="w-3.5 h-3.5" /> Delete
                   </button>
@@ -152,7 +152,7 @@ export const SchedulerView: React.FC<Props> = ({ queues, jobs, onChanged }) => {
                   type="button"
                   disabled={saving}
                   onClick={handleSave}
-                  className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold"
+                  className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl bg-accent hover:bg-accent/90 text-white font-semibold"
                 >
                   <Save className="w-3.5 h-3.5" />
                   {saving ? 'Saving...' : 'Save Queue'}
@@ -166,7 +166,7 @@ export const SchedulerView: React.FC<Props> = ({ queues, jobs, onChanged }) => {
                   type="checkbox"
                   checked={draft.enabled}
                   onChange={(e) => setDraft({ ...draft, enabled: e.target.checked })}
-                  className="rounded border-slate-600 text-cyan-500"
+                  className="rounded border-line text-accent"
                 />
                 <span>Queue Enabled</span>
               </label>
@@ -175,7 +175,7 @@ export const SchedulerView: React.FC<Props> = ({ queues, jobs, onChanged }) => {
                   type="checkbox"
                   checked={draft.window_enabled}
                   onChange={(e) => setDraft({ ...draft, window_enabled: e.target.checked })}
-                  className="rounded border-slate-600 text-cyan-500"
+                  className="rounded border-line text-accent"
                 />
                 <span>Enforce Day &amp; Time Schedule</span>
               </label>
@@ -183,7 +183,7 @@ export const SchedulerView: React.FC<Props> = ({ queues, jobs, onChanged }) => {
 
             {/* Interactive Sun-Sat Day Pills */}
             <div className="space-y-1.5">
-              <label className="block text-slate-400 font-medium">Active Days</label>
+              <label className="block text-fg3 font-medium">Active Days</label>
               <div className="flex flex-wrap gap-1.5">
                 {DAY_LABELS.map((lbl, idx) => {
                   const active = (draft.days || []).includes(idx);
@@ -194,8 +194,8 @@ export const SchedulerView: React.FC<Props> = ({ queues, jobs, onChanged }) => {
                       onClick={() => toggleDay(idx)}
                       className={`px-3 py-1.5 rounded-lg font-medium border transition ${
                         active
-                          ? 'bg-cyan-500 text-slate-950 border-cyan-400 font-semibold'
-                          : 'bg-slate-950/60 border-slate-700 text-slate-400'
+                          ? 'bg-accent text-white border-accent font-semibold'
+                          : 'bg-surface border-line text-fg3'
                       }`}
                     >
                       {lbl}
@@ -207,60 +207,60 @@ export const SchedulerView: React.FC<Props> = ({ queues, jobs, onChanged }) => {
 
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
               <div className="space-y-1">
-                <label className="block text-slate-400">Start Time</label>
+                <label className="block text-fg3">Start Time</label>
                 <input
                   type="time"
                   value={draft.start_hhmm}
                   onChange={(e) => setDraft({ ...draft, start_hhmm: e.target.value })}
-                  className="w-full px-2.5 py-1.5 rounded-lg border border-slate-700 bg-slate-950 font-mono"
+                  className="w-full px-2.5 py-1.5 rounded-lg border border-line bg-surface font-mono"
                 />
               </div>
               <div className="space-y-1">
-                <label className="block text-slate-400">Stop Time</label>
+                <label className="block text-fg3">Stop Time</label>
                 <input
                   type="time"
                   value={draft.stop_hhmm}
                   onChange={(e) => setDraft({ ...draft, stop_hhmm: e.target.value })}
-                  className="w-full px-2.5 py-1.5 rounded-lg border border-slate-700 bg-slate-950 font-mono"
+                  className="w-full px-2.5 py-1.5 rounded-lg border border-line bg-surface font-mono"
                 />
               </div>
               <div className="space-y-1">
-                <label className="block text-slate-400">Files Simultaneously</label>
+                <label className="block text-fg3">Files Simultaneously</label>
                 <input
                   type="number"
                   min={1}
                   max={10}
                   value={draft.max_concurrent}
                   onChange={(e) => setDraft({ ...draft, max_concurrent: Number(e.target.value) })}
-                  className="w-full px-2.5 py-1.5 rounded-lg border border-slate-700 bg-slate-950 font-mono"
+                  className="w-full px-2.5 py-1.5 rounded-lg border border-line bg-surface font-mono"
                 />
               </div>
               <div className="space-y-1">
-                <label className="block text-slate-400">Retries On Failure</label>
+                <label className="block text-fg3">Retries On Failure</label>
                 <input
                   type="number"
                   min={0}
                   max={20}
                   value={draft.max_retries}
                   onChange={(e) => setDraft({ ...draft, max_retries: Number(e.target.value) })}
-                  className="w-full px-2.5 py-1.5 rounded-lg border border-slate-700 bg-slate-950 font-mono"
+                  className="w-full px-2.5 py-1.5 rounded-lg border border-line bg-surface font-mono"
                 />
               </div>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="space-y-1">
-                <label className="block text-slate-400">Periodic Queue Check (minutes)</label>
+                <label className="block text-fg3">Periodic Queue Check (minutes)</label>
                 <input
                   type="number"
                   min={0}
                   value={draft.periodic_check_min}
                   onChange={(e) => setDraft({ ...draft, periodic_check_min: Number(e.target.value) })}
-                  className="w-full px-2.5 py-1.5 rounded-lg border border-slate-700 bg-slate-950 font-mono"
+                  className="w-full px-2.5 py-1.5 rounded-lg border border-line bg-surface font-mono"
                 />
               </div>
               <div className="space-y-1">
-                <label className="block text-slate-400">When Queue Finishes</label>
+                <label className="block text-fg3">When Queue Finishes</label>
                 <select
                   value={draft.post_action}
                   onChange={(e) =>
@@ -269,10 +269,10 @@ export const SchedulerView: React.FC<Props> = ({ queues, jobs, onChanged }) => {
                       post_action: e.target.value as DownloadQueue['post_action'],
                     })
                   }
-                  className="w-full px-2.5 py-1.5 rounded-lg border border-slate-700 bg-slate-950"
+                  className="w-full px-2.5 py-1.5 rounded-lg border border-line bg-surface"
                 >
                   <option value="none">Do Nothing</option>
-                  <option value="exit_daemon">Exit Nexora Daemon</option>
+                  <option value="exit_daemon">Exit Nexora</option>
                   <option value="sleep">Sleep PC</option>
                   <option value="shutdown">Shutdown PC (Opt-in)</option>
                 </select>
@@ -282,28 +282,28 @@ export const SchedulerView: React.FC<Props> = ({ queues, jobs, onChanged }) => {
         )}
 
         {/* Queue Job Ordering */}
-        <div className="rounded-2xl border border-slate-200 dark:border-slate-800/80 bg-white/80 dark:bg-slate-900/70 p-4 space-y-2 text-xs">
+        <div className="rounded-2xl border border-line bg-surface p-4 space-y-2 text-xs">
           <div className="font-semibold text-sm">Queued Order ({queueJobs.length})</div>
           {queueJobs.length === 0 ? (
-            <div className="text-slate-500 py-4 text-center">No active or queued items in this queue.</div>
+            <div className="text-fg3 py-4 text-center">No active or queued items in this queue.</div>
           ) : (
             <div className="space-y-1.5">
               {queueJobs.map((j, idx) => (
                 <div
                   key={j.id}
-                  className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-950/50 border border-slate-800"
+                  className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-surface border border-line"
                 >
                   <div className="truncate">
-                    <span className="text-slate-500 font-mono mr-2">#{idx + 1}</span>
+                    <span className="text-fg3 font-mono mr-2">#{idx + 1}</span>
                     <span className="font-medium">{j.filename}</span>
-                    <span className="ml-2 text-slate-500 capitalize">({j.status})</span>
+                    <span className="ml-2 text-fg3 capitalize">({j.status})</span>
                   </div>
                   <div className="flex items-center gap-1">
                     <button
                       type="button"
                       disabled={idx === 0}
                       onClick={() => moveJob(idx, -1)}
-                      className="p-1 rounded hover:bg-slate-800 disabled:opacity-30"
+                      className="p-1 rounded hover:bg-hover disabled:opacity-30"
                     >
                       <ArrowUp className="w-3.5 h-3.5" />
                     </button>
@@ -311,7 +311,7 @@ export const SchedulerView: React.FC<Props> = ({ queues, jobs, onChanged }) => {
                       type="button"
                       disabled={idx === queueJobs.length - 1}
                       onClick={() => moveJob(idx, 1)}
-                      className="p-1 rounded hover:bg-slate-800 disabled:opacity-30"
+                      className="p-1 rounded hover:bg-hover disabled:opacity-30"
                     >
                       <ArrowDown className="w-3.5 h-3.5" />
                     </button>

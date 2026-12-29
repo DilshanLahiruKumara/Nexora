@@ -321,7 +321,7 @@ func renderBenchScorecard(w io.Writer, r benchReport) {
 	fmt.Fprintln(w, "=== Nexora Benchmark Scorecard ===")
 	fmt.Fprintf(w, "  Mode             : %s\n", r.Mode)
 	fmt.Fprintf(w, "  Evaluated Size   : %s (%d bytes)\n", formatBytes(r.TargetBytes), r.TargetBytes)
-	fmt.Fprintf(w, "  Peak Heap RAM    : %.2f MiB\n", r.PeakHeapMiB)
+	fmt.Fprintf(w, "  Peak Heap RAM    : %.2f MB\n", r.PeakHeapMiB)
 	fmt.Fprintf(w, "  SHA-256 Match    : %v (%s)\n", r.SHA256Verified, r.SHA256)
 
 	if r.Mode == "multi-interface-aggregation" {
