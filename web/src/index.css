@@ -72,6 +72,15 @@
 }
 
 @layer components {
+  .tool-section {
+    @apply border-t border-line pt-4;
+  }
+  .tool-view {
+    @apply bg-surface text-xs;
+  }
+  .tool-view .text-fg3 {
+    color: rgb(var(--fg2));
+  }
   .btn {
     @apply inline-flex h-7 shrink-0 items-center justify-center gap-1.5 rounded px-2.5 text-xs font-medium text-fg2 hover:bg-hover hover:text-fg disabled:pointer-events-none disabled:opacity-40;
   }

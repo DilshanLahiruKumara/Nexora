@@ -110,7 +110,7 @@ export const MediaView: React.FC<Props> = ({
     <div className="space-y-5">
       {/* Sidecar Tools Banner */}
       {tools && (
-        <div className="rounded-2xl border border-line bg-surface p-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="tool-section flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-3">
             <div className="flex items-center gap-2 text-xs font-semibold text-fg3">
               <Terminal className="w-4 h-4 text-accent" />
@@ -142,13 +142,13 @@ export const MediaView: React.FC<Props> = ({
       )}
 
       {/* Media URL Analyzer Card */}
-      <div className="rounded-2xl border border-line bg-surface p-5 space-y-4">
+      <div className="tool-section space-y-4">
         <div className="flex items-center gap-2">
           <Film className="w-5 h-5 text-accent" />
           <div>
-            <h2 className="text-sm font-semibold">Media Grabber (Multi-NIC HLS / DASH / yt-dlp Extractor)</h2>
+            <h2 className="text-sm font-semibold">Download media</h2>
             <p className="text-xs text-fg3">
-              Paste any video page URL, HLS (.m3u8), or DASH (.mpd) manifest. Bulk segments always accelerate over all Nexora interfaces.
+              Paste a video page or a direct HLS (.m3u8) or DASH (.mpd) link to see available formats.
             </p>
           </div>
         </div>
@@ -159,13 +159,13 @@ export const MediaView: React.FC<Props> = ({
             value={url}
             onChange={(e) => setUrl(e.target.value)}
             placeholder="https://example.com/watch/... or https://cdn.example.com/master.m3u8"
-            className="flex-1 min-w-[260px] px-3.5 py-2 rounded-xl border border-line bg-surface text-sm focus:outline-none focus:ring-2 focus:ring-accent"
+            className="flex-1 min-w-[260px] px-3.5 py-2 rounded-md border border-line bg-surface text-sm focus:outline-none focus:ring-2 focus:ring-accent"
           />
           <button
             type="button"
             disabled={probing || !url.trim()}
             onClick={() => handleAnalyze()}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-accent hover:bg-accent/90 disabled:opacity-50 text-white font-semibold text-sm"
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-md bg-accent hover:bg-accent/90 disabled:opacity-50 text-white font-semibold text-sm"
           >
             {probing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Search className="w-4 h-4" />}
             Analyze Media
@@ -173,7 +173,7 @@ export const MediaView: React.FC<Props> = ({
         </div>
 
         {probeErr && (
-          <div className="flex items-start gap-2 rounded-xl border border-bad/30 bg-bad/10 p-3 text-xs text-bad">
+          <div className="flex items-start gap-2 rounded-md border border-bad/30 bg-bad/10 p-3 text-xs text-bad">
             <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5 text-bad" />
             <span>{probeErr}</span>
           </div>
@@ -186,7 +186,7 @@ export const MediaView: React.FC<Props> = ({
                 <img
                   src={info.thumbnail}
                   alt={info.title}
-                  className="w-36 h-20 object-cover rounded-xl border border-line"
+                  className="w-36 h-20 object-cover rounded-md border border-line"
                 />
               )}
               <div className="min-w-0 flex-1 space-y-1">
@@ -208,7 +208,7 @@ export const MediaView: React.FC<Props> = ({
                 <select
                   value={quality}
                   onChange={(e) => setQuality(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl border border-line bg-surface"
+                  className="w-full px-3 py-2 rounded-md border border-line bg-surface"
                 >
                   <option value="best">Best Available</option>
                   <option value="2160p">4K (2160p)</option>
@@ -220,11 +220,11 @@ export const MediaView: React.FC<Props> = ({
               </div>
 
               <div className="space-y-1">
-                <label className="block text-fg3 font-medium">Exact Stream Override</label>
+                <label className="block text-fg3 font-medium">Choose a stream</label>
                 <select
                   value={videoFormatId}
                   onChange={(e) => setVideoFormatId(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl border border-line bg-surface"
+                  className="w-full px-3 py-2 rounded-md border border-line bg-surface"
                 >
                   <option value="">Auto-select by quality</option>
                   {info.formats.map((f) => (
@@ -240,9 +240,9 @@ export const MediaView: React.FC<Props> = ({
                 <select
                   value={convertPreset}
                   onChange={(e) => setConvertPreset(e.target.value as 'original' | 'mp4' | 'mp3' | 'm4a')}
-                  className="w-full px-3 py-2 rounded-xl border border-line bg-surface"
+                  className="w-full px-3 py-2 rounded-md border border-line bg-surface"
                 >
-                  <option value="original">Original (Lossless Remux)</option>
+                  <option value="original">Original quality</option>
                   <option value="mp4">MP4 (H.264 + AAC)</option>
                   <option value="mp3">Audio Only (MP3 320k)</option>
                   <option value="m4a">Audio Only (M4A / AAC)</option>
@@ -254,7 +254,7 @@ export const MediaView: React.FC<Props> = ({
                 <select
                   value={subtitleLang}
                   onChange={(e) => setSubtitleLang(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl border border-line bg-surface"
+                  className="w-full px-3 py-2 rounded-md border border-line bg-surface"
                 >
                   <option value="">None</option>
                   {(info.subtitles || []).map((s) => (
@@ -270,7 +270,7 @@ export const MediaView: React.FC<Props> = ({
                 <select
                   value={recipeId}
                   onChange={(e) => setRecipeId(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl border border-line bg-surface"
+                  className="w-full px-3 py-2 rounded-md border border-line bg-surface"
                 >
                   {recipes.map((r) => (
                     <option key={r.id} value={r.id}>
@@ -287,12 +287,12 @@ export const MediaView: React.FC<Props> = ({
                   onChange={(e) => setUseChromeTLS(e.target.checked)}
                   className="rounded border-line bg-surface text-accent"
                 />
-                <span>Use Chrome TLS Fingerprint (uTLS)</span>
+                <span title="Use a browser-style connection for sites that reject the standard download client.">Browser-compatible TLS handshake</span>
               </label>
             </div>
 
             {submitErr && (
-              <div className="rounded-xl border border-bad/30 bg-bad/10 p-3 text-xs text-bad">
+              <div className="rounded-md border border-bad/30 bg-bad/10 p-3 text-xs text-bad">
                 {submitErr}
               </div>
             )}
@@ -301,7 +301,7 @@ export const MediaView: React.FC<Props> = ({
               <button
                 type="submit"
                 disabled={submitting}
-                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-ok hover:bg-ok disabled:opacity-50 text-white font-semibold text-sm"
+                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-md bg-ok hover:bg-ok disabled:opacity-50 text-white font-semibold text-sm"
               >
                 <Download className="w-4 h-4" />
                 {submitting ? 'Adding…' : 'Download'}
@@ -312,7 +312,7 @@ export const MediaView: React.FC<Props> = ({
       </div>
 
       {/* Browser-Detected Media Streams */}
-      <div className="rounded-2xl border border-line bg-surface p-5 space-y-3">
+      <div className="tool-section space-y-3">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
             <Radio className="w-4 h-4 text-accent" />
@@ -324,7 +324,7 @@ export const MediaView: React.FC<Props> = ({
         </div>
 
         {detectedMedia.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-line p-8 text-center text-xs text-fg3">
+          <div className="border-t border-line py-8 text-center text-xs text-fg3">
             Media detected by the Nexora browser extension appears here.
           </div>
         ) : (
@@ -332,7 +332,7 @@ export const MediaView: React.FC<Props> = ({
             {detectedMedia.map((m) => (
               <div
                 key={m.id}
-                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-surface p-3"
+                className="flex flex-wrap items-center justify-between gap-3 border-b border-line py-2 last:border-b-0"
               >
                 <div className="min-w-0 flex-1">
                   <div className="font-medium text-xs truncate">
@@ -347,10 +347,10 @@ export const MediaView: React.FC<Props> = ({
                 <button
                   type="button"
                   onClick={() => handleAnalyze(m.url)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-accent/10 hover:bg-accent/10 text-accent border border-accent/30 text-xs font-medium"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-accent/10 hover:bg-accent/10 text-accent border border-accent/30 text-xs font-medium"
                 >
                   <Search className="w-3.5 h-3.5" />
-                  Probe &amp; Download
+                  Choose format
                 </button>
               </div>
             ))}

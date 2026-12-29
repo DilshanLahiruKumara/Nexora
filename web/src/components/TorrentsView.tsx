@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   CheckSquare,
   Download,
@@ -16,7 +16,15 @@ import { api } from '../api';
 import { formatBytes, formatSpeed } from '../format';
 import { InterfaceOverview, TorrentProbeInfo, TorrentSnapshot } from '../types';
 
+/** A magnet link or .torrent file handed over by drag-and-drop or the clipboard. */
+export interface TorrentIntake {
+  magnet?: string;
+  file?: File;
+}
+
 interface Props {
+  intake?: TorrentIntake | null;
+  onCancel?: () => void;
   torrents: TorrentSnapshot[];
   interfaces: InterfaceOverview[];
   defaultDir: string;
@@ -28,6 +36,8 @@ export const TorrentsView: React.FC<Props> = ({
   interfaces,
   defaultDir,
   onChanged,
+  intake,
+  onCancel,
 }) => {
   const [magnetInput, setMagnetInput] = useState('');
   const [torrentB64, setTorrentB64] = useState('');
@@ -41,38 +51,43 @@ export const TorrentsView: React.FC<Props> = ({
 
   const unlimitedIfaces = interfaces.filter((i) => !i.interface.likely_metered);
 
-  const handleFileUpload = (file: File) => {
-    const reader = new FileReader();
-    reader.onload = async () => {
-      const result = String(reader.result || '');
-      const b64 = result.includes(',') ? result.split(',')[1] : result;
-      setTorrentB64(b64);
-      setMagnetInput(file.name);
-      setError('');
-      try {
-        const info = await api.probeTorrent({ torrent_base64: b64 });
-        setProbeInfo(info);
-        setSelectedFiles((info.files || []).map((f) => f.index));
-      } catch (e) {
-        setError(e instanceof Error ? e.message : 'Failed to parse .torrent file');
-      }
-    };
-    reader.readAsDataURL(file);
-  };
+  const probeId = useRef(0);
 
-  const handleProbeMagnet = async () => {
-    if (!magnetInput.trim()) return;
+  const inspect = async (magnet: string, base64 = '') => {
+    const id = ++probeId.current;
     setError('');
     try {
       const info = await api.probeTorrent({
-        magnet_or_path: torrentB64 ? undefined : magnetInput.trim(),
-        torrent_base64: torrentB64 || undefined,
+        magnet_or_path: base64 ? undefined : magnet.trim(),
+        torrent_base64: base64 || undefined,
       });
+      if (id !== probeId.current) return;
       setProbeInfo(info);
       setSelectedFiles((info.files || []).map((f) => f.index));
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Torrent probe failed');
+      if (id === probeId.current) setError(e instanceof Error ? e.message : 'Could not inspect the torrent.');
     }
+  };
+
+  const handleFileUpload = (file: File) => {
+    const id = ++probeId.current;
+    setProbeInfo(null);
+    setSelectedFiles([]);
+    setTorrentB64('');
+    setMagnetInput('');
+    const reader = new FileReader();
+    reader.onerror = () => {
+      if (id === probeId.current) setError('Could not read the torrent file.');
+    };
+    reader.onload = () => {
+      if (id !== probeId.current) return;
+      const b64 = String(reader.result || '').split(',')[1];
+      if (!b64) return setError('The torrent file is empty.');
+      setTorrentB64(b64);
+      setMagnetInput(file.name);
+      void inspect('', b64);
+    };
+    reader.readAsDataURL(file);
   };
 
   const handleAdd = async (e: React.FormEvent) => {
@@ -90,6 +105,7 @@ export const TorrentsView: React.FC<Props> = ({
         auto_stop_seeding: autoStopSeeding,
         seed_ratio_limit: seedRatio,
       });
+      probeId.current++;
       setMagnetInput('');
       setTorrentB64('');
       setProbeInfo(null);
@@ -102,31 +118,45 @@ export const TorrentsView: React.FC<Props> = ({
     }
   };
 
+  useEffect(() => {
+    if (!intake) return;
+
+    if (intake.file) {
+      handleFileUpload(intake.file);
+      return;
+    }
+    const magnet = intake.magnet || '';
+    setMagnetInput(magnet);
+    setTorrentB64('');
+    setProbeInfo(null);
+    setSelectedFiles([]);
+    setError('');
+    void inspect(magnet);
+  }, [intake]);
+
   const toggleProbeFile = (idx: number) => {
     setSelectedFiles((prev) =>
       prev.includes(idx) ? prev.filter((x) => x !== idx) : [...prev, idx]
     );
   };
 
-  return (
-    <div className="space-y-5">
-      {/* Add Magnet / .torrent Card */}
+  const form = (
       <form
         onSubmit={handleAdd}
-        className="rounded-2xl border border-line bg-surface p-5 space-y-4"
+        className="space-y-4"
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
             <Magnet className="w-5 h-5 text-accent" />
             <div>
-              <h2 className="text-sm font-semibold">Torrents</h2>
+              <h2 className="text-sm font-semibold">{intake ? 'Add torrent' : 'Torrents'}</h2>
               <p className="text-xs text-fg3">
                 Uses only the adapter you choose and pauses if it drops, so traffic never moves to a metered connection.
               </p>
             </div>
           </div>
 
-          <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-line text-xs font-medium cursor-pointer hover:bg-hover">
+          <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-line text-xs font-medium cursor-pointer hover:bg-hover">
             <Upload className="w-3.5 h-3.5 text-accent" />
             Load .torrent File
             <input
@@ -144,25 +174,30 @@ export const TorrentsView: React.FC<Props> = ({
         <div className="flex flex-wrap gap-2">
           <input
             type="text"
+            autoFocus={Boolean(intake)}
             value={magnetInput}
             onChange={(e) => {
+              probeId.current++;
               setMagnetInput(e.target.value);
               setTorrentB64('');
+              setProbeInfo(null);
+              setSelectedFiles([]);
             }}
             placeholder="Paste magnet:?xt=urn:btih:... or upload a .torrent file"
-            className="flex-1 min-w-[260px] px-3.5 py-2 rounded-xl border border-line bg-surface text-sm focus:outline-none focus:ring-2 focus:ring-accent"
+            className="flex-1 min-w-[260px] px-3.5 py-2 rounded-md border border-line bg-surface text-sm focus:outline-none focus:ring-2 focus:ring-accent"
           />
           <button
             type="button"
-            onClick={handleProbeMagnet}
-            className="px-3.5 py-2 rounded-xl border border-line text-xs font-medium hover:bg-hover"
+            disabled={!magnetInput.trim() || busy}
+            onClick={() => inspect(magnetInput, torrentB64)}
+            className="px-3.5 py-2 rounded-md border border-line text-xs font-medium hover:bg-hover"
           >
             Inspect
           </button>
           <button
             type="submit"
             disabled={busy || (!magnetInput.trim() && !torrentB64)}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-accent hover:bg-accent/90 disabled:opacity-50 text-white font-semibold text-sm"
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-accent hover:bg-accent/90 disabled:opacity-50 text-white font-semibold text-sm"
           >
             <Download className="w-4 h-4" />
             {busy ? 'Starting...' : 'Add Torrent'}
@@ -171,13 +206,13 @@ export const TorrentsView: React.FC<Props> = ({
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
           <div className="space-y-1">
-            <label className="block text-fg3 font-medium">Bind Unlimited Interface</label>
+            <label className="block text-fg3 font-medium">Unmetered connection</label>
             <select
               value={interfaceId}
               onChange={(e) => setInterfaceId(e.target.value)}
-              className="w-full px-3 py-2 rounded-xl border border-line bg-surface"
+              className="w-full px-3 py-2 rounded-md border border-line bg-surface"
             >
-              <option value="">Auto-select best unlimited NIC</option>
+              <option value="">Choose automatically</option>
               {unlimitedIfaces.map((i) => (
                 <option key={i.stable_id} value={i.stable_id}>
                   {i.interface.friendly_name} ({i.interface.local_ipv4})
@@ -194,7 +229,7 @@ export const TorrentsView: React.FC<Props> = ({
               step={0.1}
               value={seedRatio}
               onChange={(e) => setSeedRatio(Number(e.target.value))}
-              className="w-full px-3 py-2 rounded-xl border border-line bg-surface font-mono"
+              className="w-full px-3 py-2 rounded-md border border-line bg-surface font-mono"
             />
           </div>
 
@@ -210,7 +245,7 @@ export const TorrentsView: React.FC<Props> = ({
         </div>
 
         {probeInfo && probeInfo.files && probeInfo.files.length > 0 && (
-          <div className="rounded-xl border border-line p-3 bg-surface space-y-2 text-xs">
+          <div className="border-t border-line pt-3 space-y-2 text-xs">
             <div className="font-semibold flex items-center justify-between">
               <span>Select Files in &ldquo;{probeInfo.name}&rdquo; ({formatBytes(probeInfo.total_bytes)})</span>
               <span className="text-fg3">{selectedFiles.length} / {probeInfo.files.length} selected</span>
@@ -223,7 +258,7 @@ export const TorrentsView: React.FC<Props> = ({
                     key={f.index}
                     type="button"
                     onClick={() => toggleProbeFile(f.index)}
-                    className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg hover:bg-hover text-left"
+                    className="w-full flex items-center justify-between px-2.5 py-1.5 rounded hover:bg-hover text-left"
                   >
                     <span className="inline-flex items-center gap-2 truncate">
                       {checked ? <CheckSquare className="w-3.5 h-3.5 text-accent" /> : <Square className="w-3.5 h-3.5 text-fg3" />}
@@ -238,16 +273,25 @@ export const TorrentsView: React.FC<Props> = ({
         )}
 
         {error && (
-          <div className="rounded-xl border border-bad/30 bg-bad/10 p-3 text-xs text-bad">
+          <div className="rounded-md border border-bad/30 bg-bad/10 p-3 text-xs text-bad">
             {error}
           </div>
         )}
+        {intake && (
+          <div className="flex justify-end border-t border-line pt-2">
+            <button type="button" className="btn btn-outline" onClick={onCancel}>Cancel</button>
+          </div>
+        )}
       </form>
-
+  );
+  if (intake) return form;
+  return (
+    <div className="space-y-5">
+      {form}
       {/* Active & Saved Torrents List */}
       <div className="space-y-3">
         {torrents.length === 0 ? (
-          <div className="rounded-2xl border border-dashed border-line p-10 text-center text-xs text-fg3">
+          <div className="border-t border-line py-10 text-center text-xs text-fg3">
             No torrents queued yet. Paste a magnet link or upload a <code>.torrent</code> file above.
           </div>
         ) : (
@@ -256,7 +300,7 @@ export const TorrentsView: React.FC<Props> = ({
             return (
               <div
                 key={t.id}
-                className="rounded-2xl border border-line bg-surface p-4 space-y-3"
+                className="tool-section space-y-3"
               >
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="min-w-0 flex-1 space-y-1">
@@ -288,7 +332,7 @@ export const TorrentsView: React.FC<Props> = ({
                         type="button"
                         onClick={() => api.torrentAction(t.id, 'pause').then(onChanged)}
                         title="Pause"
-                        className="p-2 rounded-xl hover:bg-hover text-warn"
+                        className="p-2 rounded-md hover:bg-hover text-warn"
                       >
                         <Pause className="w-4 h-4" />
                       </button>
@@ -297,7 +341,7 @@ export const TorrentsView: React.FC<Props> = ({
                         type="button"
                         onClick={() => api.torrentAction(t.id, 'resume').then(onChanged)}
                         title="Resume"
-                        className="p-2 rounded-xl hover:bg-hover text-ok"
+                        className="p-2 rounded-md hover:bg-hover text-ok"
                       >
                         <Play className="w-4 h-4" />
                       </button>
@@ -307,7 +351,7 @@ export const TorrentsView: React.FC<Props> = ({
                         type="button"
                         onClick={() => api.torrentAction(t.id, 'stop-seeding').then(onChanged)}
                         title="Stop Seeding"
-                        className="p-2 rounded-xl hover:bg-hover text-accent"
+                        className="p-2 rounded-md hover:bg-hover text-accent"
                       >
                         <StopCircle className="w-4 h-4" />
                       </button>
@@ -316,7 +360,7 @@ export const TorrentsView: React.FC<Props> = ({
                       type="button"
                       onClick={() => api.deleteTorrent(t.id, false).then(onChanged)}
                       title="Remove Torrent"
-                      className="p-2 rounded-xl hover:bg-hover text-bad"
+                      className="p-2 rounded-md hover:bg-hover text-bad"
                     >
                       <Trash2 className="w-4 h-4" />
                     </button>
@@ -351,7 +395,7 @@ export const TorrentsView: React.FC<Props> = ({
                           key={f.index}
                           type="button"
                           onClick={() => api.updateTorrentFiles(t.id, nextSel).then(onChanged)}
-                          className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-surface hover:bg-hover text-left"
+                          className="flex items-center justify-between px-2.5 py-1.5 rounded bg-surface hover:bg-hover text-left"
                         >
                           <span className="inline-flex items-center gap-2 truncate">
                             {f.selected ? (

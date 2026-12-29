@@ -31,6 +31,7 @@ export interface RowHandlers {
   select: (id: string, e: { ctrlKey: boolean; metaKey: boolean; shiftKey: boolean }) => void;
   toggle: (id: string) => void;
   details: (id: string) => void;
+  menu: (job: Job, e: React.MouseEvent) => void;
   popOut: (job: Job) => void;
   openFile: (job: Job) => void;
   showInFolder: (job: Job) => void;
@@ -182,11 +183,10 @@ export const DownloadTable: React.FC<TableProps> = ({
             tabIndex={0}
             aria-selected={isSelected}
             onClick={(e) => handlers.select(job.id, e)}
+            data-job-id={job.id}
             onDoubleClick={() => handlers.popOut(job)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && e.target === e.currentTarget) handlers.details(job.id);
-            }}
-            className={`group h-[34px] cursor-default ${isSelected ? 'bg-accent/10' : 'hover:bg-hover'} ${
+            onContextMenu={(e) => handlers.menu(job, e)}
+            className={`group h-[34px] cursor-default scroll-mt-[30px] outline-none focus-visible:outline-none ${isSelected ? 'bg-accent/10' : 'hover:bg-hover'} ${
               done && !isSelected ? 'text-fg3' : 'text-fg2'
             }`}
           >
@@ -270,7 +270,9 @@ export const DownloadCards: React.FC<Props> = ({ jobs, selected, handlers }) => 
           tabIndex={0}
           aria-selected={isSelected}
           onClick={(e) => handlers.select(job.id, e)}
+          data-job-id={job.id}
           onDoubleClick={() => handlers.popOut(job)}
+          onContextMenu={(e) => handlers.menu(job, e)}
           className={`flex cursor-default items-center gap-2.5 rounded-lg border border-l-2 border-line px-2.5 py-1.5 text-xs ${
             isSelected ? 'border-l-accent bg-accent/10' : 'bg-surface hover:bg-hover'
           }`}

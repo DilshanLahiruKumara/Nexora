@@ -288,7 +288,8 @@ func TestCustomCategoriesMultiQueueAndJobOptionsAndCompletion(t *testing.T) {
 		LocalIPv4:    net.IPv4(127, 0, 0, 1),
 	}
 
-	var openedMode, openedTarget string
+	type openRequest struct{ mode, target string }
+	opened := make(chan openRequest, 1)
 	mgr, err := NewManager(ManagerOptions{
 		Store:       st,
 		FallbackDir: filepath.Join(dir, "dl"),
@@ -303,8 +304,7 @@ func TestCustomCategoriesMultiQueueAndJobOptionsAndCompletion(t *testing.T) {
 		},
 		RTTProber: &staticRTTProber{rtt: 4},
 		OpenPathFunc: func(mode, targetPath string) error {
-			openedMode = mode
-			openedTarget = targetPath
+			opened <- openRequest{mode, targetPath}
 			return nil
 		},
 	})
@@ -375,8 +375,14 @@ func TestCustomCategoriesMultiQueueAndJobOptionsAndCompletion(t *testing.T) {
 	if done.Status != StatusCompleted || done.SHA256 != srv.ExpectedSHA256() {
 		t.Fatalf("expected completed SHA match, got %+v", done)
 	}
-	if openedMode != "folder" || openedTarget != done.FinalPath {
-		t.Fatalf("expected open_folder completion action for %q, got (%q, %q)", done.FinalPath, openedMode, openedTarget)
+	// Completion becomes visible before the manager invokes the shell callback.
+	select {
+	case got := <-opened:
+		if got.mode != "folder" || got.target != done.FinalPath {
+			t.Fatalf("expected open_folder completion action for %q, got (%q, %q)", done.FinalPath, got.mode, got.target)
+		}
+	case <-time.After(time.Until(deadline)):
+		t.Fatalf("timed out waiting for open_folder completion action for %q", done.FinalPath)
 	}
 
 	// Verify PendingConfirmations flow.

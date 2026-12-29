@@ -18,19 +18,35 @@ import { formatBytes, formatSpeed } from '../shared/format';
   const style = document.createElement('style');
   style.textContent = `
     * { box-sizing: border-box; font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; }
+    :host {
+      --nx-panel: #202023;
+      --nx-fg: #f4f4f5;
+      --nx-muted: #b4b4be;
+      --nx-line: #414146;
+      --nx-hover: #303034;
+      --nx-accent: #8dbbff;
+    }
+    @media (prefers-color-scheme: light) {
+      :host {
+        --nx-panel: #fff;
+        --nx-fg: #18181b;
+        --nx-muted: #52525b;
+        --nx-line: #d4d4d8;
+        --nx-hover: #f4f4f5;
+        --nx-accent: #0067c0;
+      }
+    }
     .nx-widget {
       pointer-events: auto;
-      background: rgba(9, 13, 22, 0.86);
-      backdrop-filter: blur(12px);
-      -webkit-backdrop-filter: blur(12px);
-      color: #f1f5f9;
-      border: 1px solid rgba(34, 211, 238, 0.35);
-      border-radius: 999px;
-      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48), 0 0 0 1px rgba(15, 23, 42, 0.4) inset;
-      font-size: 11.5px;
+      background: var(--nx-panel);
+      color: var(--nx-fg);
+      border: 1px solid var(--nx-line);
+      border-radius: 6px;
+      box-shadow: 0 3px 12px rgb(0 0 0 / 16%);
+      font-size: 12px;
     }
     .nx-card {
-      border-radius: 14px;
+      border-radius: 8px;
     }
     .nx-pill {
       display: inline-flex;
@@ -43,14 +59,11 @@ import { formatBytes, formatSpeed } from '../shared/format';
       user-select: none;
       transition: border-color 0.16s ease, background 0.16s ease, box-shadow 0.16s ease;
     }
-    .nx-pill:hover {
-      border-color: rgba(34, 211, 238, 0.8);
-      background: rgba(9, 13, 22, 0.94);
-      box-shadow: 0 12px 32px rgba(6, 182, 212, 0.22);
-    }
+    .nx-pill:hover { background: var(--nx-hover); }
+    .nx-widget button:focus-visible { outline: 2px solid var(--nx-accent); outline-offset: 1px; }
     .nx-grip {
       cursor: grab;
-      color: #64748b;
+      color: var(--nx-muted);
       font-size: 12px;
       line-height: 1;
       letter-spacing: -1px;
@@ -58,45 +71,45 @@ import { formatBytes, formatSpeed } from '../shared/format';
       user-select: none;
       touch-action: none;
     }
-    .nx-grip:hover { color: #cbd5e1; }
-    .nx-grip:active { cursor: grabbing; color: #22d3ee; }
+    .nx-grip:hover { color: var(--nx-fg); }
+    .nx-grip:active { cursor: grabbing; color: var(--nx-accent); }
     .nx-bolt {
       display: inline-flex;
       align-items: center;
       justify-content: center;
       width: 17px;
       height: 17px;
-      border-radius: 999px;
-      background: linear-gradient(135deg, #22d3ee, #10b981);
-      color: #090d16;
+      border-radius: 4px;
+      background: var(--nx-fg);
+      color: var(--nx-panel);
       font-weight: 900;
       font-size: 11px;
       flex-shrink: 0;
     }
     .nx-btn {
-      background: linear-gradient(90deg, rgba(6, 182, 212, 0.22), rgba(16, 185, 129, 0.18));
-      color: #67e8f9;
-      border: 1px solid rgba(34, 211, 238, 0.38);
-      border-radius: 8px;
+      background: var(--nx-panel);
+      color: var(--nx-fg);
+      border: 1px solid var(--nx-line);
+      border-radius: 4px;
       padding: 4px 9px;
       font-size: 11px;
       font-weight: 600;
       cursor: pointer;
       transition: background 0.15s ease;
     }
-    .nx-btn:hover { background: rgba(6, 182, 212, 0.34); }
-    .nx-muted { color: #94a3b8; font-size: 10px; }
+    .nx-btn:hover { background: var(--nx-hover); }
+    .nx-muted { color: var(--nx-muted); font-size: 10px; }
     .nx-close {
       background: transparent;
       border: none;
-      color: #94a3b8;
+      color: var(--nx-muted);
       cursor: pointer;
       font-size: 13px;
       line-height: 1;
       padding: 0 3px;
       border-radius: 999px;
     }
-    .nx-close:hover { color: #f8fafc; background: rgba(148, 163, 184, 0.15); }
+    .nx-close:hover { color: var(--nx-fg); background: var(--nx-hover); }
     .nx-menu {
       position: absolute;
       width: 296px;
@@ -113,9 +126,7 @@ import { formatBytes, formatSpeed } from '../shared/format';
       justify-content: space-between;
       gap: 8px;
       padding: 6px 8px;
-      border-radius: 9px;
-      background: rgba(15, 23, 42, 0.72);
-      border: 1px solid rgba(51, 65, 85, 0.55);
+      border-bottom: 1px solid var(--nx-line);
     }
     .nx-title {
       white-space: nowrap;
@@ -138,17 +149,25 @@ import { formatBytes, formatSpeed } from '../shared/format';
     .nx-bar-bg {
       height: 5px;
       width: 100%;
-      background: #1e293b;
+      background: var(--nx-line);
       border-radius: 999px;
       overflow: hidden;
     }
     .nx-bar-fill {
       height: 100%;
-      background: linear-gradient(90deg, #06b6d4, #10b981);
+      background: var(--nx-accent);
       transition: width 0.25s ease;
     }
   `;
   shadow.appendChild(style);
+
+  function downloadIcon(): HTMLSpanElement {
+    const icon = document.createElement('span');
+    icon.className = 'nx-bolt';
+    icon.setAttribute('aria-hidden', 'true');
+    icon.textContent = '↓';
+    return icon;
+  }
 
   const root = document.createElement('div');
   shadow.appendChild(root);
@@ -330,12 +349,12 @@ import { formatBytes, formatSpeed } from '../shared/format';
       return;
     }
 
-    videoBox.innerHTML = '';
+    videoBox.replaceChildren();
     if (videoMinimized) {
       const mini = document.createElement('button');
       mini.className = 'nx-widget nx-pill';
       mini.title = 'Expand Nexora Video Capture';
-      mini.innerHTML = '<span class="nx-bolt">&#9889;</span>';
+      mini.append(downloadIcon());
       mini.onclick = () => {
         videoMinimized = false;
         renderVideoWidget();
@@ -356,7 +375,7 @@ import { formatBytes, formatSpeed } from '../shared/format';
 
     const bolt = document.createElement('span');
     bolt.className = 'nx-bolt';
-    bolt.innerHTML = '&#9889;';
+    bolt.textContent = '↓';
     bar.appendChild(bolt);
 
     const label = document.createElement('span');
@@ -556,10 +575,10 @@ import { formatBytes, formatSpeed } from '../shared/format';
       return;
     }
     batchBox.style.display = 'block';
-    batchBox.innerHTML = '';
+    batchBox.replaceChildren();
     const pill = document.createElement('button');
     pill.className = 'nx-widget nx-pill';
-    pill.innerHTML = `<span class="nx-bolt">&#9889;</span><span>Download ${links.length} Selected Links</span>`;
+    pill.append(downloadIcon(), `Download ${links.length} Selected Links`);
     pill.onclick = async () => {
       pill.disabled = true;
       await chrome.runtime.sendMessage({
@@ -598,14 +617,15 @@ import { formatBytes, formatSpeed } from '../shared/format';
 
     mountHost();
     progressBox.style.display = 'block';
-    progressBox.innerHTML = '';
+    progressBox.replaceChildren();
     const card = document.createElement('div');
     card.className = 'nx-widget nx-card nx-progress-card';
 
     const hdr = document.createElement('div');
     hdr.style.cssText = 'display:flex;justify-content:space-between;align-items:center;';
-    hdr.innerHTML =
-      '<span style="display:inline-flex;align-items:center;gap:6px;font-weight:700;"><span class="nx-bolt">&#9889;</span> Nexora Active</span>';
+    const heading = document.createElement('strong');
+    heading.append(downloadIcon(), ' Nexora Active');
+    hdr.append(heading);
     const closeBtn = document.createElement('button');
     closeBtn.className = 'nx-close';
     closeBtn.textContent = '×';
@@ -629,15 +649,22 @@ import { formatBytes, formatSpeed } from '../shared/format';
       for (const it of items.slice(0, 2)) {
         const pct = it.total_size > 0 ? Math.min(100, (it.downloaded_bytes / it.total_size) * 100) : 0;
         const row = document.createElement('div');
-        row.innerHTML = `
-          <div style="display:flex;justify-content:space-between;gap:6px;">
-            <span class="nx-title"></span>
-            <span class="nx-muted">${pct.toFixed(0)}% • ${formatSpeed(it.speed_bps)}</span>
-          </div>
-          <div class="nx-bar-bg"><div class="nx-bar-fill" style="width:${pct}%"></div></div>
-        `;
-        const title = row.querySelector('.nx-title');
-        if (title) title.textContent = it.filename;
+        const meta = document.createElement('div');
+        meta.style.cssText = 'display:flex;justify-content:space-between;gap:6px;';
+        const title = document.createElement('span');
+        title.className = 'nx-title';
+        title.textContent = it.filename;
+        const stats = document.createElement('span');
+        stats.className = 'nx-muted';
+        stats.textContent = `${pct.toFixed(0)}% · ${formatSpeed(it.speed_bps)}`;
+        meta.append(title, stats);
+        const bar = document.createElement('div');
+        bar.className = 'nx-bar-bg';
+        const fill = document.createElement('div');
+        fill.className = 'nx-bar-fill';
+        fill.style.width = `${pct}%`;
+        bar.append(fill);
+        row.append(meta, bar);
         card.appendChild(row);
       }
     }

@@ -34,3 +34,23 @@ export function readDarkTheme(): boolean {
     return true;
   }
 }
+
+const CLIPBOARD_KEY = 'nexora_clipboard_watch';
+
+/** Off unless the user opts in. */
+export function getClipboardWatch(): boolean {
+  try {
+    return window.localStorage.getItem(CLIPBOARD_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+export function setClipboardWatch(enabled: boolean): void {
+  try {
+    window.localStorage.setItem(CLIPBOARD_KEY, String(enabled));
+    window.dispatchEvent(new Event('clipboard-watch-change'));
+  } catch {
+    // ignore storage errors
+  }
+}

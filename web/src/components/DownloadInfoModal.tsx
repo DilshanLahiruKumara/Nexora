@@ -5,6 +5,7 @@ import { formatBytes } from '../format';
 import {
   BudgetMode,
   CategoryRule,
+  Job,
   DownloadQueue,
   PendingConfirmation,
   PreflightResponse,
@@ -14,6 +15,10 @@ import {
 interface Props {
   open: boolean;
   pending?: PendingConfirmation | null;
+  /** Link to prefill, from a drop or the clipboard. */
+  initialUrl?: string;
+  jobs?: Job[];
+  onOpenExisting?: (job: Job) => void;
   recipes: Recipe[];
   categories: CategoryRule[];
   queues: DownloadQueue[];
@@ -26,6 +31,9 @@ interface Props {
 export const DownloadInfoModal: React.FC<Props> = ({
   open,
   pending,
+  initialUrl,
+  jobs = [],
+  onOpenExisting,
   recipes,
   categories,
   queues,
@@ -48,6 +56,8 @@ export const DownloadInfoModal: React.FC<Props> = ({
   const [preflight, setPreflight] = useState<PreflightResponse | null>(null);
   const [probing, setProbing] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  // The address the user chose to download again despite an existing copy.
+  const [anotherCopyOf, setAnotherCopyOf] = useState('');
   const [errMsg, setErrMsg] = useState('');
 
   const [newCatOpen, setNewCatOpen] = useState(false);
@@ -56,6 +66,7 @@ export const DownloadInfoModal: React.FC<Props> = ({
   useEffect(() => {
     if (!open) return;
     setErrMsg('');
+    setAnotherCopyOf('');
     if (pending) {
       setUrl(pending.request.url);
       setFilename(pending.suggested_name || pending.request.filename || '');
@@ -63,14 +74,14 @@ export const DownloadInfoModal: React.FC<Props> = ({
       setSaveDir('');
       setDescription(pending.request.source_page_url || '');
     } else {
-      setUrl('');
+      setUrl(initialUrl || '');
       setFilename('');
       setCategory('');
       setSaveDir('');
       setDescription('');
       setPreflight(null);
     }
-  }, [open, pending]);
+  }, [open, pending, initialUrl]);
 
   useEffect(() => {
     const r = recipes.find((x) => x.id === recipeId);
@@ -88,28 +99,49 @@ export const DownloadInfoModal: React.FC<Props> = ({
       setPreflight(null);
       return;
     }
+    let current = true;
     const timer = window.setTimeout(async () => {
       setProbing(true);
       setErrMsg('');
       try {
         const res = await api.preflight(trimmed);
+        if (!current) return;
         setPreflight(res);
-        if (!filename) setFilename(res.report.filename);
-        if (!category) setCategory(res.category);
+        setFilename((name) => name || res.report.filename || '');
+        setCategory((name) => name || res.category || '');
       } catch (e) {
+        if (!current) return;
         setPreflight(null);
         setErrMsg(e instanceof Error ? e.message : 'Preflight failed');
       } finally {
-        setProbing(false);
+        if (current) setProbing(false);
       }
     }, 450);
-    return () => window.clearTimeout(timer);
+    return () => {
+      current = false;
+      window.clearTimeout(timer);
+      setProbing(false);
+    };
   }, [url, open]);
 
   if (!open) return null;
 
+  const normalized = (value: string) => {
+    try {
+      const parsed = new URL(value.trim());
+      parsed.hash = '';
+      return parsed.href;
+    } catch {
+      return value.trim();
+    }
+  };
+  const existing =
+    !pending && url.trim() && anotherCopyOf !== normalized(url)
+      ? jobs.find((j) => j.status !== 'failed' && j.status !== 'canceled' && normalized(j.url) === normalized(url))
+      : undefined;
+
   const submitDownload = async (startPaused: boolean) => {
-    if (!url.trim()) return;
+    if (!url.trim() || existing || submitting) return;
     setSubmitting(true);
     setErrMsg('');
     const payload = {
@@ -172,7 +204,7 @@ export const DownloadInfoModal: React.FC<Props> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-      <div className="w-full max-w-2xl rounded-2xl border border-line bg-surface shadow-dialog overflow-hidden">
+      <div role="dialog" aria-modal="true" aria-label="Add download" className="flex max-h-full w-full max-w-2xl flex-col rounded-lg border border-line bg-surface shadow-dialog overflow-hidden">
         <div className="flex items-center justify-between px-6 py-4 border-b border-line">
           <div className="flex items-center gap-2.5">
             <Sparkles className="w-5 h-5 text-accent" />
@@ -194,7 +226,7 @@ export const DownloadInfoModal: React.FC<Props> = ({
           </button>
         </div>
 
-        <div className="p-6 space-y-4 max-h-[80vh] overflow-y-auto text-xs">
+        <div className="min-h-0 px-5 py-3 space-y-3 overflow-y-auto text-xs">
           <div>
             <label className="block font-medium text-fg3 mb-1">URL</label>
             <div className="relative">
@@ -203,13 +235,40 @@ export const DownloadInfoModal: React.FC<Props> = ({
                 required
                 autoFocus={!pending}
                 value={url}
-                onChange={(e) => setUrl(e.target.value)}
+                onChange={(e) => {
+                  if (filename === preflight?.report.filename) setFilename('');
+                  if (category === preflight?.category) setCategory('');
+                  setUrl(e.target.value);
+                  setAnotherCopyOf('');
+                  setPreflight(null);
+                }}
                 placeholder="https://example.com/archive.iso"
                 className="w-full px-3.5 py-2.5 rounded-xl border border-line bg-surface text-sm focus:outline-none focus:ring-2 focus:ring-accent"
               />
               {probing && <Loader2 className="w-4 h-4 text-accent animate-spin absolute right-3 top-3" />}
             </div>
           </div>
+
+          {existing && (
+            <div role="status" className="flex flex-wrap items-center gap-2 border-l-2 border-warn bg-hover px-3 py-2">
+              <span className="min-w-0 flex-1 truncate" title={existing.filename}>
+                {existing.status === 'completed' ? 'Already downloaded' : 'Already in your list'}: {existing.filename}
+              </span>
+              <button
+                type="button"
+                className="btn btn-outline"
+                onClick={() => {
+                  onOpenExisting?.(existing);
+                  onClose();
+                }}
+              >
+                Open Existing
+              </button>
+              <button type="button" className="btn btn-outline" onClick={() => setAnotherCopyOf(normalized(url))}>
+                Download Another Copy
+              </button>
+            </div>
+          )}
 
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-surface p-3">
             <div className="flex items-center gap-2.5">
@@ -345,14 +404,17 @@ export const DownloadInfoModal: React.FC<Props> = ({
               />
             </div>
 
-            <label className="inline-flex items-center gap-2 cursor-pointer sm:col-span-2 text-fg3">
+            <label
+              className="inline-flex items-center gap-2 cursor-pointer sm:col-span-2 text-fg3"
+              title="Connects the way a Chrome browser does, for servers that refuse other download tools."
+            >
               <input
                 type="checkbox"
                 checked={useChromeTLS}
                 onChange={(e) => setUseChromeTLS(e.target.checked)}
                 className="rounded border-line text-accent"
               />
-              Use Chrome TLS Fingerprint (uTLS HTTP/1.1) for strict CDNs
+              Browser-compatible TLS handshake
             </label>
           </div>
 
@@ -372,7 +434,7 @@ export const DownloadInfoModal: React.FC<Props> = ({
             </button>
             <button
               type="button"
-              disabled={submitting || !url.trim()}
+              disabled={submitting || !url.trim() || Boolean(existing)}
               onClick={() => submitDownload(true)}
               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl border border-warn/30 bg-warn/10 hover:bg-warn/20 text-warn font-semibold"
             >
@@ -381,7 +443,7 @@ export const DownloadInfoModal: React.FC<Props> = ({
             </button>
             <button
               type="button"
-              disabled={submitting || !url.trim()}
+              disabled={submitting || !url.trim() || Boolean(existing)}
               onClick={() => submitDownload(false)}
               className="px-5 py-2 rounded-xl bg-accent hover:bg-accent/90 disabled:opacity-50 text-white font-semibold"
             >

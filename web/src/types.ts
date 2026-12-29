@@ -84,6 +84,7 @@ export interface Job {
   created_at: number;
   updated_at: number;
   completed_at?: number;
+  next_retry_at?: number;
   interfaces?: InterfaceProgress[];
   workers?: WorkerProgress[];
   block_map?: XRayCell[];

@@ -84,7 +84,7 @@ export const SchedulerView: React.FC<Props> = ({ queues, jobs, onChanged }) => {
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
       {/* Queues List */}
-      <div className="lg:col-span-4 rounded-2xl border border-line bg-surface p-4 space-y-3">
+      <div className="lg:col-span-4 lg:border-r border-line lg:pr-4 pt-3 space-y-3">
         <div className="flex items-center gap-2 text-sm font-semibold">
           <CalendarClock className="w-4 h-4 text-accent" />
           <span>Download Queues</span>
@@ -96,7 +96,7 @@ export const SchedulerView: React.FC<Props> = ({ queues, jobs, onChanged }) => {
             return (
               <div
                 key={q.id}
-                className={`flex items-center justify-between px-3 py-2 rounded-xl text-xs cursor-pointer transition ${
+                className={`flex items-center justify-between px-3 py-2 rounded-md text-xs cursor-pointer transition ${
                   q.id === selectedId
                     ? 'bg-accent/10 text-accent border border-accent/30 font-semibold'
                     : 'hover:bg-hover'
@@ -120,12 +120,12 @@ export const SchedulerView: React.FC<Props> = ({ queues, jobs, onChanged }) => {
             value={newQueueName}
             onChange={(e) => setNewQueueName(e.target.value)}
             placeholder="New queue name..."
-            className="flex-1 px-2.5 py-1.5 rounded-lg border border-line bg-surface"
+            className="flex-1 px-2.5 py-1.5 rounded border border-line bg-surface"
           />
           <button
             type="button"
             onClick={handleCreateQueue}
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-accent text-white font-semibold"
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded bg-accent text-white font-semibold"
           >
             <Plus className="w-3.5 h-3.5" /> Add
           </button>
@@ -135,7 +135,7 @@ export const SchedulerView: React.FC<Props> = ({ queues, jobs, onChanged }) => {
       {/* Queue Schedule & Ordering */}
       <div className="lg:col-span-8 space-y-4">
         {draft && (
-          <div className="rounded-2xl border border-line bg-surface p-5 space-y-4 text-xs">
+          <div className="tool-section space-y-4 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-sm font-semibold">{draft.name} Schedule &amp; Rules</h3>
               <div className="flex items-center gap-2">
@@ -143,7 +143,7 @@ export const SchedulerView: React.FC<Props> = ({ queues, jobs, onChanged }) => {
                   <button
                     type="button"
                     onClick={() => api.deleteQueue(draft.id).then(onChanged)}
-                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl border border-bad/30 text-bad hover:bg-bad/10"
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-md border border-bad/30 text-bad hover:bg-bad/10"
                   >
                     <Trash2 className="w-3.5 h-3.5" /> Delete
                   </button>
@@ -152,7 +152,7 @@ export const SchedulerView: React.FC<Props> = ({ queues, jobs, onChanged }) => {
                   type="button"
                   disabled={saving}
                   onClick={handleSave}
-                  className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl bg-accent hover:bg-accent/90 text-white font-semibold"
+                  className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-md bg-accent hover:bg-accent/90 text-white font-semibold"
                 >
                   <Save className="w-3.5 h-3.5" />
                   {saving ? 'Saving...' : 'Save Queue'}
@@ -192,7 +192,7 @@ export const SchedulerView: React.FC<Props> = ({ queues, jobs, onChanged }) => {
                       key={lbl}
                       type="button"
                       onClick={() => toggleDay(idx)}
-                      className={`px-3 py-1.5 rounded-lg font-medium border transition ${
+                      className={`px-3 py-1.5 rounded font-medium border transition ${
                         active
                           ? 'bg-accent text-white border-accent font-semibold'
                           : 'bg-surface border-line text-fg3'
@@ -212,7 +212,7 @@ export const SchedulerView: React.FC<Props> = ({ queues, jobs, onChanged }) => {
                   type="time"
                   value={draft.start_hhmm}
                   onChange={(e) => setDraft({ ...draft, start_hhmm: e.target.value })}
-                  className="w-full px-2.5 py-1.5 rounded-lg border border-line bg-surface font-mono"
+                  className="w-full px-2.5 py-1.5 rounded border border-line bg-surface font-mono"
                 />
               </div>
               <div className="space-y-1">
@@ -221,18 +221,18 @@ export const SchedulerView: React.FC<Props> = ({ queues, jobs, onChanged }) => {
                   type="time"
                   value={draft.stop_hhmm}
                   onChange={(e) => setDraft({ ...draft, stop_hhmm: e.target.value })}
-                  className="w-full px-2.5 py-1.5 rounded-lg border border-line bg-surface font-mono"
+                  className="w-full px-2.5 py-1.5 rounded border border-line bg-surface font-mono"
                 />
               </div>
               <div className="space-y-1">
-                <label className="block text-fg3">Files Simultaneously</label>
+                <label className="block text-fg3">Simultaneous downloads</label>
                 <input
                   type="number"
                   min={1}
                   max={10}
                   value={draft.max_concurrent}
                   onChange={(e) => setDraft({ ...draft, max_concurrent: Number(e.target.value) })}
-                  className="w-full px-2.5 py-1.5 rounded-lg border border-line bg-surface font-mono"
+                  className="w-full px-2.5 py-1.5 rounded border border-line bg-surface font-mono"
                 />
               </div>
               <div className="space-y-1">
@@ -243,7 +243,7 @@ export const SchedulerView: React.FC<Props> = ({ queues, jobs, onChanged }) => {
                   max={20}
                   value={draft.max_retries}
                   onChange={(e) => setDraft({ ...draft, max_retries: Number(e.target.value) })}
-                  className="w-full px-2.5 py-1.5 rounded-lg border border-line bg-surface font-mono"
+                  className="w-full px-2.5 py-1.5 rounded border border-line bg-surface font-mono"
                 />
               </div>
             </div>
@@ -256,7 +256,7 @@ export const SchedulerView: React.FC<Props> = ({ queues, jobs, onChanged }) => {
                   min={0}
                   value={draft.periodic_check_min}
                   onChange={(e) => setDraft({ ...draft, periodic_check_min: Number(e.target.value) })}
-                  className="w-full px-2.5 py-1.5 rounded-lg border border-line bg-surface font-mono"
+                  className="w-full px-2.5 py-1.5 rounded border border-line bg-surface font-mono"
                 />
               </div>
               <div className="space-y-1">
@@ -269,7 +269,7 @@ export const SchedulerView: React.FC<Props> = ({ queues, jobs, onChanged }) => {
                       post_action: e.target.value as DownloadQueue['post_action'],
                     })
                   }
-                  className="w-full px-2.5 py-1.5 rounded-lg border border-line bg-surface"
+                  className="w-full px-2.5 py-1.5 rounded border border-line bg-surface"
                 >
                   <option value="none">Do Nothing</option>
                   <option value="exit_daemon">Exit Nexora</option>
@@ -282,8 +282,8 @@ export const SchedulerView: React.FC<Props> = ({ queues, jobs, onChanged }) => {
         )}
 
         {/* Queue Job Ordering */}
-        <div className="rounded-2xl border border-line bg-surface p-4 space-y-2 text-xs">
-          <div className="font-semibold text-sm">Queued Order ({queueJobs.length})</div>
+        <div className="tool-section space-y-2 text-xs">
+          <div className="font-semibold text-sm">Queue order ({queueJobs.length})</div>
           {queueJobs.length === 0 ? (
             <div className="text-fg3 py-4 text-center">No active or queued items in this queue.</div>
           ) : (
@@ -291,7 +291,7 @@ export const SchedulerView: React.FC<Props> = ({ queues, jobs, onChanged }) => {
               {queueJobs.map((j, idx) => (
                 <div
                   key={j.id}
-                  className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-surface border border-line"
+                  className="flex items-center justify-between gap-2 px-3 py-2 border-b border-line last:border-b-0"
                 >
                   <div className="truncate">
                     <span className="text-fg3 font-mono mr-2">#{idx + 1}</span>

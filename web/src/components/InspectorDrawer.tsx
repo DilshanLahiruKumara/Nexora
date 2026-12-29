@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Check, Copy, X } from 'lucide-react';
 import { api } from '../api';
 import { formatFriendlyError } from '../downloadHelpers';
@@ -41,13 +41,52 @@ const Field: React.FC<{ label: string; value: string; mono?: boolean; copy?: boo
   copy,
 }) => (
   <div className="flex min-h-6 items-center gap-2">
-    <span className="w-24 shrink-0 text-fg3">{label}</span>
+    <span className="w-24 shrink-0 font-medium text-fg2 dark:text-zinc-300">{label}</span>
     <span className={`min-w-0 flex-1 select-text truncate ${mono ? 'font-mono' : ''}`} title={value}>
       {value}
     </span>
     {copy && <CopyButton value={value} label={label} />}
   </div>
 );
+
+/** Plain-language account of why a download is waiting, retrying or stopped. */
+const Diagnostics: React.FC<{ job: Job }> = ({ job }) => {
+  const [now, setNow] = useState(() => Date.now() / 1000);
+  const waiting = job.status === 'waiting_network';
+  useEffect(() => {
+    if (!waiting) return;
+    setNow(Date.now() / 1000);
+    const timer = window.setInterval(() => setNow(Date.now() / 1000), 1000);
+    return () => window.clearInterval(timer);
+  }, [waiting, job.next_retry_at]);
+
+  const retries = job.retry_count && job.max_retries ? `${job.retry_count} of ${job.max_retries}` : '';
+  const lines: [string, string][] = [];
+  if (waiting) {
+    const left = Math.ceil((job.next_retry_at || 0) - now);
+    lines.push([
+      'Network',
+      `No usable connection. ${left > 0 ? `Next try in ${left} s.` : 'Trying again now…'} Downloaded data is kept.`,
+    ]);
+  } else if (job.status === 'queued' && retries) {
+    lines.push(['Retrying', `Attempt ${retries} is queued.`]);
+  } else if (job.status === 'failed' && retries) {
+    lines.push(['Retries', `Stopped after ${retries} automatic retries.`]);
+  } else if (job.status === 'needs_refresh') {
+    lines.push(['Next step', 'The link expired. Choose “Update Download Link” to continue from where it stopped.']);
+  }
+  if (job.error) lines.push([waiting ? 'Cause' : 'Last error', formatFriendlyError(job.error)]);
+  if (job.single_stream_fallback && job.status !== 'completed') {
+    lines.push(['Resume', 'This server does not support downloading in parts, so it uses one connection.']);
+  }
+  return (
+    <>
+      {lines.map(([label, value]) => (
+        <Field key={label} label={label} value={value} />
+      ))}
+    </>
+  );
+};
 
 const Options: React.FC<{ job: Job; onUpdated: () => void }> = ({ job, onUpdated }) => {
   const [limit, setLimit] = useState(() =>
@@ -79,7 +118,7 @@ const Options: React.FC<{ job: Job; onUpdated: () => void }> = ({ job, onUpdated
           save({ speed_limit_bps: Math.round(Math.max(0, Number(limit) || 0) * 1024 * 1024) });
         }}
       >
-        <label htmlFor="job-limit" className="text-fg3">
+        <label htmlFor="job-limit" className="text-fg2">
           Speed limit ({unitLabel('MB')}/s, 0 = unlimited)
         </label>
         <input
@@ -96,7 +135,7 @@ const Options: React.FC<{ job: Job; onUpdated: () => void }> = ({ job, onUpdated
         </button>
       </form>
       <label className="flex items-center gap-1.5">
-        <span className="text-fg3">When complete</span>
+        <span className="text-fg2">When complete</span>
         <select
           value={action}
           disabled={saving}
@@ -128,7 +167,7 @@ const Connections: React.FC<{ job: Job }> = ({ job }) => {
   return (
     <div className="space-y-3">
       <table className="w-full text-left">
-        <thead className="text-fg3">
+        <thead className="text-fg2">
           <tr>
             <th className="pr-3 font-medium">Adapter</th>
             <th className="pr-3 font-medium">Downloaded</th>
@@ -161,7 +200,7 @@ const Connections: React.FC<{ job: Job }> = ({ job }) => {
       </table>
       {workers.length > 0 && (
         <table className="w-full text-left">
-          <thead className="text-fg3">
+          <thead className="text-fg2">
             <tr>
               <th className="pr-3 font-medium">#</th>
               <th className="pr-3 font-medium">Adapter</th>
@@ -220,7 +259,7 @@ export const InspectorDrawer: React.FC<Props> = ({ job, onClose, onUpdated }) =>
         {job && tab === 'details' && (
           <div className="space-y-1">
             <Field label="Status" value={statusMeta(job).label} />
-            {job.error && <Field label="Reason" value={formatFriendlyError(job.error)} />}
+            <Diagnostics job={job} />
             <Field label="Saved to" value={job.final_path} mono copy />
             <Field label="Address" value={job.url} mono copy />
             {job.sha256 && <Field label="SHA-256" value={job.sha256} mono copy />}

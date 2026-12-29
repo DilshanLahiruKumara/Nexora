@@ -481,6 +481,7 @@ func (m *Manager) tickSchedule() {
 			}
 
 			cand.Status = StatusActive
+			cand.NextRetryAt = 0
 			cand.Error = ""
 			cand.UpdatedAt = now.Unix()
 			jobCopy := *cand
@@ -660,6 +661,7 @@ func (m *Manager) finishJobRun(jobID string, ar *activeRun, res *engine.Result, 
 	switch {
 	case runErr == nil && res != nil:
 		j.Status = StatusCompleted
+		j.clearCompletedHeaders()
 		j.FileID = res.FileID
 		j.FinalPath = res.FinalPath
 		j.Filename = filepath.Base(res.FinalPath)
@@ -711,6 +713,7 @@ func (m *Manager) finishJobRun(jobID string, ar *activeRun, res *engine.Result, 
 		retry.due = m.nowFunc().Add(retry.delay)
 		m.retries[jobID] = retry
 		j.Status = StatusWaitingNetwork
+		j.NextRetryAt = retry.due.Unix()
 		j.Error = runErr.Error()
 	default:
 		if j.MaxRetries > 0 && j.RetryCount < j.MaxRetries {
@@ -725,6 +728,7 @@ func (m *Manager) finishJobRun(jobID string, ar *activeRun, res *engine.Result, 
 
 	if j.Status != StatusWaitingNetwork {
 		delete(m.retries, jobID)
+		j.NextRetryAt = 0
 	}
 	completedCopy := *j
 	shouldNotifyCompleted := j.Status == StatusCompleted

@@ -71,7 +71,7 @@ export const InterfacesView: React.FC<Props> = ({
           type="button"
           onClick={handleReprobe}
           disabled={probing}
-          className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-hover hover:bg-line text-sm font-medium"
+          className="inline-flex items-center gap-2 px-4 py-2 rounded-md bg-hover hover:bg-line text-sm font-medium"
         >
           <RefreshCw className={`w-4 h-4 ${probing ? 'animate-spin' : ''}`} />
           {probing ? 'Probing...' : 'Refresh Adapters'}
@@ -85,7 +85,7 @@ export const InterfacesView: React.FC<Props> = ({
         onAfterChange={onRefresh}
       />
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+      <div className="divide-y divide-line">
         {interfaces.map((ov) => {
           const pref = settings?.interface_prefs[ov.stable_id] ?? ov.pref;
           const capMB = Math.round((pref.cap_bytes || 0) / (1024 * 1024));
@@ -94,11 +94,11 @@ export const InterfacesView: React.FC<Props> = ({
           return (
             <div
               key={ov.stable_id}
-              className="rounded-2xl border border-line bg-surface p-5 space-y-4"
+              className="py-4 space-y-3"
             >
               <div className="flex items-start justify-between gap-3">
                 <div className="flex items-start gap-3">
-                  <div className="p-2.5 rounded-xl bg-hover">
+                  <div className="p-2.5 rounded-md bg-hover">
                     {renderIcon(ov.interface.kind)}
                   </div>
                   <div>
@@ -130,31 +130,31 @@ export const InterfacesView: React.FC<Props> = ({
                 </label>
               </div>
 
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 text-xs bg-surface rounded-xl p-3">
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 text-xs border-y border-line py-3">
                 <div>
                   <div className="text-fg3">Local IPv4</div>
                   <div className="font-mono font-medium">{ov.interface.local_ipv4 || '-'}</div>
                 </div>
                 <div>
-                  <div className="text-fg3">Public Egress IP</div>
-                  <div className="font-mono font-medium text-accent">{ov.public_ip || 'Unprobed'}</div>
+                  <div className="text-fg3">Public IP</div>
+                  <div className="font-mono font-medium text-accent">{ov.public_ip || 'Not checked'}</div>
                 </div>
                 <div>
-                  <div className="text-fg3">Probe RTT</div>
+                  <div className="text-fg3">Latency</div>
                   <div className="font-mono font-medium">
                     {ov.rtt_ms > 0 ? `${ov.rtt_ms.toFixed(1)} ms` : '-'}
                   </div>
                 </div>
                 <div>
-                  <div className="text-fg3">OS Rx Total</div>
+                  <div className="text-fg3">Received</div>
                   <div className="font-mono">{formatBytes(ov.counters.rx_bytes)}</div>
                 </div>
                 <div>
-                  <div className="text-fg3">OS Tx Total</div>
+                  <div className="text-fg3">Sent</div>
                   <div className="font-mono">{formatBytes(ov.counters.tx_bytes)}</div>
                 </div>
                 <div>
-                  <div className="text-fg3">Stable ID</div>
+                  <div className="text-fg3">Adapter ID</div>
                   <div className="font-mono truncate" title={ov.stable_id}>
                     {ov.stable_id}
                   </div>
@@ -176,7 +176,7 @@ export const InterfacesView: React.FC<Props> = ({
                         cap_bytes: Math.max(0, Number(e.target.value) || 0) * 1024 * 1024,
                       })
                     }
-                    className="w-full px-3 py-1.5 rounded-lg border border-line bg-surface font-mono"
+                    className="w-full px-3 py-1.5 rounded border border-line bg-surface font-mono"
                   />
                 </div>
                 <div>
@@ -193,7 +193,7 @@ export const InterfacesView: React.FC<Props> = ({
                         rate_limit_bps: Math.round(Math.max(0, Number(e.target.value) || 0) * 1024 * 1024),
                       })
                     }
-                    className="w-full px-3 py-1.5 rounded-lg border border-line bg-surface font-mono"
+                    className="w-full px-3 py-1.5 rounded border border-line bg-surface font-mono"
                   />
                 </div>
               </div>
@@ -206,10 +206,10 @@ export const InterfacesView: React.FC<Props> = ({
         settings?.routing_mode === 'direct_multi_nic' ||
         routingStatus?.reason === 'single_nic_os_default') &&
         interfaces.length < 2 && (
-        <div className="flex items-start gap-2.5 rounded-xl border border-accent/30 bg-accent/10 p-3.5 text-xs text-accent">
+        <div className="flex items-start gap-2.5 rounded-md border border-accent/30 bg-accent/10 p-3.5 text-xs text-accent">
           <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5" />
           <span>
-            Connect a second distinct ISP uplink (such as USB Tethering or a second router) and click{' '}
+            Connect another network, such as a phone over USB or a second router, and click{' '}
             <strong>Refresh Adapters</strong> to use both at once.
           </span>
         </div>

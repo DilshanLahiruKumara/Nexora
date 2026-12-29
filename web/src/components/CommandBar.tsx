@@ -51,7 +51,7 @@ const ActionButton: React.FC<{ action: Action; label: string; icon: React.ReactN
 }) => (
   <button type="button" className="btn" disabled={!action.enabled} onClick={action.run} title={label}>
     {icon}
-    <span className="hidden lg:inline">{label}</span>
+    <span className="hidden xl:inline">{label}</span>
   </button>
 );
 
@@ -106,10 +106,12 @@ export const CommandBar: React.FC<Props> = ({ dark, onToggleTheme, onAdd, downlo
           <div className="relative min-w-0">
             <Search className="pointer-events-none absolute left-2 top-1.5 h-4 w-4 text-fg3" />
             <input
+              id="download-search"
               type="text"
               value={d.search}
               onChange={(e) => d.onSearch(e.target.value)}
               placeholder="Search downloads..."
+              title="Ctrl+F. Filters: status:failed  host:example.com  type:mp4"
               aria-label="Search downloads"
               className="field w-28 min-w-0 pl-7 pr-6 sm:w-48"
             />

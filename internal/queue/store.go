@@ -165,6 +165,7 @@ type Job struct {
 	CreatedAt        int64                      `json:"created_at"`
 	UpdatedAt        int64                      `json:"updated_at"`
 	CompletedAt      int64                      `json:"completed_at,omitempty"`
+	NextRetryAt      int64                      `json:"next_retry_at,omitempty"` // live only: next automatic network retry
 	Interfaces       []engine.InterfaceProgress `json:"interfaces,omitempty"`
 	Workers          []engine.WorkerProgress    `json:"workers,omitempty"`
 	BlockMap         []scheduler.XRayCell       `json:"block_map,omitempty"`
@@ -289,6 +290,11 @@ CREATE TABLE IF NOT EXISTS browser_pending (
 	}
 	if err := s.ensureJobColumns(); err != nil {
 		_ = db.Close()
+		return nil, err
+	}
+	// Remove retained session credentials from downloads completed by older builds.
+	if _, err := db.Exec("UPDATE jobs SET headers_enc='', has_auth_headers=0 WHERE status=? AND (headers_enc<>'' OR has_auth_headers<>0)", StatusCompleted); err != nil {
+		db.Close()
 		return nil, err
 	}
 	if err := s.seedBuiltinRecipes(); err != nil {
@@ -677,7 +683,15 @@ func (s *Store) SaveJob(j Job) error {
 	return saveJobExec(s.db, j)
 }
 
+func (j *Job) clearCompletedHeaders() {
+	if j.Status == StatusCompleted {
+		j.HeadersEnc = ""
+		j.HasAuthHeaders = false
+	}
+}
+
 func saveJobExec(ex sqlExecer, j Job) error {
+	j.clearCompletedHeaders()
 	now := time.Now().Unix()
 	if j.CreatedAt == 0 {
 		j.CreatedAt = now

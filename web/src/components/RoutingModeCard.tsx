@@ -212,7 +212,7 @@ export const RoutingModeCard: React.FC<Props> = ({
       proxyPass !== '');
 
   return (
-    <div className="rounded-2xl border border-line bg-surface p-5 space-y-4">
+    <div className="tool-section space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h3 className="text-sm font-semibold flex items-center gap-2">
@@ -229,7 +229,7 @@ export const RoutingModeCard: React.FC<Props> = ({
           type="button"
           onClick={handleTestExitIP}
           disabled={testing || saving}
-          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-ok/10 hover:bg-ok/20 text-ok border border-ok/30 text-xs font-semibold"
+          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-ok/10 hover:bg-ok/20 text-ok border border-ok/30 text-xs font-semibold"
         >
           <RefreshCw className={`w-3.5 h-3.5 ${testing ? 'animate-spin' : ''}`} />
           {testing ? 'Testing Exit IP...' : 'Test Exit IP'}
@@ -246,10 +246,10 @@ export const RoutingModeCard: React.FC<Props> = ({
               type="button"
               disabled={saving}
               onClick={() => handleSelectCard(m.id)}
-              className={`text-left rounded-xl p-3.5 border transition ${
+              className={`text-left px-3 py-2 border-l-2 transition ${
                 selected
-                  ? 'border-accent bg-accent/10 ring-1 ring-accent/40'
-                  : 'border-line bg-surface hover:border-line'
+                  ? 'border-accent bg-accent/10'
+                  : 'border-line hover:bg-hover'
               }`}
             >
               <div className="flex items-center justify-between gap-1.5">
@@ -293,7 +293,7 @@ export const RoutingModeCard: React.FC<Props> = ({
                 value={proxyUrl}
                 onChange={(e) => setProxyUrl(e.target.value)}
                 placeholder="socks5://127.0.0.1:10808"
-                className="w-full px-3 py-1.5 rounded-lg border border-line bg-surface font-mono"
+                className="w-full px-3 py-1.5 rounded border border-line bg-surface font-mono"
               />
             </div>
             <div className="md:col-span-3">
@@ -303,7 +303,7 @@ export const RoutingModeCard: React.FC<Props> = ({
                 value={proxyUser}
                 onChange={(e) => setProxyUser(e.target.value)}
                 placeholder="username"
-                className="w-full px-3 py-1.5 rounded-lg border border-line bg-surface"
+                className="w-full px-3 py-1.5 rounded border border-line bg-surface"
               />
             </div>
             <div className="md:col-span-2">
@@ -313,7 +313,7 @@ export const RoutingModeCard: React.FC<Props> = ({
                 value={proxyPass}
                 onChange={(e) => setProxyPass(e.target.value)}
                 placeholder={settings.has_proxy_password ? 'Saved (DPAPI)' : 'optional'}
-                className="w-full px-3 py-1.5 rounded-lg border border-line bg-surface"
+                className="w-full px-3 py-1.5 rounded border border-line bg-surface"
               />
             </div>
             <div className="md:col-span-2">
@@ -321,7 +321,7 @@ export const RoutingModeCard: React.FC<Props> = ({
                 type="button"
                 disabled={saving}
                 onClick={() => void saveRouting('custom_proxy', proxyUrl, proxyUser, proxyPass)}
-                className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-accent hover:bg-accent/90 text-white font-semibold"
+                className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded bg-accent hover:bg-accent/90 text-white font-semibold"
               >
                 <Save className="w-3.5 h-3.5" />
                 {saving ? 'Saving...' : 'Save & Activate'}
@@ -332,7 +332,7 @@ export const RoutingModeCard: React.FC<Props> = ({
       )}
 
       {errorMsg && (
-        <div className="flex items-center gap-2 text-xs text-bad bg-bad/10 border border-bad/30 rounded-xl px-3 py-2">
+        <div className="flex items-center gap-2 text-xs text-bad bg-bad/10 border border-bad/30 rounded-md px-3 py-2">
           <AlertTriangle className="w-4 h-4 shrink-0" />
           <span>{errorMsg}</span>
         </div>
@@ -340,7 +340,7 @@ export const RoutingModeCard: React.FC<Props> = ({
 
       {testResult && (
         <div
-          className={`flex flex-wrap items-center justify-between gap-2 text-xs rounded-xl px-3.5 py-2.5 border ${
+          className={`flex flex-wrap items-center justify-between gap-2 text-xs rounded-md px-3.5 py-2.5 border ${
             testResult.ok
               ? 'bg-ok/10 border-ok/30 text-ok'
               : 'bg-bad/10 border-bad/30 text-bad'

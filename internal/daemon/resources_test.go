@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"go/build"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -75,6 +76,35 @@ func TestBrandIconMultiResolutionAndPNGFrames(t *testing.T) {
 	for sz, found := range wantSizes {
 		if !found {
 			t.Fatalf("missing required ICO resolution frame: %dx%d", sz, sz)
+		}
+	}
+}
+
+// Check the active object files in each executable separately. Two commands
+// sharing the same resource filename is valid. Two manifests in one is not.
+func TestSingleWindowsManifestPerCommand(t *testing.T) {
+	ctx := build.Default
+	ctx.GOOS, ctx.GOARCH, ctx.CgoEnabled = "windows", "amd64", false
+	for _, name := range []string{"nexora", "nexora-gui"} {
+		dir := filepath.Join(repoRootFromDaemonPkg(t), "cmd", name)
+		pkg, err := ctx.ImportDir(dir, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		count := 0
+		for _, file := range pkg.SysoFiles {
+			raw, err := os.ReadFile(filepath.Join(dir, file))
+			if err != nil {
+				t.Fatal(err)
+			}
+			n := bytes.Count(raw, []byte("<assembly "))
+			if n > 0 && !bytes.Contains(bytes.ToLower(raw), []byte(">permonitorv2")) {
+				t.Errorf("%s: %s lacks PerMonitorV2", name, file)
+			}
+			count += n
+		}
+		if count != 1 {
+			t.Errorf("%s: expected one application manifest, found %d in %v", name, count, pkg.SysoFiles)
 		}
 	}
 }

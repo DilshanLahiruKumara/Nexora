@@ -48,9 +48,9 @@ export const ThroughputChart: React.FC<ChartProps> = ({ points, ifaceNames, poli
   const maxRtt = Math.max(100, ...points.map((p) => p.rttMs));
 
   return (
-    <section aria-label="Throughput" className="shrink-0 border-t border-line bg-surface px-3 py-2 text-xs">
+    <section aria-label="Throughput" className="px-2 py-1 text-xs">
       <div className="mb-1 flex flex-wrap items-center gap-x-4 gap-y-1">
-        <span className="font-semibold">Throughput</span>
+        <span className="font-semibold">Throughput &amp; latency</span>
         <span>
           {formatSpeed(latest)} <span className="text-fg3">{formatMbps(latest)}</span>
         </span>
@@ -64,8 +64,10 @@ export const ThroughputChart: React.FC<ChartProps> = ({ points, ifaceNames, poli
             {name}
           </span>
         ))}
-        {polite?.enabled && (
+        {polite?.enabled ? (
           <span className="text-warn">Latency {polite.current_rtt_ms.toFixed(0)} ms</span>
+        ) : (
+          <span className="text-fg2">Enable Adaptive Limit to measure latency</span>
         )}
       </div>
       <svg viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none" className="h-24 w-full text-accent">

@@ -185,3 +185,22 @@ func TestSQLiteWaitDoesNotBlockQueueReads(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestCompletedJobClearsSessionHeaders(t *testing.T) {
+	s := testQueueStore(t)
+	j := &Job{ID: "session", Status: StatusActive, HeadersEnc: "protected", HasAuthHeaders: true}
+	m := Manager{store: s, jobs: map[string]*Job{j.ID: j}}
+	if err := s.SaveJob(*j); err != nil {
+		t.Fatal(err)
+	}
+	m.finishJobRun(j.ID, &activeRun{}, &engine.Result{FinalPath: "done.zip"}, nil)
+	saved, err := s.LoadJobs()
+	if err != nil || len(saved) != 1 {
+		t.Fatal(err)
+	}
+	for _, job := range []Job{*j, saved[0]} {
+		if job.Status != StatusCompleted || job.HeadersEnc != "" || job.HasAuthHeaders {
+			t.Fatal("completed job retained session headers")
+		}
+	}
+}
