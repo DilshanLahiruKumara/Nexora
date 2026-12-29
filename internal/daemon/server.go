@@ -1186,44 +1186,173 @@ func (s *Server) handlePipeMessage(ctx context.Context, msg ipc.Message) ipc.Res
 		return s.handlePipeMessageUncached(ctx, msg)
 	}
 	if msg.RequestID == "" || len(msg.RequestID) > 128 {
-		return ipc.Response{Version: ipc.ProtocolVersion, RequestID: msg.RequestID, Error: "request_id is required"}
+		return ipc.Response{
+			Version:   ipc.ProtocolVersion,
+			RequestID: msg.RequestID,
+			OK:        false,
+			ErrorCode: ipc.ErrCodeInternal,
+			Error:     "request_id is required",
+		}
 	}
 	s.handoffMu.Lock()
 	defer s.handoffMu.Unlock()
+
 	sum := sha256.Sum256(msg.Payload)
-	exists, stored, err := s.cfg.Manager.BeginBrowserHandoff(msg.RequestID, hex.EncodeToString(sum[:]))
-	if err != nil {
-		return ipc.Response{Version: ipc.ProtocolVersion, RequestID: msg.RequestID, Error: err.Error()}
-	}
-	if exists {
-		var response ipc.Response
-		if stored != "" && json.Unmarshal([]byte(stored), &response) == nil {
-			var payload struct {
-				PendingID string `json:"pending_id"`
+	payloadHash := hex.EncodeToString(sum[:])
+
+	if existing, found, err := s.cfg.Manager.LookupBrowserHandoff(msg.RequestID); err != nil {
+		return ipc.Response{
+			Version:   ipc.ProtocolVersion,
+			RequestID: msg.RequestID,
+			OK:        false,
+			ErrorCode: ipc.ErrCodeInternal,
+			Error:     err.Error(),
+		}
+	} else if found {
+		if existing.PayloadHash != payloadHash {
+			return ipc.Response{
+				Version:   ipc.ProtocolVersion,
+				RequestID: msg.RequestID,
+				OK:        false,
+				ErrorCode: ipc.ErrCodeInternal,
+				Error:     "request ID reused with different payload",
 			}
-			if response.OK && json.Unmarshal(response.Payload, &payload) == nil && payload.PendingID != "" {
-				if _, ok := s.cfg.Manager.GetPendingConfirmation(payload.PendingID); !ok {
-					return ipc.Response{Version: ipc.ProtocolVersion, RequestID: msg.RequestID, Error: "confirmation is no longer available; check Nexora before retrying"}
-				}
+		}
+		var response ipc.Response
+		if existing.Response != "" && json.Unmarshal([]byte(existing.Response), &response) == nil {
+			if response.RequestID == "" {
+				response.RequestID = msg.RequestID
+			}
+			if response.Version == 0 {
+				response.Version = ipc.ProtocolVersion
 			}
 			return response
 		}
-		return ipc.Response{Version: ipc.ProtocolVersion, RequestID: msg.RequestID, Error: "earlier handoff outcome is unknown; check Nexora before retrying"}
+		return ipc.Response{
+			Version:   ipc.ProtocolVersion,
+			RequestID: msg.RequestID,
+			OK:        false,
+			ErrorCode: ipc.ErrCodeInternal,
+			Error:     "earlier handoff outcome is unknown; check Nexora before retrying",
+		}
 	}
-	response := s.handlePipeMessageUncached(ctx, msg)
-	encoded, err := json.Marshal(response)
-	if err == nil {
-		err = s.cfg.Manager.FinishBrowserHandoff(msg.RequestID, string(encoded))
+
+	reject := func(code ipc.ErrorCode, message string) ipc.Response {
+		resp := ipc.Response{
+			Version:   ipc.ProtocolVersion,
+			RequestID: msg.RequestID,
+			OK:        false,
+			ErrorCode: code,
+			Error:     message,
+		}
+		encoded, _ := json.Marshal(resp)
+		_, _, _ = s.cfg.Manager.RecordRejectedBrowserHandoff(queue.HandoffRecord{
+			RequestID:   msg.RequestID,
+			PayloadHash: payloadHash,
+			ErrorCode:   string(code),
+			Response:    string(encoded),
+		})
+		return resp
 	}
+
+	var p ipc.AddDownloadPayload
+	if err := json.Unmarshal(msg.Payload, &p); err != nil {
+		return reject(ipc.ErrCodeInvalidURL, err.Error())
+	}
+	parsedURL, uErr := url.Parse(strings.TrimSpace(p.URL))
+	if uErr != nil || parsedURL == nil || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") || parsedURL.Host == "" {
+		return reject(ipc.ErrCodeInvalidURL, "only valid http/https URLs are supported")
+	}
+
+	st := s.cfg.Manager.GetSettings()
+	if queue.IsInternalBrowserArtifact(p.URL, p.Filename) || queue.MatchesExcludedSite(p.URL, st.ExcludedSites) {
+		return reject(ipc.ErrCodeExcluded, "ignored internal browser/system update download")
+	}
+
+	req := queue.AddJobRequest{
+		URL:           p.URL,
+		Filename:      p.Filename,
+		SourcePageURL: p.SourcePageURL,
+		TotalSize:     p.ContentLength,
+		Headers:       p.Headers,
+	}
+
+	if st.ConfirmBrowserDownloads {
+		pc, rec, replayed, err := s.cfg.Manager.AcceptBrowserHandoffPending(
+			msg.RequestID,
+			payloadHash,
+			req,
+			func(pc queue.PendingConfirmation) (string, error) {
+				b, mErr := json.Marshal(ipc.Response{
+					Version:   ipc.ProtocolVersion,
+					RequestID: msg.RequestID,
+					OK:        true,
+					Payload:   ipc.MarshalPayload(map[string]any{"pending_id": pc.ID, "confirm": true, "filename": pc.SuggestedName}),
+				})
+				return string(b), mErr
+			},
+		)
+		if err != nil {
+			return ipc.Response{Version: ipc.ProtocolVersion, RequestID: msg.RequestID, OK: false, ErrorCode: ipc.ErrCodeInternal, Error: err.Error()}
+		}
+		if replayed {
+			var response ipc.Response
+			if rec.Response != "" && json.Unmarshal([]byte(rec.Response), &response) == nil {
+				return response
+			}
+		}
+		s.launchPopup("capture", pc.ID)
+		var out ipc.Response
+		_ = json.Unmarshal([]byte(rec.Response), &out)
+		return out
+	}
+
+	job, rec, replayed, err := s.cfg.Manager.AcceptBrowserHandoffJob(
+		msg.RequestID,
+		payloadHash,
+		req,
+		func(j queue.Job) (string, error) {
+			b, mErr := json.Marshal(ipc.Response{
+				Version:   ipc.ProtocolVersion,
+				RequestID: msg.RequestID,
+				OK:        true,
+				Payload:   ipc.MarshalPayload(map[string]any{"job_id": j.ID, "filename": j.Filename}),
+			})
+			return string(b), mErr
+		},
+	)
 	if err != nil {
-		return ipc.Response{Version: ipc.ProtocolVersion, RequestID: msg.RequestID, Error: "handoff outcome could not be recorded; check Nexora before retrying"}
+		return ipc.Response{Version: ipc.ProtocolVersion, RequestID: msg.RequestID, OK: false, ErrorCode: ipc.ErrCodeInternal, Error: err.Error()}
 	}
-	return response
+	if replayed {
+		var response ipc.Response
+		if rec.Response != "" && json.Unmarshal([]byte(rec.Response), &response) == nil {
+			return response
+		}
+	}
+	s.markJobSessionInitiated(job.ID)
+	if st.ShowTransferPopup {
+		s.launchPopup("transfer", job.ID)
+	}
+	var out ipc.Response
+	_ = json.Unmarshal([]byte(rec.Response), &out)
+	return out
 }
 
 func (s *Server) handlePipeMessageUncached(ctx context.Context, msg ipc.Message) ipc.Response {
 	switch msg.Type {
-	case ipc.MsgPing, ipc.MsgStatus:
+	case ipc.MsgPing:
+		return ipc.Response{
+			Version:   ipc.ProtocolVersion,
+			RequestID: msg.RequestID,
+			OK:        true,
+			Payload: ipc.MarshalPayload(ipc.StatusPayload{
+				Status:  "ok",
+				Version: s.cfg.Version,
+			}),
+		}
+
+	case ipc.MsgStatus:
 		jobs := s.cfg.Manager.ListJobs()
 		activeCnt := 0
 		completedCnt := 0
@@ -1270,53 +1399,106 @@ func (s *Server) handlePipeMessageUncached(ctx context.Context, msg ipc.Message)
 			}),
 		}
 
-	case ipc.MsgAddDownload:
-		var p ipc.AddDownloadPayload
+	case ipc.MsgGetHandoffStatus:
+		var p ipc.GetHandoffStatusPayload
 		if err := json.Unmarshal(msg.Payload, &p); err != nil {
-			return ipc.Response{Version: ipc.ProtocolVersion, RequestID: msg.RequestID, OK: false, Error: err.Error()}
+			return ipc.Response{Version: ipc.ProtocolVersion, RequestID: msg.RequestID, OK: false, ErrorCode: ipc.ErrCodeInternal, Error: err.Error()}
 		}
-		st := s.cfg.Manager.GetSettings()
-		if queue.IsInternalBrowserArtifact(p.URL, p.Filename) || queue.MatchesExcludedSite(p.URL, st.ExcludedSites) {
-			return ipc.Response{
-				Version:   ipc.ProtocolVersion,
-				RequestID: msg.RequestID,
-				OK:        false,
-				Error:     "ignored internal browser/system update download",
-			}
+		reqID := strings.TrimSpace(p.RequestID)
+		if reqID == "" {
+			return ipc.Response{Version: ipc.ProtocolVersion, RequestID: msg.RequestID, OK: false, ErrorCode: ipc.ErrCodeInternal, Error: "request_id is required"}
 		}
-		req := queue.AddJobRequest{
-			URL:           p.URL,
-			Filename:      p.Filename,
-			SourcePageURL: p.SourcePageURL,
-			TotalSize:     p.ContentLength,
-			Headers:       p.Headers,
+		rec, found, err := s.cfg.Manager.LookupBrowserHandoff(reqID)
+		if err != nil {
+			return ipc.Response{Version: ipc.ProtocolVersion, RequestID: msg.RequestID, OK: false, ErrorCode: ipc.ErrCodeInternal, Error: err.Error()}
 		}
-		if st.ConfirmBrowserDownloads {
-			pc, err := s.cfg.Manager.QueuePendingConfirmationDurable(req)
-			if err != nil {
-				return ipc.Response{Version: ipc.ProtocolVersion, RequestID: msg.RequestID, Error: err.Error()}
-			}
-			s.launchPopup("capture", pc.ID)
+		if !found {
 			return ipc.Response{
 				Version:   ipc.ProtocolVersion,
 				RequestID: msg.RequestID,
 				OK:        true,
-				Payload:   ipc.MarshalPayload(map[string]any{"pending_id": pc.ID, "confirm": true, "filename": pc.SuggestedName}),
+				Payload: ipc.MarshalPayload(ipc.HandoffStatusPayload{
+					RequestID: reqID,
+					State:     ipc.HandoffStateAbsent,
+				}),
 			}
 		}
-		job, err := s.cfg.Manager.AddJob(req)
+		state := ipc.HandoffStatusState(rec.State)
+		if state == "" {
+			var prior ipc.Response
+			if rec.Response != "" && json.Unmarshal([]byte(rec.Response), &prior) == nil {
+				if prior.OK {
+					state = ipc.HandoffStateAccepted
+				} else {
+					state = ipc.HandoffStateRejected
+				}
+			} else {
+				state = ipc.HandoffStateAbsent
+			}
+		}
+		errMsg := ""
+		if state == ipc.HandoffStateRejected && rec.Response != "" {
+			var prior ipc.Response
+			if json.Unmarshal([]byte(rec.Response), &prior) == nil {
+				errMsg = prior.Error
+			}
+		}
+		return ipc.Response{
+			Version:   ipc.ProtocolVersion,
+			RequestID: msg.RequestID,
+			OK:        true,
+			Payload: ipc.MarshalPayload(ipc.HandoffStatusPayload{
+				RequestID: reqID,
+				State:     state,
+				JobID:     rec.JobID,
+				PendingID: rec.PendingID,
+				ErrorCode: ipc.ErrorCode(rec.ErrorCode),
+				Error:     errMsg,
+			}),
+		}
+
+	case ipc.MsgAddMediaDownload:
+		var p ipc.AddMediaDownloadPayload
+		if err := json.Unmarshal(msg.Payload, &p); err != nil {
+			return ipc.Response{Version: ipc.ProtocolVersion, RequestID: msg.RequestID, OK: false, ErrorCode: ipc.ErrCodeInvalidURL, Error: err.Error()}
+		}
+		parsedURL, uErr := url.Parse(strings.TrimSpace(p.URL))
+		if uErr != nil || parsedURL == nil || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") || parsedURL.Host == "" {
+			return ipc.Response{Version: ipc.ProtocolVersion, RequestID: msg.RequestID, OK: false, ErrorCode: ipc.ErrCodeInvalidURL, Error: "only valid http/https media URLs are supported"}
+		}
+		title := strings.TrimSpace(p.Title)
+		if title == "" {
+			title = strings.TrimSpace(p.Filename)
+		}
+		quality := strings.TrimSpace(p.Quality)
+		if quality == "" {
+			quality = "best"
+		}
+		mCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+		defer cancel()
+		job, err := s.cfg.Manager.AddMediaJob(mCtx, queue.AddMediaJobRequest{
+			URL:      p.URL,
+			Title:    title,
+			MimeType: p.MimeType,
+			Quality:  quality,
+			Headers:  p.Headers,
+		})
 		if err != nil {
-			return ipc.Response{Version: ipc.ProtocolVersion, RequestID: msg.RequestID, OK: false, Error: err.Error()}
+			return ipc.Response{Version: ipc.ProtocolVersion, RequestID: msg.RequestID, OK: false, ErrorCode: ipc.ErrCodeInternal, Error: err.Error()}
 		}
 		s.markJobSessionInitiated(job.ID)
-		if st.ShowTransferPopup {
+		if s.cfg.Manager.GetSettings().ShowTransferPopup {
 			s.launchPopup("transfer", job.ID)
 		}
 		return ipc.Response{
 			Version:   ipc.ProtocolVersion,
 			RequestID: msg.RequestID,
 			OK:        true,
-			Payload:   ipc.MarshalPayload(map[string]any{"job_id": job.ID, "filename": job.Filename}),
+			Payload: ipc.MarshalPayload(map[string]any{
+				"job_id":     job.ID,
+				"filename":   job.Filename,
+				"media_kind": job.MediaKind,
+			}),
 		}
 
 	case ipc.MsgGetCaptureRules:

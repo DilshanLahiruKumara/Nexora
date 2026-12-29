@@ -95,8 +95,12 @@ func printNativeHostStatus(stdout io.Writer, status ipc.NativeHostStatus, asJSON
 		_ = enc.Encode(status)
 		return 0
 	}
+	hostExe := status.ExePath
+	if hostExe == "" {
+		hostExe = status.WrapperPath
+	}
 	fmt.Fprintf(stdout, "Native Host Dir : %s\n", status.HostDir)
-	fmt.Fprintf(stdout, "Wrapper Script  : %s\n", status.WrapperPath)
+	fmt.Fprintf(stdout, "Host Executable : %s\n", hostExe)
 	fmt.Fprintf(stdout, "Chromium Origins: %v\n", status.RegisteredOrigins.ChromiumOrigins)
 	fmt.Fprintf(stdout, "Edge Origins    : %v\n", status.RegisteredOrigins.EdgeOrigins)
 	fmt.Fprintf(stdout, "Firefox IDs     : %v\n", status.RegisteredOrigins.FirefoxIDs)

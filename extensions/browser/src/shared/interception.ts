@@ -23,6 +23,14 @@ export const DEFAULT_EXCLUDED_SITES: string[] = [
   '*.update.microsoft.com',
   '*.windowsupdate.com',
   'download.windowsupdate.com',
+  '*.delivery.mp.microsoft.com',
+  '*.msedge.net',
+  'clients2.google.com',
+  'clients2.googleusercontent.com',
+  'update.googleapis.com',
+  '*.gvt1.com',
+  'addons.mozilla.org',
+  '*.addons.mozilla.net',
 ];
 
 export const DEFAULT_INTERCEPTION_SETTINGS: InterceptionSettings = {

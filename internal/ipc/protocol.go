@@ -5,9 +5,13 @@ package ipc
 import (
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 )
+
+// ErrDaemonUnavailable wraps transport dial failures when the daemon Named Pipe is absent.
+var ErrDaemonUnavailable = errors.New("ipc: daemon unavailable")
 
 const (
 	ProtocolVersion       = 1
@@ -24,11 +28,23 @@ const (
 	MsgAddDownload       MessageType = "add_download"
 	MsgAddBatchDownloads MessageType = "add_batch_downloads"
 	MsgAddTorrent        MessageType = "add_torrent"
+	MsgAddMediaDownload  MessageType = "add_media_download"
+	MsgGetHandoffStatus  MessageType = "get_handoff_status"
 	MsgGetProgress       MessageType = "get_progress"
 	MsgRefreshJob        MessageType = "refresh_job"
 	MsgOpenUI            MessageType = "open_ui"
 	MsgMediaDetected     MessageType = "media_detected"
 	MsgGetCaptureRules   MessageType = "get_capture_rules"
+)
+
+// ErrorCode classifies IPC failure responses for deterministic browser fallback logic.
+type ErrorCode string
+
+const (
+	ErrCodeExcluded          ErrorCode = "excluded"
+	ErrCodeDaemonUnavailable ErrorCode = "daemon_unavailable"
+	ErrCodeInvalidURL        ErrorCode = "invalid_url"
+	ErrCodeInternal          ErrorCode = "internal_error"
 )
 
 // Message is the versioned request envelope sent over Native Messaging and Named Pipes.
@@ -44,8 +60,44 @@ type Response struct {
 	Version   int             `json:"version"`
 	RequestID string          `json:"request_id,omitempty"`
 	OK        bool            `json:"ok"`
+	ErrorCode ErrorCode       `json:"error_code,omitempty"`
 	Error     string          `json:"error,omitempty"`
 	Payload   json.RawMessage `json:"payload,omitempty"`
+}
+
+// GetHandoffStatusPayload queries whether the daemon durably accepted or rejected a handoff.
+type GetHandoffStatusPayload struct {
+	RequestID string `json:"request_id"`
+}
+
+// HandoffStatusState describes durable daemon ownership of a browser handoff request_id.
+type HandoffStatusState string
+
+const (
+	HandoffStateAccepted HandoffStatusState = "accepted"
+	HandoffStateRejected HandoffStatusState = "rejected"
+	HandoffStateAbsent   HandoffStatusState = "absent"
+)
+
+// HandoffStatusPayload reports durable ownership status for reconciliation after timeouts/restarts.
+type HandoffStatusPayload struct {
+	RequestID string             `json:"request_id"`
+	State     HandoffStatusState `json:"state"`
+	JobID     string             `json:"job_id,omitempty"`
+	PendingID string             `json:"pending_id,omitempty"`
+	ErrorCode ErrorCode          `json:"error_code,omitempty"`
+	Error     string             `json:"error,omitempty"`
+}
+
+// AddMediaDownloadPayload hands off an HLS/DASH playlist or webpage media stream to AddMediaJob.
+type AddMediaDownloadPayload struct {
+	URL           string            `json:"url"`
+	Title         string            `json:"title,omitempty"`
+	Filename      string            `json:"filename,omitempty"`
+	MimeType      string            `json:"mime_type,omitempty"`
+	SourcePageURL string            `json:"source_page_url,omitempty"`
+	Quality       string            `json:"quality,omitempty"`
+	Headers       map[string]string `json:"headers,omitempty"`
 }
 
 // AddDownloadPayload carries browser-intercepted download metadata and auth headers.

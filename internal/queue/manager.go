@@ -113,6 +113,7 @@ type MediaJobSpec struct {
 type AddMediaJobRequest struct {
 	URL              string               `json:"url"`
 	Title            string               `json:"title,omitempty"`
+	MimeType         string               `json:"mime_type,omitempty"`
 	SaveDir          string               `json:"save_dir,omitempty"`
 	Quality          string               `json:"quality,omitempty"`
 	VideoFormatID    string               `json:"video_format_id,omitempty"`
@@ -1022,6 +1023,14 @@ func (m *Manager) Preflight(ctx context.Context, rawURL string) (*engine.Reliabi
 
 // AddJob persists and queues a new download job.
 func (m *Manager) AddJob(req AddJobRequest) (Job, error) {
+	job, err := m.prepareJob(req)
+	if err != nil {
+		return Job{}, err
+	}
+	return m.reserveAndSaveJob(job)
+}
+
+func (m *Manager) prepareJob(req AddJobRequest) (Job, error) {
 	if strings.TrimSpace(req.URL) == "" {
 		return Job{}, fmt.Errorf("url is required")
 	}
@@ -1175,7 +1184,114 @@ func (m *Manager) AddJob(req AddJobRequest) (Job, error) {
 		UpdatedAt:        now,
 	}
 
-	return m.reserveAndSaveJob(job)
+	return job, nil
+}
+
+// LookupBrowserHandoff returns the durable SQLite handoff decision for requestID.
+func (m *Manager) LookupBrowserHandoff(requestID string) (HandoffRecord, bool, error) {
+	return m.store.GetBrowserHandoff(requestID)
+}
+
+// RecordRejectedBrowserHandoff atomically records a rejected browser handoff decision.
+func (m *Manager) RecordRejectedBrowserHandoff(rec HandoffRecord) (HandoffRecord, bool, error) {
+	return m.store.CommitBrowserHandoffRejected(rec)
+}
+
+// AcceptBrowserHandoffJob reserves a unique destination path and atomically commits
+// both the new Job row and the accepted browser_handoffs record in one SQLite tx.
+func (m *Manager) AcceptBrowserHandoffJob(
+	requestID, payloadHash string,
+	req AddJobRequest,
+	buildResp func(Job) (string, error),
+) (Job, HandoffRecord, bool, error) {
+	job, err := m.prepareJob(req)
+	if err != nil {
+		return Job{}, HandoffRecord{}, false, err
+	}
+
+	m.persistMu.Lock()
+	m.mu.Lock()
+	job, err = m.reserveUniquePathLocked(job)
+	m.mu.Unlock()
+	if err != nil {
+		m.persistMu.Unlock()
+		return Job{}, HandoffRecord{}, false, err
+	}
+
+	respJSON := ""
+	if buildResp != nil {
+		respJSON, err = buildResp(job)
+		if err != nil {
+			m.persistMu.Unlock()
+			return Job{}, HandoffRecord{}, false, err
+		}
+	}
+
+	rec, replayed, cErr := m.store.CommitBrowserHandoffJob(HandoffRecord{
+		RequestID:   requestID,
+		PayloadHash: payloadHash,
+		Response:    respJSON,
+	}, job)
+	if cErr != nil {
+		m.persistMu.Unlock()
+		return Job{}, rec, replayed, cErr
+	}
+	if !replayed {
+		jCopy := job
+		m.mu.Lock()
+		m.jobs[job.ID] = &jCopy
+		m.mu.Unlock()
+	}
+	m.persistMu.Unlock()
+
+	if !replayed {
+		m.tickSchedule()
+	}
+	return job, rec, replayed, nil
+}
+
+// AcceptBrowserHandoffPending atomically commits a DPAPI-encrypted pending confirmation
+// and its accepted browser_handoffs record in one SQLite transaction, then kicks off
+// asynchronous preflight enrichment without blocking the IPC ACK.
+func (m *Manager) AcceptBrowserHandoffPending(
+	requestID, payloadHash string,
+	req AddJobRequest,
+	buildResp func(PendingConfirmation) (string, error),
+) (PendingConfirmation, HandoffRecord, bool, error) {
+	pc := m.buildPendingConfirmation(req)
+
+	raw, err := json.Marshal(pc)
+	if err != nil {
+		return PendingConfirmation{}, HandoffRecord{}, false, err
+	}
+	encrypted, err := security.ProtectString(string(raw))
+	if err != nil {
+		return PendingConfirmation{}, HandoffRecord{}, false, err
+	}
+
+	respJSON := ""
+	if buildResp != nil {
+		respJSON, err = buildResp(pc)
+		if err != nil {
+			return PendingConfirmation{}, HandoffRecord{}, false, err
+		}
+	}
+
+	rec, replayed, cErr := m.store.CommitBrowserHandoffPending(HandoffRecord{
+		RequestID:   requestID,
+		PayloadHash: payloadHash,
+		Response:    respJSON,
+	}, pc.ID, encrypted)
+	if cErr != nil {
+		return PendingConfirmation{}, rec, replayed, cErr
+	}
+	if !replayed {
+		m.pendingConfMu.Lock()
+		m.pendingConfs[pc.ID] = pc
+		m.pendingConfMu.Unlock()
+		m.startPendingPreflight(pc.ID, req)
+	}
+	return pc, rec, replayed, nil
 }
 
 // Serialize persistence with inserts/deletes. Always take the latest snapshot
@@ -1201,11 +1317,7 @@ func (m *Manager) saveJobLocked(id string) error {
 	return m.persistJob(id)
 }
 
-func (m *Manager) reserveAndSaveJob(job Job) (Job, error) {
-	m.persistMu.Lock()
-	defer m.persistMu.Unlock()
-	m.mu.Lock()
-	defer m.mu.Unlock()
+func (m *Manager) reserveUniquePathLocked(job Job) (Job, error) {
 	basePath := job.FinalPath
 	ext := filepath.Ext(basePath)
 	stem := strings.TrimSuffix(basePath, ext)
@@ -1232,8 +1344,20 @@ func (m *Manager) reserveAndSaveJob(job Job) (Job, error) {
 			break
 		}
 	}
+	return job, nil
+}
+
+func (m *Manager) reserveAndSaveJob(job Job) (Job, error) {
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	job, err := m.reserveUniquePathLocked(job)
+	if err != nil {
+		return Job{}, err
+	}
 	m.mu.Unlock()
-	err := m.store.SaveJob(job)
+	err = m.store.SaveJob(job)
 	m.mu.Lock()
 	if err != nil {
 		return Job{}, err
@@ -1824,6 +1948,13 @@ func newJobID() string {
 // ProbeMedia inspects a media page URL, .m3u8 playlist, or .mpd manifest
 // over an active bound interface without starting a download.
 func (m *Manager) ProbeMedia(ctx context.Context, rawURL string, headers map[string]string, playlist bool) (*media.MediaInfo, error) {
+	return m.ProbeMediaWithMime(ctx, rawURL, "", headers, playlist)
+}
+
+// ProbeMediaWithMime inspects rawURL using MIME type hints so extensionless
+// HLS/DASH playlist URLs sniffed by the browser route natively to Nexora's
+// segmented media engine without requiring yt-dlp.
+func (m *Manager) ProbeMediaWithMime(ctx context.Context, rawURL, mimeType string, headers map[string]string, playlist bool) (*media.MediaInfo, error) {
 	routing, dec := m.resolveEffectiveRouting()
 	cf := m.routingClientFactory(routing, false)
 	var client *http.Client
@@ -1851,6 +1982,96 @@ func (m *Manager) ProbeMedia(ctx context.Context, rawURL string, headers map[str
 	}
 	defer client.CloseIdleConnections()
 
+	cleanURL := strings.TrimSpace(rawURL)
+	lowerPath := strings.ToLower(strings.Split(cleanURL, "?")[0])
+	ct := strings.ToLower(strings.TrimSpace(strings.Split(mimeType, ";")[0]))
+
+	isHLSMime := ct == "application/vnd.apple.mpegurl" || ct == "application/x-mpegurl" || ct == "audio/mpegurl" || ct == "audio/x-mpegurl"
+	if isHLSMime && !strings.HasSuffix(lowerPath, ".m3u8") {
+		pl, err := media.FetchHLSPlaylist(ctx, client, cleanURL, headers)
+		if err != nil {
+			return nil, err
+		}
+		title := strings.TrimSuffix(storage.ResolveFilename(cleanURL, ""), ".m3u8")
+		if title == "" {
+			title = "hls-stream"
+		}
+		info := &media.MediaInfo{
+			Title:          title,
+			Extractor:      "nexora-hls",
+			WebpageURL:     cleanURL,
+			DirectKind:     "hls",
+			Duration:       pl.TotalDuration,
+			DefaultHeaders: headers,
+		}
+		if pl.IsMaster && len(pl.Variants) > 0 {
+			for i, v := range pl.Variants {
+				info.Formats = append(info.Formats, media.MediaFormat{
+					FormatID:    fmt.Sprintf("hls-v%d", i),
+					Ext:         "mp4",
+					URL:         v.URL,
+					Protocol:    "m3u8_native",
+					Width:       v.Width,
+					Height:      v.Height,
+					TBRKbps:     float64(v.Bandwidth) / 1000.0,
+					HasVideo:    true,
+					HasAudio:    v.AudioGroup == "",
+					Label:       fmt.Sprintf("%dp (HLS)", v.Height),
+					HTTPHeaders: headers,
+				})
+			}
+		} else {
+			info.Formats = []media.MediaFormat{{
+				FormatID:    "hls-0",
+				Ext:         "mp4",
+				URL:         cleanURL,
+				Protocol:    "m3u8_native",
+				HasVideo:    true,
+				HasAudio:    true,
+				Label:       fmt.Sprintf("HLS VOD (%d segments)", len(pl.Segments)),
+				HTTPHeaders: headers,
+			}}
+		}
+		return info, nil
+	}
+
+	if ct == "application/dash+xml" && !strings.HasSuffix(lowerPath, ".mpd") {
+		mpd, err := media.FetchDASHManifest(ctx, client, cleanURL, headers)
+		if err != nil {
+			return nil, err
+		}
+		title := strings.TrimSuffix(storage.ResolveFilename(cleanURL, ""), ".mpd")
+		if title == "" {
+			title = "dash-stream"
+		}
+		info := &media.MediaInfo{
+			Title:          title,
+			Extractor:      "nexora-dash",
+			WebpageURL:     cleanURL,
+			DirectKind:     "dash",
+			Duration:       mpd.DurationSec,
+			DefaultHeaders: headers,
+		}
+		for _, rep := range mpd.Representations {
+			info.Formats = append(info.Formats, media.MediaFormat{
+				FormatID:    rep.ID,
+				Ext:         rep.Ext,
+				URL:         cleanURL,
+				Protocol:    "http_dash_segments",
+				Width:       rep.Width,
+				Height:      rep.Height,
+				FPS:         rep.FPS,
+				VideoCodec:  rep.Codecs,
+				TBRKbps:     float64(rep.Bandwidth) / 1000.0,
+				HasVideo:    rep.Kind == "video",
+				HasAudio:    rep.Kind == "audio",
+				Label:       fmt.Sprintf("%s (%s)", rep.Kind, rep.Ext),
+				HTTPHeaders: headers,
+			})
+		}
+		return info, nil
+	}
+
 	return media.ProbeMedia(ctx, client, rawURL, headers, media.ProbeOptions{
 		PlaylistMode: playlist,
 		ProxyURL:     dialer.EffectiveProxyURLForExternalTools(routing),
@@ -1864,7 +2085,7 @@ func (m *Manager) AddMediaJob(ctx context.Context, req AddMediaJobRequest) (Job,
 		return Job{}, fmt.Errorf("media url is required")
 	}
 
-	info, err := m.ProbeMedia(ctx, req.URL, req.Headers, req.PlaylistMode)
+	info, err := m.ProbeMediaWithMime(ctx, req.URL, req.MimeType, req.Headers, req.PlaylistMode)
 	if err != nil {
 		return Job{}, err
 	}
@@ -2566,14 +2787,12 @@ func (m *Manager) ReorderQueueJobs(queueID string, jobIDs []string) error {
 	return nil
 }
 
-// QueuePendingConfirmation parks a browser-intercepted download until the user
-// confirms it in the IDM-style Download File Info modal.
-func (m *Manager) QueuePendingConfirmation(req AddJobRequest) PendingConfirmation {
+func (m *Manager) buildPendingConfirmation(req AddJobRequest) PendingConfirmation {
 	filename := storage.ResolveFilenameWithHint(req.URL, "", req.Filename)
 	rules, _ := m.store.LoadCategories()
 	cat, _ := CategorizeWithRules(filename, req.URL, "", rules)
 
-	pc := PendingConfirmation{
+	return PendingConfirmation{
 		ID:               "pend-" + newJobID(),
 		Request:          req,
 		SuggestedName:    filename,
@@ -2583,12 +2802,10 @@ func (m *Manager) QueuePendingConfirmation(req AddJobRequest) PendingConfirmatio
 		ReliabilityGrade: req.ReliabilityGrade,
 		CreatedAt:        time.Now().Unix(),
 	}
-	m.pendingConfMu.Lock()
-	m.pendingConfs[pc.ID] = pc
-	m.pendingConfMu.Unlock()
+}
 
-	// Enrich size & Reliability Score quickly in background so Capture Popup updates live.
-	go func(pendingID string, origReq AddJobRequest) {
+func (m *Manager) startPendingPreflight(pendingID string, origReq AddJobRequest) {
+	go func() {
 		pCtx, cancel := context.WithTimeout(m.ctx, 2500*time.Millisecond)
 		defer cancel()
 		rep, cat, err := m.Preflight(pCtx, origReq.URL)
@@ -2619,7 +2836,17 @@ func (m *Manager) QueuePendingConfirmation(req AddJobRequest) PendingConfirmatio
 			cur.ReliabilityGrade = rep.Grade
 		}
 		m.pendingConfs[pendingID] = cur
-	}(pc.ID, req)
+	}()
+}
+
+// QueuePendingConfirmation parks a browser-intercepted download until the user
+// confirms it in the IDM-style Download File Info modal.
+func (m *Manager) QueuePendingConfirmation(req AddJobRequest) PendingConfirmation {
+	pc := m.buildPendingConfirmation(req)
+	m.pendingConfMu.Lock()
+	m.pendingConfs[pc.ID] = pc
+	m.pendingConfMu.Unlock()
+	m.startPendingPreflight(pc.ID, req)
 	return pc
 }
 

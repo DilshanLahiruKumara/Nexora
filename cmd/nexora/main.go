@@ -31,6 +31,9 @@ func main() {
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
+	if isBrowserNativeHostInvocation(args, stdinIsPipe(os.Stdin)) {
+		return runNativeHost(args, os.Stdin, stdout, stderr)
+	}
 	if len(args) == 0 {
 		printUsage(stdout)
 		return 0

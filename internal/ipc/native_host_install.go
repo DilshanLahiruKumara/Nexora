@@ -195,18 +195,17 @@ func InstallNativeHost(opts InstallOptions) (NativeHostStatus, error) {
 		return NativeHostStatus{}, fmt.Errorf("save registered origins: %w", err)
 	}
 
-	wrapperPath := filepath.Join(hostDir, "nexora-native-host.cmd")
-	wrapperBody := fmt.Sprintf("@echo off\r\n\"%s\" --native %%*\r\n", exePath)
-	if err := os.WriteFile(wrapperPath, []byte(wrapperBody), 0o755); err != nil {
-		return NativeHostStatus{}, fmt.Errorf("write wrapper script: %w", err)
-	}
+	// Point manifests directly to nexora.exe (eliminating .cmd / cmd.exe spawning)
+	// and clean up any legacy nexora-native-host.cmd wrapper left by older installs.
+	legacyWrapper := filepath.Join(hostDir, "nexora-native-host.cmd")
+	_ = os.Remove(legacyWrapper)
 
 	chromiumPath, edgePath, firefoxPath := ManifestPaths(hostDir)
 
 	if err := writeManifestFile(chromiumPath, NativeHostManifest{
 		Name:           NativeHostName,
 		Description:    "Nexora Multi-NIC Download Manager Native Messaging Host",
-		Path:           wrapperPath,
+		Path:           exePath,
 		Type:           "stdio",
 		AllowedOrigins: nonNilSlice(origins.ChromiumOrigins),
 	}); err != nil {
@@ -216,7 +215,7 @@ func InstallNativeHost(opts InstallOptions) (NativeHostStatus, error) {
 	if err := writeManifestFile(edgePath, NativeHostManifest{
 		Name:           NativeHostName,
 		Description:    "Nexora Multi-NIC Download Manager Native Messaging Host",
-		Path:           wrapperPath,
+		Path:           exePath,
 		Type:           "stdio",
 		AllowedOrigins: nonNilSlice(origins.EdgeOrigins),
 	}); err != nil {
@@ -226,7 +225,7 @@ func InstallNativeHost(opts InstallOptions) (NativeHostStatus, error) {
 	if err := writeManifestFile(firefoxPath, NativeHostManifest{
 		Name:              NativeHostName,
 		Description:       "Nexora Multi-NIC Download Manager Native Messaging Host",
-		Path:              wrapperPath,
+		Path:              exePath,
 		Type:              "stdio",
 		AllowedExtensions: nonNilSlice(origins.FirefoxIDs),
 	}); err != nil {
@@ -301,8 +300,14 @@ func GetNativeHostStatus(opts InstallOptions) (NativeHostStatus, error) {
 	}
 
 	chromiumPath, edgePath, firefoxPath := ManifestPaths(hostDir)
-	wrapperPath := filepath.Join(hostDir, "nexora-native-host.cmd")
-	wrapperExists := fileExists(wrapperPath)
+	manifestExe := readManifestPath(chromiumPath, edgePath, firefoxPath)
+	if manifestExe == "" || strings.HasSuffix(strings.ToLower(manifestExe), ".cmd") {
+		legacyWrapper := filepath.Join(hostDir, "nexora-native-host.cmd")
+		if fromWrap := readExeFromWrapper(legacyWrapper); fromWrap != "" {
+			manifestExe = fromWrap
+		}
+	}
+	hostExists := fileExists(manifestExe)
 
 	origins := loadPersistedOrigins(hostDir)
 	statuses := make([]BrowserStatus, 0, len(SupportedBrowsers))
@@ -310,8 +315,17 @@ func GetNativeHostStatus(opts InstallOptions) (NativeHostStatus, error) {
 		expectedManifest := manifestForKind(b.Kind, chromiumPath, edgePath, firefoxPath)
 		regVal, err := readKey(b.RegistryHK)
 		registered := err == nil && strings.TrimSpace(regVal) != ""
-		pointsToHost := registered && strings.EqualFold(filepath.Clean(regVal), filepath.Clean(expectedManifest))
 		manifestExists := registered && fileExists(regVal)
+		targetPath := ""
+		if manifestExists {
+			targetPath = readSingleManifestPath(regVal)
+		}
+		pointsToHost := registered &&
+			strings.EqualFold(filepath.Clean(regVal), filepath.Clean(expectedManifest)) &&
+			manifestExists &&
+			targetPath != "" &&
+			!strings.HasSuffix(strings.ToLower(targetPath), ".cmd") &&
+			fileExists(targetPath)
 		statuses = append(statuses, BrowserStatus{
 			ID:             b.ID,
 			Name:           b.Name,
@@ -326,9 +340,9 @@ func GetNativeHostStatus(opts InstallOptions) (NativeHostStatus, error) {
 
 	return NativeHostStatus{
 		HostDir:           hostDir,
-		WrapperPath:       wrapperPath,
-		WrapperExists:     wrapperExists,
-		ExePath:           readExeFromWrapper(wrapperPath),
+		WrapperPath:       manifestExe,
+		WrapperExists:     hostExists,
+		ExePath:           manifestExe,
 		ChromiumManifest:  chromiumPath,
 		EdgeManifest:      edgePath,
 		FirefoxManifest:   firefoxPath,
@@ -511,6 +525,27 @@ func fileExists(path string) bool {
 	}
 	info, err := os.Stat(path)
 	return err == nil && !info.IsDir()
+}
+
+func readSingleManifestPath(path string) string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	var m NativeHostManifest
+	if json.Unmarshal(data, &m) != nil {
+		return ""
+	}
+	return strings.TrimSpace(m.Path)
+}
+
+func readManifestPath(paths ...string) string {
+	for _, p := range paths {
+		if target := readSingleManifestPath(p); target != "" {
+			return target
+		}
+	}
+	return ""
 }
 
 func readExeFromWrapper(wrapperPath string) string {

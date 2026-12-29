@@ -311,24 +311,194 @@ CREATE TABLE IF NOT EXISTS browser_pending (
 }
 
 func (s *Store) initHandoffs() error {
-	var has int
-	if err := s.db.QueryRow("SELECT count(*) FROM pragma_table_info('browser_handoffs') WHERE name='created_at'").Scan(&has); err != nil {
-		return err
-	}
-	if has == 0 {
-		if _, err := s.db.Exec("ALTER TABLE browser_handoffs ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0"); err != nil {
+	for _, col := range []struct {
+		name string
+		ddl  string
+	}{
+		{"created_at", "ALTER TABLE browser_handoffs ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0"},
+		{"state", "ALTER TABLE browser_handoffs ADD COLUMN state TEXT NOT NULL DEFAULT ''"},
+		{"job_id", "ALTER TABLE browser_handoffs ADD COLUMN job_id TEXT NOT NULL DEFAULT ''"},
+		{"pending_id", "ALTER TABLE browser_handoffs ADD COLUMN pending_id TEXT NOT NULL DEFAULT ''"},
+		{"error_code", "ALTER TABLE browser_handoffs ADD COLUMN error_code TEXT NOT NULL DEFAULT ''"},
+	} {
+		var has int
+		if err := s.db.QueryRow("SELECT count(*) FROM pragma_table_info('browser_handoffs') WHERE name=?", col.name).Scan(&has); err != nil {
 			return err
+		}
+		if has == 0 {
+			if _, err := s.db.Exec(col.ddl); err != nil {
+				return err
+			}
 		}
 	}
 	if _, err := s.db.Exec("UPDATE browser_handoffs SET created_at=unixepoch() WHERE created_at=0"); err != nil {
 		return err
 	}
+	if _, err := s.db.Exec(`UPDATE browser_handoffs SET state=CASE WHEN response LIKE '%"ok":true%' THEN 'accepted' ELSE 'rejected' END WHERE state='' AND response!=''`); err != nil {
+		return err
+	}
 	return s.pruneHandoffs()
+}
+
+// HandoffRecord describes a durably recorded browser handoff decision in SQLite.
+type HandoffRecord struct {
+	RequestID   string
+	PayloadHash string
+	State       string // "accepted" | "rejected"
+	JobID       string
+	PendingID   string
+	ErrorCode   string
+	Response    string
+	CreatedAt   int64
+}
+
+type sqlExecer interface {
+	Exec(query string, args ...any) (sql.Result, error)
 }
 
 func (s *Store) pruneHandoffs() error {
 	_, err := s.db.Exec("DELETE FROM browser_handoffs WHERE created_at < unixepoch()-86400")
 	return err
+}
+
+// GetBrowserHandoff returns the durable handoff record for requestID, if present.
+func (s *Store) GetBrowserHandoff(requestID string) (HandoffRecord, bool, error) {
+	var rec HandoffRecord
+	err := s.db.QueryRow(
+		`SELECT request_id, payload_hash, state, job_id, pending_id, error_code, response, created_at FROM browser_handoffs WHERE request_id=?`,
+		requestID,
+	).Scan(&rec.RequestID, &rec.PayloadHash, &rec.State, &rec.JobID, &rec.PendingID, &rec.ErrorCode, &rec.Response, &rec.CreatedAt)
+	if err == sql.ErrNoRows {
+		return HandoffRecord{}, false, nil
+	}
+	if err != nil {
+		return HandoffRecord{}, false, err
+	}
+	return rec, true, nil
+}
+
+func getBrowserHandoffTx(tx *sql.Tx, requestID string) (HandoffRecord, bool, error) {
+	var rec HandoffRecord
+	err := tx.QueryRow(
+		`SELECT request_id, payload_hash, state, job_id, pending_id, error_code, response, created_at FROM browser_handoffs WHERE request_id=?`,
+		requestID,
+	).Scan(&rec.RequestID, &rec.PayloadHash, &rec.State, &rec.JobID, &rec.PendingID, &rec.ErrorCode, &rec.Response, &rec.CreatedAt)
+	if err == sql.ErrNoRows {
+		return HandoffRecord{}, false, nil
+	}
+	if err != nil {
+		return HandoffRecord{}, false, err
+	}
+	return rec, true, nil
+}
+
+// CommitBrowserHandoffJob atomically persists a new download job and its accepted
+// browser_handoffs record in a single SQLite transaction.
+func (s *Store) CommitBrowserHandoffJob(rec HandoffRecord, job Job) (HandoffRecord, bool, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return HandoffRecord{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if existing, found, gErr := getBrowserHandoffTx(tx, rec.RequestID); gErr != nil {
+		return HandoffRecord{}, false, gErr
+	} else if found {
+		if existing.PayloadHash != rec.PayloadHash {
+			return existing, true, fmt.Errorf("request ID reused with different payload")
+		}
+		return existing, true, nil
+	}
+
+	if err := saveJobExec(tx, job); err != nil {
+		return HandoffRecord{}, false, err
+	}
+	rec.State = "accepted"
+	rec.JobID = job.ID
+	if rec.CreatedAt == 0 {
+		rec.CreatedAt = time.Now().Unix()
+	}
+	if _, err := tx.Exec(
+		`INSERT INTO browser_handoffs(request_id, payload_hash, state, job_id, pending_id, error_code, response, created_at) VALUES (?,?,?,?,?,?,?,?)`,
+		rec.RequestID, rec.PayloadHash, rec.State, rec.JobID, rec.PendingID, rec.ErrorCode, rec.Response, rec.CreatedAt,
+	); err != nil {
+		return HandoffRecord{}, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return HandoffRecord{}, false, err
+	}
+	return rec, false, nil
+}
+
+// CommitBrowserHandoffPending atomically persists an encrypted pending confirmation
+// and its accepted browser_handoffs record in a single SQLite transaction.
+func (s *Store) CommitBrowserHandoffPending(rec HandoffRecord, pendingID, encryptedPending string) (HandoffRecord, bool, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return HandoffRecord{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if existing, found, gErr := getBrowserHandoffTx(tx, rec.RequestID); gErr != nil {
+		return HandoffRecord{}, false, gErr
+	} else if found {
+		if existing.PayloadHash != rec.PayloadHash {
+			return existing, true, fmt.Errorf("request ID reused with different payload")
+		}
+		return existing, true, nil
+	}
+
+	if _, err := tx.Exec(`INSERT OR REPLACE INTO browser_pending(id, encrypted_data) VALUES (?,?)`, pendingID, encryptedPending); err != nil {
+		return HandoffRecord{}, false, err
+	}
+	rec.State = "accepted"
+	rec.PendingID = pendingID
+	if rec.CreatedAt == 0 {
+		rec.CreatedAt = time.Now().Unix()
+	}
+	if _, err := tx.Exec(
+		`INSERT INTO browser_handoffs(request_id, payload_hash, state, job_id, pending_id, error_code, response, created_at) VALUES (?,?,?,?,?,?,?,?)`,
+		rec.RequestID, rec.PayloadHash, rec.State, rec.JobID, rec.PendingID, rec.ErrorCode, rec.Response, rec.CreatedAt,
+	); err != nil {
+		return HandoffRecord{}, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return HandoffRecord{}, false, err
+	}
+	return rec, false, nil
+}
+
+// CommitBrowserHandoffRejected atomically records a rejected browser handoff decision.
+func (s *Store) CommitBrowserHandoffRejected(rec HandoffRecord) (HandoffRecord, bool, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return HandoffRecord{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if existing, found, gErr := getBrowserHandoffTx(tx, rec.RequestID); gErr != nil {
+		return HandoffRecord{}, false, gErr
+	} else if found {
+		if existing.PayloadHash != rec.PayloadHash {
+			return existing, true, fmt.Errorf("request ID reused with different payload")
+		}
+		return existing, true, nil
+	}
+
+	rec.State = "rejected"
+	if rec.CreatedAt == 0 {
+		rec.CreatedAt = time.Now().Unix()
+	}
+	if _, err := tx.Exec(
+		`INSERT INTO browser_handoffs(request_id, payload_hash, state, job_id, pending_id, error_code, response, created_at) VALUES (?,?,?,?,?,?,?,?)`,
+		rec.RequestID, rec.PayloadHash, rec.State, rec.JobID, rec.PendingID, rec.ErrorCode, rec.Response, rec.CreatedAt,
+	); err != nil {
+		return HandoffRecord{}, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return HandoffRecord{}, false, err
+	}
+	return rec, false, nil
 }
 
 // BeginBrowserHandoff reserves a request ID before any side effect occurs.
@@ -504,6 +674,10 @@ func (s *Store) seedBuiltinRecipes() error {
 }
 
 func (s *Store) SaveJob(j Job) error {
+	return saveJobExec(s.db, j)
+}
+
+func saveJobExec(ex sqlExecer, j Job) error {
 	now := time.Now().Unix()
 	if j.CreatedAt == 0 {
 		j.CreatedAt = now
@@ -518,7 +692,7 @@ func (s *Store) SaveJob(j Job) error {
 	ifacesJSON, _ := json.Marshal(j.Interfaces)
 	xrayJSON, _ := json.Marshal(j.BlockMap)
 
-	_, err := s.db.Exec(`
+	_, err := ex.Exec(`
 INSERT INTO jobs (
 	id, url, filename, final_path, category, recipe_id, status, priority,
 	total_size, downloaded_bytes, resumed_bytes, speed_bps, eta_seconds,

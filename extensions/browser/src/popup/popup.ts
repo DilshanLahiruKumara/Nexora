@@ -1,9 +1,16 @@
-import { DetectedMediaItem, IpcResponse, ProgressSummaryItem, StatusPayload } from '../shared/protocol';
+import {
+  DetectedMediaItem,
+  IpcResponse,
+  NativeConnectionState,
+  ProgressSummaryItem,
+  StatusPayload,
+} from '../shared/protocol';
 import { InterceptionSettings } from '../shared/interception';
-import { isValidMediaItem } from '../shared/media';
+import { prioritizeMediaItems } from '../shared/media';
 
 interface PopupStateResponse {
   settings: InterceptionSettings;
+  connectionState?: NativeConnectionState;
   daemon: IpcResponse<StatusPayload>;
   progress?: ProgressSummaryItem[];
   media: DetectedMediaItem[];
@@ -79,8 +86,17 @@ async function render(): Promise<void> {
     togglesInitialized = true;
 
     const activeJobsCount = state?.daemon?.payload?.active_jobs ?? 0;
+    const connState = state?.connectionState;
 
-    if (state?.daemon?.ok && state.daemon.payload) {
+    if (connState === 'DISABLED' || s?.enabled === false) {
+      statusPill.textContent = 'Disabled';
+      statusPill.className = 'pill pill-offline';
+      statusError.classList.add('hidden');
+    } else if (connState === 'CONNECTING' && !state?.daemon?.ok) {
+      statusPill.textContent = 'Connecting...';
+      statusPill.className = 'pill pill-ok';
+      statusError.classList.add('hidden');
+    } else if (state?.daemon?.ok && state.daemon.payload) {
       statusPill.textContent = 'Connected';
       statusPill.className = 'pill pill-ok';
       if (handoffState.lastHandoff?.state === 'uncertain') {
@@ -124,7 +140,7 @@ async function render(): Promise<void> {
       liveBar.style.width = '0%';
     }
 
-    const items = (state?.media || []).filter((m) => isValidMediaItem(m));
+    const items = prioritizeMediaItems(state?.media || []);
     const sig = items.map((i) => i.id).join('|');
     if (sig !== lastMediaSignature || mediaList.children.length === 0) {
       lastMediaSignature = sig;

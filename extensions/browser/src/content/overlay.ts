@@ -1,6 +1,6 @@
 import { DetectedMediaItem, ProgressSummaryItem } from '../shared/protocol';
 import { DEFAULT_INTERCEPTION_SETTINGS, InterceptionSettings } from '../shared/interception';
-import { isValidMediaItem } from '../shared/media';
+import { isValidMediaItem, prioritizeMediaItems } from '../shared/media';
 
 (() => {
   if (window.top !== window.self && document.querySelectorAll('video').length === 0) {
@@ -401,7 +401,7 @@ import { isValidMediaItem } from '../shared/media';
       const resp = (await chrome.runtime.sendMessage({ action: 'getTabMedia' })) as {
         media?: DetectedMediaItem[];
       };
-      const items = (resp?.media || []).filter((m) => isValidMediaItem(m));
+      const items = prioritizeMediaItems((resp?.media || []).filter((m) => isValidMediaItem(m)));
 
       if (items.length === 0 && videoAnchor.currentSrc && /^https?:\/\//i.test(videoAnchor.currentSrc)) {
         items.push({
@@ -435,6 +435,7 @@ import { isValidMediaItem } from '../shared/media';
               filename: document.title || 'media',
               source_page_url: window.location.href,
               tab_title: document.title,
+              is_page_url: true,
               detected_at: Date.now(),
             },
           });
@@ -491,6 +492,33 @@ import { isValidMediaItem } from '../shared/media';
     positionVideoBox();
   }
 
+  let scanScheduled = false;
+  let videoObserver: ResizeObserver | null = null;
+
+  function scheduleScanVideos(): void {
+    if (document.hidden || scanScheduled) return;
+    scanScheduled = true;
+    window.requestAnimationFrame(() => {
+      scanScheduled = false;
+      if (!document.hidden) {
+        scanVideos();
+      }
+    });
+  }
+
+  function observeVideoAnchor(el: HTMLVideoElement | null): void {
+    if (videoObserver) {
+      videoObserver.disconnect();
+      videoObserver = null;
+    }
+    if (el && typeof ResizeObserver !== 'undefined') {
+      videoObserver = new ResizeObserver(() => {
+        positionVideoBox();
+      });
+      videoObserver.observe(el);
+    }
+  }
+
   function scanVideos(): void {
     const videos = Array.from(document.querySelectorAll('video'));
     const best =
@@ -502,6 +530,7 @@ import { isValidMediaItem } from '../shared/media';
     if (best !== videoAnchor) {
       videoAnchor = best;
       videoMenuOpen = false;
+      observeVideoAnchor(best);
       renderVideoWidget();
     } else if (videoAnchor) {
       positionVideoBox();
@@ -651,9 +680,48 @@ import { isValidMediaItem } from '../shared/media';
     });
   });
 
+  // Intentional Alt+Click bypass: let the browser download directly without Nexora capture.
+  document.addEventListener(
+    'click',
+    (e: MouseEvent) => {
+      if (!e.altKey || e.button !== 0) return;
+      const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
+      let href = '';
+      for (const node of path) {
+        if (node instanceof HTMLAnchorElement && node.href && /^https?:\/\//i.test(node.href)) {
+          href = node.href;
+          break;
+        }
+      }
+      void chrome.runtime
+        .sendMessage({
+          action: 'registerIntentionalBypass',
+          url: href || undefined,
+          pageUrl: window.location.href,
+        })
+        .catch(() => {});
+    },
+    true
+  );
+
   refreshSettings().then(() => {
     scanVideos();
-    window.setInterval(scanVideos, 1500);
+    const mutationObserver = new MutationObserver(() => {
+      scheduleScanVideos();
+    });
+    if (document.documentElement) {
+      mutationObserver.observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+      });
+    }
+    document.addEventListener('loadedmetadata', scheduleScanVideos, true);
+    document.addEventListener('play', scheduleScanVideos, true);
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) {
+        scheduleScanVideos();
+      }
+    });
     window.addEventListener('scroll', positionVideoBox, { passive: true });
     window.addEventListener('resize', positionVideoBox, { passive: true });
     document.addEventListener('selectionchange', () => {

@@ -7,11 +7,22 @@ export type MessageType =
   | 'add_download'
   | 'add_batch_downloads'
   | 'add_torrent'
+  | 'add_media_download'
+  | 'get_handoff_status'
   | 'get_progress'
   | 'refresh_job'
   | 'open_ui'
   | 'media_detected'
   | 'get_capture_rules';
+
+export type IpcErrorCode =
+  | 'excluded'
+  | 'daemon_unavailable'
+  | 'invalid_url'
+  | 'internal_error'
+  | 'transport_disconnected';
+
+export type NativeConnectionState = 'DISABLED' | 'CONNECTING' | 'READY' | 'OFFLINE';
 
 export interface IpcMessage<T = unknown> {
   version: number;
@@ -24,6 +35,7 @@ export interface IpcResponse<T = unknown> {
   version: number;
   request_id?: string;
   ok: boolean;
+  error_code?: IpcErrorCode;
   error?: string;
   payload?: T;
 }
@@ -45,12 +57,35 @@ export interface CaptureRulesPayload {
   confirm_browser_downloads: boolean;
 }
 
+export interface GetHandoffStatusPayload {
+  request_id: string;
+}
+
+export interface HandoffStatusPayload {
+  request_id: string;
+  state: 'accepted' | 'rejected' | 'absent';
+  job_id?: string;
+  pending_id?: string;
+  error_code?: IpcErrorCode;
+  error?: string;
+}
+
 export interface AddDownloadPayload {
   url: string;
   filename?: string;
   source_page_url?: string;
   content_length?: number;
   mime_type?: string;
+  headers?: Record<string, string>;
+}
+
+export interface AddMediaDownloadPayload {
+  url: string;
+  title?: string;
+  filename?: string;
+  mime_type?: string;
+  source_page_url?: string;
+  quality?: string;
   headers?: Record<string, string>;
 }
 
@@ -86,4 +121,5 @@ export interface DetectedMediaItem extends MediaDetectedPayload {
   id: string;
   tab_id: number;
   detected_at: number;
+  is_page_url?: boolean;
 }

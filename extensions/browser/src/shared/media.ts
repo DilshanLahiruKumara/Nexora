@@ -2,9 +2,11 @@ import { DetectedMediaItem } from './protocol';
 import { extractExtension, extractFilenameFromUrl, isSupportedHttpUrl } from './interception';
 
 const MEDIA_MIME_PREFIXES = ['video/', 'audio/'];
-const MEDIA_EXACT_MIMES = new Set([
+const PLAYLIST_MIMES = new Set([
   'application/vnd.apple.mpegurl',
   'application/x-mpegurl',
+  'audio/mpegurl',
+  'audio/x-mpegurl',
   'application/dash+xml',
 ]);
 const NON_MEDIA_MIME_PREFIXES = ['text/', 'image/', 'font/'];
@@ -20,6 +22,7 @@ const MEDIA_EXTENSIONS = new Set([
   '.mp4', '.m4v', '.mkv', '.webm', '.mov', '.ts', '.m3u8', '.mpd',
   '.mp3', '.aac', '.m4a', '.ogg', '.opus', '.flac', '.wav',
 ]);
+const SEGMENT_SPAM_RE = /(?:^|[-_/])(seg|segment|chunk|frag|part)[-_]?\d{1,6}(?:[-_.?]|$)/i;
 
 export function isBlockedNonMediaMime(contentType: string): boolean {
   const ct = contentType.split(';')[0].trim().toLowerCase();
@@ -30,11 +33,24 @@ export function isBlockedNonMediaMime(contentType: string): boolean {
   );
 }
 
+export function isStreamingPlaylistItem(item: {
+  url: string;
+  mime_type?: string;
+  is_page_url?: boolean;
+}): boolean {
+  if (!item) return false;
+  if (item.is_page_url) return true;
+  const ct = (item.mime_type || '').split(';')[0].trim().toLowerCase();
+  if (PLAYLIST_MIMES.has(ct)) return true;
+  const ext = extractExtension(item.url || '');
+  return ext === '.m3u8' || ext === '.mpd';
+}
+
 export function isValidMediaItem(item: { mime_type?: string; url: string }): boolean {
   if (!item || !isSupportedHttpUrl(item.url)) return false;
   const ct = (item.mime_type || '').split(';')[0].trim().toLowerCase();
   if (isBlockedNonMediaMime(ct)) return false;
-  if (ct && (MEDIA_MIME_PREFIXES.some((p) => ct.startsWith(p)) || MEDIA_EXACT_MIMES.has(ct))) {
+  if (ct && (MEDIA_MIME_PREFIXES.some((p) => ct.startsWith(p)) || PLAYLIST_MIMES.has(ct))) {
     return true;
   }
   const ext = extractExtension(item.url);
@@ -42,6 +58,38 @@ export function isValidMediaItem(item: { mime_type?: string; url: string }): boo
     return true;
   }
   return false;
+}
+
+export function parseContentRangeTotal(contentRange: string): number {
+  const m = /bytes\s+\d+-\d+\/(\d+)/i.exec(contentRange.trim());
+  if (!m) return 0;
+  const total = Number.parseInt(m[1], 10);
+  return Number.isFinite(total) && total > 0 ? total : 0;
+}
+
+/**
+ * Prioritizes HLS/DASH manifests over raw segments and hides noisy `.ts` chunks
+ * whenever a playlist manifest is already detected on the same tab.
+ */
+export function prioritizeMediaItems(items: DetectedMediaItem[]): DetectedMediaItem[] {
+  const valid = items.filter((m) => isValidMediaItem(m));
+  const hasPlaylist = valid.some((m) => isStreamingPlaylistItem(m));
+  const filtered = hasPlaylist
+    ? valid.filter((m) => {
+        if (isStreamingPlaylistItem(m)) return true;
+        const ext = extractExtension(m.url);
+        const ct = (m.mime_type || '').split(';')[0].trim().toLowerCase();
+        if (ext === '.ts' || ct === 'video/mp2t') return false;
+        return true;
+      })
+    : valid;
+
+  return filtered.sort((a, b) => {
+    const aPl = isStreamingPlaylistItem(a) ? 1 : 0;
+    const bPl = isStreamingPlaylistItem(b) ? 1 : 0;
+    if (aPl !== bPl) return bPl - aPl;
+    return b.detected_at - a.detected_at;
+  });
 }
 
 export function parseMediaCandidate(
@@ -55,6 +103,7 @@ export function parseMediaCandidate(
 
   let contentType = '';
   let contentLength = 0;
+  let rangeTotal = 0;
 
   for (const h of details.responseHeaders || []) {
     const name = h.name.toLowerCase();
@@ -65,7 +114,13 @@ export function parseMediaCandidate(
       if (Number.isFinite(parsed) && parsed > 0) {
         contentLength = parsed;
       }
+    } else if (name === 'content-range' && h.value) {
+      rangeTotal = parseContentRangeTotal(h.value);
     }
+  }
+
+  if (rangeTotal > 0) {
+    contentLength = rangeTotal;
   }
 
   // Strictly reject HTML pages, scripts, CSS, JSON, fonts, and images even if URL ends in .mp4/.ts
@@ -74,9 +129,14 @@ export function parseMediaCandidate(
   }
 
   const ext = extractExtension(details.url);
+  // Ignore fragmented DASH/CMAF chunk files (.m4s) outright.
+  if (ext === '.m4s') {
+    return null;
+  }
+
   const mimeMatch =
     MEDIA_MIME_PREFIXES.some((p) => contentType.startsWith(p)) ||
-    MEDIA_EXACT_MIMES.has(contentType);
+    PLAYLIST_MIMES.has(contentType);
   const genericBinary =
     !contentType ||
     contentType === 'application/octet-stream' ||
@@ -87,10 +147,18 @@ export function parseMediaCandidate(
     return null;
   }
 
-  // Filter out tiny media tracking pixels or 2-second HLS chunk probes unless playlist/container
-  const isPlaylist = ext === '.m3u8' || ext === '.mpd' || MEDIA_EXACT_MIMES.has(contentType);
-  if (!isPlaylist && contentLength > 0 && contentLength < 64 * 1024) {
-    return null;
+  const isPlaylist = ext === '.m3u8' || ext === '.mpd' || PLAYLIST_MIMES.has(contentType);
+  if (!isPlaylist) {
+    // Filter out tiny media tracking pixels or chunk probes.
+    if (contentLength > 0 && contentLength < 64 * 1024) {
+      return null;
+    }
+    // Suppress small/numbered MPEG-TS segment spam.
+    if (ext === '.ts' || contentType === 'video/mp2t') {
+      if ((contentLength > 0 && contentLength < 2 * 1024 * 1024) || SEGMENT_SPAM_RE.test(details.url)) {
+        return null;
+      }
+    }
   }
 
   const filename = extractFilenameFromUrl(details.url) || `media${ext || '.mp4'}`;

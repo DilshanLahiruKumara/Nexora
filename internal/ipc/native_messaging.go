@@ -96,11 +96,17 @@ func RunNativeHost(ctx context.Context, stdin io.Reader, stdout io.Writer, opts 
 }
 
 func relayWithAutoStart(ctx context.Context, msg Message, opts NativeHostOptions) (Response, error) {
-	resp, err := SendPipeRequest(ctx, opts.PipeName, msg, 600*time.Millisecond)
+	resp, err := sendPipeRequest(ctx, opts.PipeName, msg, opts.DialTimeout, false)
 	if err == nil {
 		return resp, nil
 	}
 	if opts.StartDaemon == nil {
+		return Response{}, err
+	}
+
+	// Only auto-launch the daemon when dialing failed (pipe absent/unavailable).
+	// Do not re-launch or blindly replay on a read timeout after sending a mutating request.
+	if ctx.Err() != nil || !errors.Is(err, ErrDaemonUnavailable) {
 		return Response{}, err
 	}
 

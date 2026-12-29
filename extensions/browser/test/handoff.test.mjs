@@ -4,24 +4,194 @@ import vm from 'node:vm';
 import { build } from 'esbuild';
 
 async function bundle(file) {
-  const result = await build({ entryPoints: [file], bundle: true, write: false, format: 'cjs', platform: 'browser', target: 'es2022' });
+  const result = await build({
+    entryPoints: [file],
+    bundle: true,
+    write: false,
+    format: 'cjs',
+    platform: 'browser',
+    target: 'es2022',
+  });
   return result.outputFiles[0].text;
 }
 
-test('uncertain response retains request ID for an idempotent retry without saving credentials', async () => {
+function makeMockPort(handler) {
+  const msgListeners = [];
+  const disconnectListeners = [];
+  let disconnected = false;
+  const port = {
+    onMessage: { addListener: (fn) => msgListeners.push(fn) },
+    onDisconnect: { addListener: (fn) => disconnectListeners.push(fn) },
+    postMessage: (msg) => {
+      if (disconnected) throw new Error('port disconnected');
+      queueMicrotask(() => {
+        const reply = handler(msg, port);
+        if (reply === undefined) return;
+        for (const fn of msgListeners) fn(reply);
+      });
+    },
+    disconnect: () => {
+      if (disconnected) return;
+      disconnected = true;
+      for (const fn of disconnectListeners) fn();
+    },
+    triggerDisconnect: () => {
+      disconnected = true;
+      for (const fn of disconnectListeners) fn();
+    },
+    emitMessage: (reply) => {
+      for (const fn of msgListeners) fn(reply);
+    },
+  };
+  return port;
+}
+
+async function autoHandoffModule() {
+  const module = { exports: {} };
+  vm.runInNewContext(await bundle('src/shared/auto_handoff.ts'), {
+    module,
+    exports: module.exports,
+    Date,
+    Error,
+    AbortController,
+    setTimeout,
+    clearTimeout,
+  });
+  return module.exports;
+}
+
+function makeOps(response) {
+  const calls = [];
+  const ops = {
+    requestId: 'req-1',
+    persist: async (state) => { calls.push(`persist:${state}`); },
+    scheduleRecovery: async () => { calls.push('schedule'); },
+    pause: async () => { calls.push('pause'); },
+    resume: async () => { calls.push('resume'); },
+    cancel: async () => { calls.push('cancel'); },
+    erase: async () => { calls.push('erase'); },
+    clear: async () => { calls.push('clear'); },
+    report: async (message) => { calls.push(`report:${message}`); },
+    send: async () => { calls.push('send'); return response; },
+    checkStatus: async () => {
+      calls.push('checkStatus');
+      return { version: 1, ok: false, error_code: 'daemon_unavailable' };
+    },
+    timeoutMs: 20,
+  };
+  return { calls, ops };
+}
+
+test('persistent connectNative port reuses one connection, transitions states, and prunes terminal handoffs', async () => {
+  const records = {};
+  const sessionRecords = {};
+  let connectCount = 0;
+  let activePort;
+  const chrome = {
+    storage: {
+      local: {
+        get: async (key) => (key === null ? { ...records } : { [key]: records[key] }),
+        set: async (values) => Object.assign(records, values),
+        remove: async (keys) => {
+          for (const k of Array.isArray(keys) ? keys : [keys]) delete records[k];
+        },
+      },
+      session: {
+        set: async (values) => Object.assign(sessionRecords, values),
+      },
+    },
+    runtime: {
+      lastError: undefined,
+      connectNative: () => {
+        connectCount++;
+        activePort = makeMockPort((msg) => ({
+          version: 1,
+          request_id: msg.request_id,
+          ok: true,
+          payload: msg.type === 'add_download' ? { job_id: 'job-1' } : { status: 'ok' },
+        }));
+        return activePort;
+      },
+    },
+  };
+  const module = { exports: {} };
+  let seq = 0;
+  vm.runInNewContext(await bundle('src/shared/native.ts'), {
+    module,
+    exports: module.exports,
+    chrome,
+    crypto: { randomUUID: () => `u-${++seq}` },
+    Date,
+    Error,
+    setTimeout,
+    clearTimeout,
+  });
+
+  const ok = await module.exports.ensureNativeReady(500);
+  assert.equal(ok, true);
+  assert.equal(connectCount, 1);
+  assert.equal(module.exports.getNativeConnectionState(), 'READY');
+
+  // Reuses same persistent port for status and add_download.
+  const st = await module.exports.sendStatus();
+  assert.equal(st.ok, true);
+  assert.equal(connectCount, 1);
+
+  const add = await module.exports.sendAddDownload(
+    { url: 'https://example.test/file.zip', headers: { Cookie: 'super-secret' } },
+    'stable-id'
+  );
+  assert.equal(add.ok, true);
+  assert.equal(connectCount, 1);
+  assert.equal(JSON.stringify(records).includes('super-secret'), false);
+
+  // Seed 40 stale terminal handoff records and verify pruning caps at <= 32.
+  for (let i = 0; i < 40; i++) {
+    records[`handoff:old-${i}`] = { request_id: `old-${i}`, state: 'accepted', updated_at: Date.now() - 20 * 60_000 };
+  }
+  await module.exports.pruneTerminalHandoffRecords();
+  const remaining = Object.keys(records).filter((k) => k.startsWith('handoff:old-'));
+  assert.equal(remaining.length, 0);
+
+  // Disabling disconnects cleanly and sets DISABLED state.
+  module.exports.setNativeEnabled(false);
+  assert.equal(module.exports.getNativeConnectionState(), 'DISABLED');
+  assert.equal(await module.exports.ensureNativeReady(100), false);
+});
+
+test('uncertain response retains request ID without saving credentials (stateless fallback)', async () => {
   const records = {};
   const sent = [];
   let attempt = 0;
   const chrome = {
-    storage: { local: { set: async (values) => Object.assign(records, values) } },
-    runtime: { sendNativeMessage: async (_host, msg) => {
-      sent.push(msg);
-      if (++attempt === 1) throw new Error('response lost');
-      return { version: 1, request_id: msg.request_id, ok: true, payload: { job_id: 'job-1' } };
-    } },
+    storage: {
+      local: {
+        get: async (key) => (key === null ? { ...records } : { [key]: records[key] }),
+        set: async (values) => Object.assign(records, values),
+        remove: async (keys) => {
+          for (const k of Array.isArray(keys) ? keys : [keys]) delete records[k];
+        },
+      },
+    },
+    runtime: {
+      sendNativeMessage: async (_host, msg) => {
+        sent.push(msg);
+        if (++attempt === 1) throw new Error('response lost');
+        return { version: 1, request_id: msg.request_id, ok: true, payload: { job_id: 'job-1' } };
+      },
+    },
   };
   const module = { exports: {} };
-  vm.runInNewContext(await bundle('src/shared/native.ts'), { module, exports: module.exports, chrome, crypto: { randomUUID: () => 'fixed' }, Date, Error });
+  vm.runInNewContext(await bundle('src/shared/native.ts'), {
+    module,
+    exports: module.exports,
+    chrome,
+    crypto: { randomUUID: () => 'fixed' },
+    Date,
+    Error,
+    setTimeout,
+    clearTimeout,
+  });
   const payload = { url: 'https://example.test/file', headers: { Cookie: 'secret' } };
   const first = await module.exports.sendAddDownload(payload, 'stable-id');
   assert.equal(first.ok, false);
@@ -35,204 +205,509 @@ test('uncertain response retains request ID for an idempotent retry without savi
 
 test('storage failure prevents native handoff', async () => {
   let sent = false;
-  const chrome = { storage: { local: { set: async () => { throw new Error('storage unavailable'); } } }, runtime: { sendNativeMessage: async () => { sent = true; } } };
+  const chrome = {
+    storage: { local: { set: async () => { throw new Error('storage unavailable'); } } },
+    runtime: { sendNativeMessage: async () => { sent = true; } },
+  };
   const module = { exports: {} };
-  vm.runInNewContext(await bundle('src/shared/native.ts'), { module, exports: module.exports, chrome, crypto: { randomUUID: () => 'fixed' }, Date, Error });
+  vm.runInNewContext(await bundle('src/shared/native.ts'), {
+    module,
+    exports: module.exports,
+    chrome,
+    crypto: { randomUUID: () => 'fixed' },
+    Date,
+    Error,
+    setTimeout,
+    clearTimeout,
+  });
   await assert.rejects(module.exports.sendAddDownload({ url: 'https://example.test/' }));
   assert.equal(sent, false);
 });
 
-test('worker fails open before settings hydration or when method is unknown', async () => {
-  const event = () => ({ addListener() {} });
-  let onCreated;
-  let pauseCalls = 0;
-  const chrome = {
-    storage: { local: { get: async () => ({}) }, onChanged: event() },
-    runtime: { onInstalled: event(), onStartup: event(), onMessage: event() },
-    tabs: { onRemoved: event(), onUpdated: event() },
-    webRequest: { onBeforeRequest: event(), onHeadersReceived: event() },
-    contextMenus: { onClicked: event() },
-    alarms: { onAlarm: event() },
-    downloads: { onCreated: { addListener(fn) { onCreated = fn; } }, pause() { pauseCalls++; } },
-  };
+test('method tracking rejects only explicit non-safe methods and preserves across redirects', async () => {
   const module = { exports: {} };
-  vm.runInNewContext(await bundle('src/background/service_worker.ts'), { module, exports: module.exports, chrome, crypto: { randomUUID: () => 'fixed' }, Date, URL, setTimeout, clearTimeout, AbortController, navigator: {} });
-  onCreated({ id: 1, url: 'https://example.test/file.zip', fileSize: 1234, filename: 'file.zip' });
-  await Promise.resolve();
-  onCreated({ id: 2, url: 'https://example.test/other.zip', fileSize: 1234, filename: 'other.zip' });
-  assert.equal(pauseCalls, 0);
-});
-
-test('method tracking rejects unknown, expired, ambiguous and POST-redirected downloads', async () => {
-  const module = { exports: {} };
-  vm.runInNewContext(await bundle('src/shared/request_methods.ts'), { module, exports: module.exports, Date });
+  vm.runInNewContext(await bundle('src/shared/request_methods.ts'), {
+    module,
+    exports: module.exports,
+    Date,
+  });
   const methods = new module.exports.RecentRequestMethods(100);
-  assert.equal(methods.isUnambiguousGet('https://x/a', 'https://x/a', 1), false);
+  // Unknown / cold-start / expired entries MUST allow capture.
+  assert.equal(methods.isAllowedDownloadMethod('https://x/cold', 'https://x/cold', 1), true);
+  // Multiple GETs on same URL are allowed.
   methods.record('https://x/a', 'GET', 'r1', 10);
-  methods.record('https://x/b', 'GET', 'r1', 11);
-  assert.equal(methods.isUnambiguousGet('https://x/a', 'https://x/b', 12), true);
-  methods.record('https://x/a', 'POST', 'r1', 13);
-  assert.equal(methods.isUnambiguousGet('https://x/a', 'https://x/b', 14), false);
-  methods.record('https://x/c', 'GET', 'r2', 15);
-  methods.record('https://x/c', 'GET', 'r3', 16);
-  assert.equal(methods.isUnambiguousGet('https://x/c', 'https://x/c', 17), false);
-  assert.equal(methods.isUnambiguousGet('https://x/b', 'https://x/b', 200), false);
+  methods.record('https://x/a', 'GET', 'r2', 11);
+  assert.equal(methods.isAllowedDownloadMethod('https://x/a', 'https://x/a', 12), true);
+  // POST -> 302 -> GET redirect is rejected.
+  methods.record('https://x/submit', 'POST', 'r3', 15);
+  methods.recordRedirect('https://x/submit', 'https://x/dl/file.zip', 'r3', 16);
+  assert.equal(methods.isAllowedDownloadMethod('https://x/submit', 'https://x/dl/file.zip', 17), false);
+  assert.equal(methods.isAllowedDownloadMethod('https://x/dl/file.zip', 'https://x/dl/file.zip', 17), false);
+  // Once expired (slow 4G or stale entry), does not permanently block.
+  assert.equal(methods.isAllowedDownloadMethod('https://x/dl/file.zip', 'https://x/dl/file.zip', 500), true);
 });
 
-async function autoHandoffModule() {
-  const module = { exports: {} };
-  vm.runInNewContext(await bundle('src/shared/auto_handoff.ts'), { module, exports: module.exports, Date, Error, AbortController, setTimeout, clearTimeout });
-  return module.exports;
-}
-
-function makeOps(response) {
-  const calls = [];
-  const ops = {
-    persist: async (state) => { calls.push(`persist:${state}`); },
-    scheduleRecovery: async () => { calls.push('schedule'); },
-    pause: async () => { calls.push('pause'); },
-    resume: async () => { calls.push('resume'); },
-    cancel: async () => { calls.push('cancel'); },
-    erase: async () => { calls.push('erase'); },
-    clear: async () => { calls.push('clear'); },
-    report: async (message) => { calls.push(`report:${message}`); },
-    send: async () => { calls.push('send'); return response; },
-    timeoutMs: 10,
-  };
-  return { calls, ops };
-}
-
-test('automatic handoff pauses before sending and cancels only on acceptance', async () => {
+test('automatic handoff pauses, sends, cancels, and erases on acceptance', async () => {
   const { runPausedHandoff } = await autoHandoffModule();
   const { calls, ops } = makeOps({ ok: true, version: 1 });
-  await runPausedHandoff({ url: 'https://example.test/' }, ops);
-  assert.deepEqual(calls, ['persist:pausing', 'schedule', 'pause', 'persist:paused', 'send', 'persist:accepted', 'cancel', 'erase', 'clear']);
+  const outcome = await runPausedHandoff({ url: 'https://example.test/' }, ops);
+  assert.equal(outcome, 'accepted');
+  assert.deepEqual(calls, [
+    'persist:pausing',
+    'schedule',
+    'pause',
+    'persist:paused',
+    'persist:sending',
+    'send',
+    'persist:accepted',
+    'cancel',
+    'erase',
+    'clear',
+  ]);
 });
 
-test('rejected and timed out handoffs resume rather than cancel', async () => {
+test('lost ACK reconciled as accepted cancels and erases WITHOUT resuming', async () => {
   const { runPausedHandoff } = await autoHandoffModule();
-  for (const timeout of [false, true]) {
-    const { calls, ops } = makeOps({ ok: false, version: 1, error: 'offline' });
-    if (timeout) ops.send = () => new Promise(() => {});
-    await runPausedHandoff({ url: 'https://example.test/' }, ops);
-    assert.equal(calls.includes('resume'), true);
-    assert.equal(calls.includes('cancel'), false);
-    assert.equal(calls.some((call) => call.startsWith('report:')), true);
-  }
+  const { calls, ops } = makeOps({ ok: false, version: 1, error_code: 'transport_disconnected' });
+  ops.checkStatus = async () => {
+    calls.push('checkStatus:accepted');
+    return { version: 1, ok: true, payload: { request_id: 'req-1', state: 'accepted', job_id: 'j1' } };
+  };
+  const outcome = await runPausedHandoff({ url: 'https://example.test/' }, ops);
+  assert.equal(outcome, 'accepted');
+  assert.equal(calls.includes('cancel'), true);
+  assert.equal(calls.includes('erase'), true);
+  assert.equal(calls.includes('resume'), false);
 });
 
-test('pause failure does not send; resume failure remains recoverable and visible', async () => {
+test('timeout with unreachable status check stays paused and NEVER resumes', async () => {
   const { runPausedHandoff } = await autoHandoffModule();
-  const first = makeOps({ ok: true, version: 1 });
-  first.ops.pause = async () => { throw new Error('not pausable'); };
-  await runPausedHandoff({ url: 'https://example.test/' }, first.ops);
-  assert.equal(first.calls.includes('send'), false);
-  assert.equal(first.calls.includes('cancel'), false);
-  const second = makeOps({ ok: false, version: 1, error: 'offline' });
-  second.ops.resume = async () => { throw new Error('cannot resume'); };
-  await runPausedHandoff({ url: 'https://example.test/' }, second.ops);
-  assert.equal(second.calls.includes('clear'), false);
-  assert.equal(second.calls.some((call) => call.includes('could not be resumed')), true);
+  const { calls, ops } = makeOps({ ok: false, version: 1 });
+  ops.send = () => new Promise(() => {});
+  const outcome = await runPausedHandoff({ url: 'https://example.test/' }, ops);
+  assert.equal(outcome, 'uncertain');
+  assert.equal(calls.includes('resume'), false);
+  assert.equal(calls.includes('cancel'), false);
+  assert.equal(calls.includes('clear'), false);
+  assert.equal(calls.includes('persist:uncertain'), true);
 });
 
-test('accepted GET follows pause, durable send, cancel, erase; POST and excluded sites fail open', async () => {
+test('explicit excluded or pre-send daemon_unavailable or reconciled absent resumes browser', async () => {
+  const { runPausedHandoff } = await autoHandoffModule();
+
+  const excluded = makeOps({ ok: false, version: 1, error_code: 'excluded', error: 'excluded' });
+  assert.equal(await runPausedHandoff({ url: 'https://example.test/' }, excluded.ops), 'resumed');
+  assert.equal(excluded.calls.includes('resume'), true);
+  assert.equal(excluded.calls.includes('cancel'), false);
+
+  const notSent = makeOps({ ok: false, version: 1, error_code: 'daemon_unavailable', not_sent: true });
+  assert.equal(await runPausedHandoff({ url: 'https://example.test/' }, notSent.ops), 'resumed');
+  assert.equal(notSent.calls.includes('resume'), true);
+
+  const absent = makeOps({ ok: false, version: 1, error_code: 'transport_disconnected' });
+  absent.ops.checkStatus = async () => ({
+    version: 1,
+    ok: true,
+    payload: { request_id: 'req-1', state: 'absent' },
+  });
+  assert.equal(await runPausedHandoff({ url: 'https://example.test/' }, absent.ops), 'resumed');
+  assert.equal(absent.calls.includes('resume'), true);
+});
+
+test('browser cancel failure after acceptance retries cancel and NEVER resumes', async () => {
+  const { runPausedHandoff } = await autoHandoffModule();
+  const { calls, ops } = makeOps({ ok: true, version: 1 });
+  let cancelAttempts = 0;
+  ops.cancel = async () => {
+    cancelAttempts++;
+    calls.push(`cancel:${cancelAttempts}`);
+    throw new Error('cancel failed');
+  };
+  const outcome = await runPausedHandoff({ url: 'https://example.test/' }, ops);
+  assert.equal(outcome, 'accepted');
+  assert.equal(cancelAttempts, 3);
+  assert.equal(calls.includes('resume'), false);
+  assert.equal(calls.includes('erase'), false);
+  assert.equal(calls.some((call) => call.includes('could not be canceled')), true);
+});
+
+test('cold-start MV3 race pauses immediately before hydrating settings and suppresses Save-As', async () => {
   const callbacks = {};
   const event = (name) => ({ addListener(fn) { callbacks[name] = fn; } });
-  const records = { interceptionSettings: { enabled: true, excludedSites: ['blocked.test'] } };
+  const records = { interceptionSettings: { enabled: true, excludedSites: [] } };
   const calls = [];
+  let releaseStorage;
+  const storageGate = new Promise((resolve) => { releaseStorage = resolve; });
+
   const chrome = {
     storage: {
       local: {
-        get: async (key) => key === null ? { ...records } : { [key]: records[key] },
+        get: async (key) => {
+          if (key === 'interceptionSettings') await storageGate;
+          return key === null ? { ...records } : { [key]: records[key] };
+        },
         set: async (values) => Object.assign(records, values),
-        remove: async (key) => { delete records[key]; },
+        remove: async (keys) => {
+          for (const k of Array.isArray(keys) ? keys : [keys]) delete records[k];
+        },
       },
       onChanged: event('storage'),
     },
     runtime: {
-      onInstalled: event('installed'), onStartup: event('startup'), onMessage: event('message'),
-      sendNativeMessage: async (_host, msg) => { calls.push(msg.type); return { version: 1, request_id: msg.request_id, ok: true, payload: msg.type === 'add_download' ? { job_id: 'job-1' } : {} }; },
+      onInstalled: event('installed'),
+      onStartup: event('startup'),
+      onMessage: event('message'),
+      connectNative: () =>
+        makeMockPort((msg) => {
+          calls.push(`native:${msg.type}`);
+          return {
+            version: 1,
+            request_id: msg.request_id,
+            ok: true,
+            payload: msg.type === 'add_download' ? { job_id: 'job-cold' } : { status: 'ok' },
+          };
+        }),
     },
     tabs: { onRemoved: event('removed'), onUpdated: event('updated') },
-    webRequest: { onBeforeRequest: event('before'), onHeadersReceived: event('headers') },
+    webRequest: {
+      onBeforeRequest: event('before'),
+      onBeforeRedirect: event('redirect'),
+      onHeadersReceived: event('headers'),
+    },
     contextMenus: { onClicked: event('clicked') },
     alarms: { onAlarm: event('alarm'), create: async () => { calls.push('alarm'); }, clear: async () => true },
     downloads: {
       onCreated: event('created'),
-      pause: async () => { calls.push('pause'); },
-      cancel: async () => { calls.push('cancel'); },
-      erase: async () => { calls.push('erase'); },
-      resume: async () => { calls.push('resume'); },
+      onDeterminingFilename: event('determine'),
+      pause: async (id) => { calls.push(`pause:${id}`); },
+      cancel: async (id) => { calls.push(`cancel:${id}`); },
+      erase: async ({ id }) => { calls.push(`erase:${id}`); },
+      resume: async (id) => { calls.push(`resume:${id}`); },
+      search: async () => [],
     },
     action: { setBadgeText: async () => {} },
     cookies: { getAll: async () => [] },
   };
+
   const module = { exports: {} };
   let serial = 0;
-  vm.runInNewContext(await bundle('src/background/service_worker.ts'), { module, exports: module.exports, chrome, crypto: { randomUUID: () => `id-${++serial}` }, Date, URL, setTimeout, clearTimeout, AbortController, navigator: {} });
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  callbacks.before({ url: 'https://example.test/a.zip', method: 'POST', requestId: 'post' });
-  callbacks.created({ id: 1, url: 'https://example.test/a.zip', fileSize: 100, filename: 'a.zip' });
-  callbacks.before({ url: 'https://blocked.test/a.zip', method: 'GET', requestId: 'blocked' });
-  callbacks.created({ id: 2, url: 'https://blocked.test/a.zip', fileSize: 100, filename: 'a.zip' });
-  callbacks.before({ url: 'https://example.test/update.crx', method: 'GET', requestId: 'extension' });
-  callbacks.created({ id: 4, url: 'https://example.test/update.crx', fileSize: 100, filename: 'update.crx' });
-  callbacks.created({ id: 5, url: 'blob:https://example.test/a', fileSize: 100, filename: 'blob.zip' });
-  callbacks.storage({ interceptionSettings: { newValue: { enabled: false } } }, 'local');
-  callbacks.before({ url: 'https://example.test/off.zip', method: 'GET', requestId: 'off' });
-  callbacks.created({ id: 6, url: 'https://example.test/off.zip', fileSize: 100, filename: 'off.zip' });
-  callbacks.storage({ interceptionSettings: { newValue: { enabled: true, excludedSites: ['blocked.test'] } } }, 'local');
-  callbacks.before({ url: 'https://example.test/b.zip', method: 'GET', requestId: 'get' });
-  callbacks.created({ id: 3, url: 'https://example.test/b.zip', fileSize: 100, filename: 'b.zip' });
-  await new Promise((resolve) => setTimeout(resolve, 20));
-  assert.deepEqual(calls, ['ping', 'alarm', 'pause', 'add_download', 'cancel', 'erase']);
+  vm.runInNewContext(await bundle('src/background/service_worker.ts'), {
+    module,
+    exports: module.exports,
+    chrome,
+    crypto: { randomUUID: () => `id-${++serial}` },
+    Date,
+    URL,
+    setTimeout,
+    clearTimeout,
+    AbortController,
+    navigator: {},
+  });
+
+  // Trigger download BEFORE storage hydration finishes (cold-start SW).
+  callbacks.created({ id: 77, url: 'https://example.test/archive.zip', fileSize: 500, filename: 'archive.zip' });
+  let suggested = false;
+  const held = callbacks.determine({ id: 77 }, () => { suggested = true; });
+  assert.equal(held, true);
+  assert.equal(calls.includes('pause:77'), true);
+
+  // Now finish storage hydration and verify full durable capture completes without resuming.
+  releaseStorage();
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal(suggested, true);
+  assert.equal(calls.includes('native:add_download'), true);
+  assert.equal(calls.includes('cancel:77'), true);
+  assert.equal(calls.includes('erase:77'), true);
+  assert.equal(calls.includes('resume:77'), false);
 });
 
-test('timeout aborts a late handoff before it is sent', async () => {
-  const records = {};
-  let sent = false;
-  const chrome = { storage: { local: { set: async (values) => Object.assign(records, values) } }, runtime: { sendNativeMessage: async () => { sent = true; } } };
+test('Alt+Click intentional bypass skips capture and POST redirects are ignored', async () => {
+  const callbacks = {};
+  const event = (name) => ({ addListener(fn) { callbacks[name] = fn; } });
+  const records = { interceptionSettings: { enabled: true, excludedSites: [] } };
+  const calls = [];
+
+  const chrome = {
+    storage: {
+      local: {
+        get: async (key) => (key === null ? { ...records } : { [key]: records[key] }),
+        set: async (values) => Object.assign(records, values),
+        remove: async (keys) => {
+          for (const k of Array.isArray(keys) ? keys : [keys]) delete records[k];
+        },
+      },
+      onChanged: event('storage'),
+    },
+    runtime: {
+      onInstalled: event('installed'),
+      onStartup: event('startup'),
+      onMessage: event('message'),
+      connectNative: () =>
+        makeMockPort((msg) => {
+          calls.push(`native:${msg.type}`);
+          return {
+            version: 1,
+            request_id: msg.request_id,
+            ok: true,
+            payload: msg.type === 'add_download' ? { job_id: 'job-ok' } : { status: 'ok' },
+          };
+        }),
+    },
+    tabs: { onRemoved: event('removed'), onUpdated: event('updated') },
+    webRequest: {
+      onBeforeRequest: event('before'),
+      onBeforeRedirect: event('redirect'),
+      onHeadersReceived: event('headers'),
+    },
+    contextMenus: { onClicked: event('clicked') },
+    alarms: { onAlarm: event('alarm'), create: async () => {}, clear: async () => true },
+    downloads: {
+      onCreated: event('created'),
+      onDeterminingFilename: event('determine'),
+      pause: async (id) => { calls.push(`pause:${id}`); },
+      cancel: async (id) => { calls.push(`cancel:${id}`); },
+      erase: async () => {},
+      resume: async (id) => { calls.push(`resume:${id}`); },
+    },
+    action: { setBadgeText: async () => {} },
+    cookies: { getAll: async () => [] },
+  };
+
   const module = { exports: {} };
-  vm.runInNewContext(await bundle('src/shared/native.ts'), { module, exports: module.exports, chrome, crypto: { randomUUID: () => 'fixed' }, Date, Error });
-  const controller = new AbortController();
-  controller.abort();
-  const result = await module.exports.sendAddDownload({ url: 'https://example.test/' }, 'id', controller.signal);
-  assert.equal(result.ok, false);
-  assert.equal(sent, false);
+  let serial = 0;
+  vm.runInNewContext(await bundle('src/background/service_worker.ts'), {
+    module,
+    exports: module.exports,
+    chrome,
+    crypto: { randomUUID: () => `id-${++serial}` },
+    Date,
+    URL,
+    setTimeout,
+    clearTimeout,
+    AbortController,
+    navigator: {},
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  calls.length = 0;
+
+  // Register Alt+Click intentional bypass.
+  await new Promise((resolve) => {
+    callbacks.message(
+      { action: 'registerIntentionalBypass', url: 'https://example.test/skip.zip', pageUrl: 'https://example.test/' },
+      {},
+      resolve
+    );
+  });
+  callbacks.created({ id: 10, url: 'https://example.test/skip.zip', fileSize: 100, filename: 'skip.zip' });
+  // POST -> redirect -> GET must also be ignored.
+  callbacks.before({ url: 'https://example.test/post', method: 'POST', requestId: 'p1' });
+  callbacks.redirect({ url: 'https://example.test/post', redirectUrl: 'https://cdn.example.test/out.zip', requestId: 'p1' });
+  callbacks.created({ id: 11, url: 'https://cdn.example.test/out.zip', fileSize: 100, filename: 'out.zip' });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.deepEqual(calls, []);
 });
 
-test('failed cancellation resumes the original and warns about a possible duplicate', async () => {
-  const { runPausedHandoff } = await autoHandoffModule();
-  const { calls, ops } = makeOps({ ok: true, version: 1 });
-  ops.cancel = async () => { calls.push('cancel'); throw new Error('cancel failed'); };
-  await runPausedHandoff({ url: 'https://example.test/' }, ops);
-  assert.equal(calls.includes('resume'), true);
-  assert.equal(calls.includes('erase'), false);
-  assert.equal(calls.some((call) => call.includes('may have succeeded')), true);
-});
-
-test('worker restart resumes a previously paused original', async () => {
+test('worker restart reconciles sending handoffs via get_handoff_status', async () => {
   const event = () => ({ addListener() {} });
-  const records = { 'auto-handoff:55': { id: 55, state: 'paused' } };
+  const records = {
+    'auto-handoff:55': { id: 55, request_id: 'req-accepted', state: 'sending' },
+    'auto-handoff:56': { id: 56, request_id: 'req-absent', state: 'uncertain' },
+    'auto-handoff:57': { id: 57, state: 'paused' },
+  };
   const calls = [];
   const chrome = {
-    storage: { local: {
-      get: async (key) => key === null ? { ...records } : { [key]: records[key] },
-      set: async (values) => Object.assign(records, values),
-      remove: async (key) => { delete records[key]; },
-    }, onChanged: event() },
-    runtime: { onInstalled: event(), onStartup: event(), onMessage: event() },
+    storage: {
+      local: {
+        get: async (key) => (key === null ? { ...records } : { [key]: records[key] }),
+        set: async (values) => Object.assign(records, values),
+        remove: async (keys) => {
+          for (const k of Array.isArray(keys) ? keys : [keys]) delete records[k];
+        },
+      },
+      onChanged: event(),
+    },
+    runtime: {
+      onInstalled: event(),
+      onStartup: event(),
+      onMessage: event(),
+      connectNative: () =>
+        makeMockPort((msg) => {
+          if (msg.type === 'get_handoff_status') {
+            calls.push(`status:${msg.payload.request_id}`);
+            if (msg.payload.request_id === 'req-accepted') {
+              return { version: 1, request_id: msg.request_id, ok: true, payload: { request_id: 'req-accepted', state: 'accepted', job_id: 'j55' } };
+            }
+            return { version: 1, request_id: msg.request_id, ok: true, payload: { request_id: 'req-absent', state: 'absent' } };
+          }
+          return { version: 1, request_id: msg.request_id, ok: true, payload: { status: 'ok' } };
+        }),
+    },
     tabs: { onRemoved: event(), onUpdated: event() },
-    webRequest: { onBeforeRequest: event(), onHeadersReceived: event() },
+    webRequest: { onBeforeRequest: event(), onBeforeRedirect: event(), onHeadersReceived: event() },
     contextMenus: { onClicked: event() },
-    alarms: { onAlarm: event(), clear: async () => true },
-    downloads: { onCreated: event(), resume: async (id) => { calls.push(id); } },
+    alarms: { onAlarm: event(), clear: async () => true, create: async () => {} },
+    downloads: {
+      onCreated: event(),
+      cancel: async (id) => { calls.push(`cancel:${id}`); },
+      erase: async ({ id }) => { calls.push(`erase:${id}`); },
+      resume: async (id) => { calls.push(`resume:${id}`); },
+      search: async () => [],
+    },
     action: { setBadgeText: async () => {} },
   };
   const module = { exports: {} };
-  vm.runInNewContext(await bundle('src/background/service_worker.ts'), { module, exports: module.exports, chrome, crypto: { randomUUID: () => 'fixed' }, Date, URL, setTimeout, clearTimeout, AbortController, navigator: {} });
+  vm.runInNewContext(await bundle('src/background/service_worker.ts'), {
+    module,
+    exports: module.exports,
+    chrome,
+    crypto: { randomUUID: () => 'fixed' },
+    Date,
+    URL,
+    setTimeout,
+    clearTimeout,
+    AbortController,
+    navigator: {},
+  });
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(calls.includes('status:req-accepted'), true);
+  assert.equal(calls.includes('cancel:55'), true);
+  assert.equal(calls.includes('erase:55'), true);
+  assert.equal(calls.includes('resume:55'), false);
+
+  assert.equal(calls.includes('status:req-absent'), true);
+  assert.equal(calls.includes('resume:56'), true);
+
+  assert.equal(calls.includes('resume:57'), true);
+});
+
+test('media routing sends HLS/DASH playlists to add_media_download and filters segment spam', async () => {
+  const callbacks = {};
+  const event = (name) => ({ addListener(fn) { callbacks[name] = fn; } });
+  const sentTypes = [];
+  const chrome = {
+    storage: {
+      local: {
+        get: async () => ({ interceptionSettings: { enabled: true } }),
+        set: async () => {},
+        remove: async () => {},
+      },
+      onChanged: event('storage'),
+    },
+    runtime: {
+      onInstalled: event('installed'),
+      onStartup: event('startup'),
+      onMessage: event('message'),
+      connectNative: () =>
+        makeMockPort((msg) => {
+          sentTypes.push(msg.type);
+          return { version: 1, request_id: msg.request_id, ok: true, payload: { job_id: 'mj1', status: 'ok' } };
+        }),
+    },
+    tabs: { onRemoved: event('removed'), onUpdated: event('updated') },
+    webRequest: {
+      onBeforeRequest: event('before'),
+      onBeforeRedirect: event('redirect'),
+      onHeadersReceived: event('headers'),
+    },
+    contextMenus: { onClicked: event('clicked') },
+    alarms: { onAlarm: event('alarm'), create: async () => {}, clear: async () => true },
+    downloads: { onCreated: event('created'), onDeterminingFilename: event('determine') },
+    action: { setBadgeText: async () => {} },
+    cookies: { getAll: async () => [] },
+  };
+  const swModule = { exports: {} };
+  vm.runInNewContext(await bundle('src/background/service_worker.ts'), {
+    module: swModule,
+    exports: swModule.exports,
+    chrome,
+    crypto: { randomUUID: () => 'm1' },
+    Date,
+    URL,
+    setTimeout,
+    clearTimeout,
+    AbortController,
+    navigator: {},
+  });
   await new Promise((resolve) => setTimeout(resolve, 20));
-  assert.deepEqual(calls, [55]);
-  assert.equal(records['auto-handoff:55'], undefined);
-  assert.equal(records.lastHandoff.state, 'uncertain');
+  sentTypes.length = 0;
+
+  await new Promise((resolve) => {
+    callbacks.message(
+      {
+        action: 'downloadMediaItem',
+        item: {
+          id: '1:hls',
+          tab_id: 1,
+          url: 'https://cdn.example.test/stream/master.m3u8',
+          mime_type: 'application/vnd.apple.mpegurl',
+          filename: 'master.m3u8',
+          detected_at: Date.now(),
+        },
+      },
+      { tab: { id: 1 } },
+      resolve
+    );
+  });
+  assert.deepEqual(sentTypes, ['media_detected', 'add_media_download']);
+
+  sentTypes.length = 0;
+  await new Promise((resolve) => {
+    callbacks.message(
+      {
+        action: 'downloadMediaItem',
+        item: {
+          id: '1:mp4',
+          tab_id: 1,
+          url: 'https://cdn.example.test/clip.mp4',
+          mime_type: 'video/mp4',
+          filename: 'clip.mp4',
+          detected_at: Date.now(),
+        },
+      },
+      { tab: { id: 1 } },
+      resolve
+    );
+  });
+  assert.deepEqual(sentTypes, ['media_detected', 'add_download']);
+
+  // Verify media.ts Content-Range parsing, segment suppression, and synced default excluded sites.
+  const mediaMod = { exports: {} };
+  vm.runInNewContext(await bundle('src/shared/media.ts'), {
+    module: mediaMod,
+    exports: mediaMod.exports,
+    Date,
+    URL,
+  });
+  const ranged = mediaMod.exports.parseMediaCandidate({
+    tabId: 1,
+    url: 'https://cdn.example.test/movie.mp4',
+    responseHeaders: [
+      { name: 'Content-Type', value: 'video/mp4' },
+      { name: 'Content-Range', value: 'bytes 0-1023/10485760' },
+    ],
+  });
+  assert.equal(ranged.content_length, 10485760);
+  const seg = mediaMod.exports.parseMediaCandidate({
+    tabId: 1,
+    url: 'https://cdn.example.test/seg-001.ts',
+    responseHeaders: [{ name: 'Content-Type', value: 'video/mp2t' }],
+  });
+  assert.equal(seg, null);
+
+  const prioritized = mediaMod.exports.prioritizeMediaItems([
+    { id: 'ts', tab_id: 1, url: 'https://cdn.example.test/full.ts', mime_type: 'video/mp2t', detected_at: 2 },
+    { id: 'pl', tab_id: 1, url: 'https://cdn.example.test/index.m3u8', mime_type: 'application/vnd.apple.mpegurl', detected_at: 1 },
+  ]);
+  assert.equal(prioritized.length, 1);
+  assert.equal(prioritized[0].id, 'pl');
+
+  const interceptMod = { exports: {} };
+  vm.runInNewContext(await bundle('src/shared/interception.ts'), {
+    module: interceptMod,
+    exports: interceptMod.exports,
+    URL,
+  });
+  assert.equal(interceptMod.exports.DEFAULT_EXCLUDED_SITES.length, 11);
+  assert.equal(interceptMod.exports.DEFAULT_EXCLUDED_SITES.includes('*.delivery.mp.microsoft.com'), true);
+  assert.equal(interceptMod.exports.DEFAULT_EXCLUDED_SITES.includes('addons.mozilla.org'), true);
 });

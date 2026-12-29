@@ -34,6 +34,14 @@ func TestInstallNativeHostAllSevenBrowsersAndPreservesOrigins(t *testing.T) {
 		return nil
 	}
 
+	if err := os.MkdirAll(hostDir, 0o755); err != nil {
+		t.Fatalf("mkdir hostDir: %v", err)
+	}
+	legacyWrapper := filepath.Join(hostDir, "nexora-native-host.cmd")
+	if err := os.WriteFile(legacyWrapper, []byte("legacy"), 0o755); err != nil {
+		t.Fatalf("write legacy wrapper: %v", err)
+	}
+
 	status, err := InstallNativeHost(InstallOptions{
 		HostDir:     hostDir,
 		ExePath:     exePath,
@@ -60,12 +68,21 @@ func TestInstallNativeHostAllSevenBrowsersAndPreservesOrigins(t *testing.T) {
 		t.Fatalf("expected 7 HKCU keys written, got %d", len(reg))
 	}
 
-	wrapperBytes, err := os.ReadFile(status.WrapperPath)
-	if err != nil {
-		t.Fatalf("read wrapper: %v", err)
+	if _, statErr := os.Stat(legacyWrapper); !os.IsNotExist(statErr) {
+		t.Fatalf("expected legacy .cmd wrapper to be removed, statErr=%v", statErr)
 	}
-	if !strings.Contains(string(wrapperBytes), "--native %*") {
-		t.Fatalf("unexpected wrapper content: %s", string(wrapperBytes))
+	for _, mp := range []string{status.ChromiumManifest, status.EdgeManifest, status.FirefoxManifest} {
+		raw, rErr := os.ReadFile(mp)
+		if rErr != nil {
+			t.Fatalf("read manifest %s: %v", mp, rErr)
+		}
+		var doc NativeHostManifest
+		if uErr := json.Unmarshal(raw, &doc); uErr != nil {
+			t.Fatalf("unmarshal manifest %s: %v", mp, uErr)
+		}
+		if !strings.EqualFold(filepath.Clean(doc.Path), filepath.Clean(exePath)) {
+			t.Fatalf("manifest %s path = %q, want direct exe %q", mp, doc.Path, exePath)
+		}
 	}
 
 	// Verify --auto upgrade run preserves all prior unpacked/custom IDs.

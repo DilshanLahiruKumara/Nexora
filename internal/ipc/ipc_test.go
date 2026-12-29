@@ -111,3 +111,32 @@ func TestWindowsNamedPipeACLAndNativeHostRelay(t *testing.T) {
 		t.Fatalf("direct SendPipeRequest failed: resp=%+v err=%v", directResp, err)
 	}
 }
+
+func TestSendPipeRequestOverallTimeout(t *testing.T) {
+	pipeName := fmt.Sprintf(`\\.\pipe\nexora-timeout-%d`, time.Now().UnixNano())
+	srv, err := StartPipeServer(pipeName, func(ctx context.Context, msg Message) Response {
+		select {
+		case <-time.After(2 * time.Second):
+		case <-ctx.Done():
+		}
+		return Response{Version: ProtocolVersion, RequestID: msg.RequestID, OK: true}
+	})
+	if err != nil {
+		t.Fatalf("StartPipeServer: %v", err)
+	}
+	defer srv.Close()
+
+	start := time.Now()
+	_, reqErr := SendPipeRequest(context.Background(), pipeName, Message{
+		Version:   ProtocolVersion,
+		RequestID: "req-slow",
+		Type:      MsgPing,
+	}, 180*time.Millisecond)
+	elapsed := time.Since(start)
+	if reqErr == nil {
+		t.Fatalf("expected timeout error from stalled pipe server")
+	}
+	if elapsed > 1200*time.Millisecond {
+		t.Fatalf("SendPipeRequest ignored overall timeout; took %s", elapsed)
+	}
+}

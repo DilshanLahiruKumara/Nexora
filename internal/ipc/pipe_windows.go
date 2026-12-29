@@ -407,6 +407,10 @@ func (c *pipeConn) Close() error {
 
 // DialPipe connects to an ACL-secured Windows Named Pipe until timeout or ctx cancel.
 func DialPipe(ctx context.Context, pipeName string, timeout time.Duration) (io.ReadWriteCloser, error) {
+	return dialPipe(ctx, pipeName, timeout, true)
+}
+
+func dialPipe(ctx context.Context, pipeName string, timeout time.Duration, waitForCreate bool) (io.ReadWriteCloser, error) {
 	if pipeName == "" {
 		pipeName = DefaultPipeName()
 	}
@@ -439,45 +443,82 @@ func DialPipe(ctx context.Context, pipeName string, timeout time.Duration) (io.R
 			return conn, nil
 		}
 
+		if !waitForCreate && errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
+			return nil, fmt.Errorf("%w: dial named pipe %q: %v", ErrDaemonUnavailable, pipeName, err)
+		}
+
 		if time.Now().After(deadline) || ctx.Err() != nil {
-			return nil, fmt.Errorf("dial named pipe %q: %w", pipeName, err)
+			return nil, fmt.Errorf("%w: dial named pipe %q: %v", ErrDaemonUnavailable, pipeName, err)
 		}
 
 		if !errors.Is(err, windows.ERROR_PIPE_BUSY) && !errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
-			return nil, fmt.Errorf("dial named pipe %q: %w", pipeName, err)
+			return nil, fmt.Errorf("%w: dial named pipe %q: %v", ErrDaemonUnavailable, pipeName, err)
 		}
 
 		timer := time.NewTimer(75 * time.Millisecond)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return nil, ctx.Err()
+			return nil, fmt.Errorf("%w: %v", ErrDaemonUnavailable, ctx.Err())
 		case <-timer.C:
 		}
 	}
 }
 
 // SendPipeRequest opens a Named Pipe connection, sends one framed Message, and
-// reads one framed Response.
+// reads one framed Response within an overall deadline covering dial, write, and read.
 func SendPipeRequest(ctx context.Context, pipeName string, msg Message, timeout time.Duration) (Response, error) {
+	return sendPipeRequest(ctx, pipeName, msg, timeout, true)
+}
+
+func sendPipeRequest(ctx context.Context, pipeName string, msg Message, timeout time.Duration, waitForCreate bool) (Response, error) {
 	if msg.Version == 0 {
 		msg.Version = ProtocolVersion
 	}
-	conn, err := DialPipe(ctx, pipeName, timeout)
+	if timeout <= 0 {
+		timeout = 3 * time.Second
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	conn, err := dialPipe(reqCtx, pipeName, timeout, waitForCreate)
 	if err != nil {
 		return Response{}, err
 	}
-	defer conn.Close()
+
+	doneCh := make(chan struct{})
+	go func() {
+		select {
+		case <-reqCtx.Done():
+			if pc, ok := conn.(*pipeConn); ok {
+				pc.Cancel()
+			} else {
+				_ = conn.Close()
+			}
+		case <-doneCh:
+		}
+	}()
+	defer func() {
+		close(doneCh)
+		_ = conn.Close()
+	}()
 
 	raw, err := json.Marshal(msg)
 	if err != nil {
 		return Response{}, err
 	}
 	if err := WriteFramed(conn, raw); err != nil {
+		if reqCtx.Err() != nil {
+			return Response{}, fmt.Errorf("pipe request %q timed out: %w", msg.Type, reqCtx.Err())
+		}
 		return Response{}, err
 	}
 	respBytes, err := ReadFramed(conn)
 	if err != nil {
+		if reqCtx.Err() != nil {
+			return Response{}, fmt.Errorf("pipe request %q timed out: %w", msg.Type, reqCtx.Err())
+		}
 		return Response{}, err
 	}
 	var resp Response
