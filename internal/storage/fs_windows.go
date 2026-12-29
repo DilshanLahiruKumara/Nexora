@@ -3,10 +3,13 @@
 package storage
 
 import (
+	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/windows"
 )
@@ -93,18 +96,98 @@ func CheckDiskSpaceAndFS(dir string, expectedSize int64) error {
 // AtomicFinalize atomically moves tempPath to finalPath after all file handles
 // are closed, without replacing an existing destination.
 func AtomicFinalize(tempPath, finalPath string) error {
+	_, err := publish(tempPath, finalPath)
+	return err
+}
+
+// Pin the staged file through rename so timestamps and ownership refer to
+// the file we published, even if another process subsequently replaces it.
+func publish(tempPath, finalPath string) (string, error) {
 	srcPtr, err := windows.UTF16PtrFromString(NormalizeLongPath(tempPath))
 	if err != nil {
-		return err
+		return "", err
 	}
 	dstPtr, err := windows.UTF16PtrFromString(NormalizeLongPath(finalPath))
 	if err != nil {
-		return err
+		return "", err
 	}
-
+	h, err := windows.CreateFile(srcPtr, windows.FILE_READ_ATTRIBUTES|windows.FILE_WRITE_ATTRIBUTES, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return "", err
+	}
+	defer windows.CloseHandle(h)
+	if _, err = handleIdentity(h); err != nil {
+		return "", err
+	}
 	const flags = windows.MOVEFILE_WRITE_THROUGH
 	if err := windows.MoveFileEx(srcPtr, dstPtr, flags); err != nil {
-		return fmt.Errorf("MoveFileEx(%q -> %q): %w", tempPath, finalPath, err)
+		return "", fmt.Errorf("MoveFileEx(%q -> %q): %w", tempPath, finalPath, err)
 	}
-	return nil
+	stamp := windows.NsecToFiletime(time.Now().UnixNano())
+	if err := windows.SetFileTime(h, &stamp, &stamp, &stamp); err != nil {
+		log.Printf("set completion times for %q: %v", finalPath, err)
+	}
+	// Publication is irreversible. Never retry a successful rename.
+	id, err := handleIdentity(h)
+	if err != nil {
+		log.Printf("record identity of %q: %v", finalPath, err)
+	}
+	return id, nil
+}
+
+func handleIdentity(h windows.Handle) (string, error) {
+	var st windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &st); err != nil {
+		return "", err
+	}
+	if st.FileAttributes&(windows.FILE_ATTRIBUTE_DIRECTORY|windows.FILE_ATTRIBUTE_REPARSE_POINT) != 0 || st.FileIndexHigh == 0 && st.FileIndexLow == 0 {
+		return "", errors.New("expected a regular file with stable identity")
+	}
+	return fmt.Sprintf("%x:%x:%x:%x", st.VolumeSerialNumber, st.FileIndexHigh, st.FileIndexLow, st.CreationTime.Nanoseconds()), nil
+}
+
+func FileIdentity(f *os.File) (string, error) { return handleIdentity(windows.Handle(f.Fd())) }
+
+// RemoveOwned validates and deletes by the same handle, never by a second path lookup.
+func RemoveOwned(path, id string) error {
+	p, err := windows.UTF16PtrFromString(NormalizeLongPath(path))
+	if err != nil {
+		return err
+	}
+	h, err := windows.CreateFile(p, windows.DELETE|windows.FILE_READ_ATTRIBUTES, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(h)
+	actual, err := handleIdentity(h)
+	if err != nil {
+		return err
+	}
+	if id == "" || actual != id {
+		return fmt.Errorf("refusing to delete %q: missing or changed file identity", path)
+	}
+	disposition := byte(1)
+	return windows.SetFileInformationByHandle(h, windows.FileDispositionInfo, &disposition, 1)
+}
+
+func FinalizeUnique(tempPath, finalPath string) (string, string, error) {
+	ext := filepath.Ext(finalPath)
+	stem := strings.TrimSuffix(finalPath, ext)
+	for n := 0; n < 10000; n++ {
+		dst := finalPath
+		if n > 0 {
+			dst = fmt.Sprintf("%s (%d)%s", stem, n, ext)
+		}
+		id, err := publish(tempPath, dst)
+		if err == nil {
+			return dst, id, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return "", "", err
+		}
+	}
+	return "", "", fmt.Errorf("too many destination collisions: %s", finalPath)
 }

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 
+	"github.com/nexora-dl/nexora/internal/security"
 	"github.com/nexora-dl/nexora/internal/storage"
 )
 
@@ -85,7 +86,7 @@ func VerifyRefreshedURL(
 			req.Header.Set("User-Agent", "Nexora/0.2")
 		}
 
-		resp, err := client.Do(req)
+		resp, err := security.ScopedClient(client, newURL).Do(req)
 		if err != nil {
 			return nil, fmt.Errorf("verify sample range: %w", err)
 		}
@@ -94,7 +95,8 @@ func VerifyRefreshedURL(
 		if readErr != nil {
 			return nil, fmt.Errorf("read sample range: %w", readErr)
 		}
-		if resp.StatusCode != http.StatusPartialContent || int64(len(body)) != sampleLen {
+		start, end, total, rangeErr := ParseContentRange(resp.Header.Get("Content-Range"))
+		if resp.StatusCode != http.StatusPartialContent || int64(len(body)) != sampleLen || rangeErr != nil || start != sampleOffset || end != sampleOffset+sampleLen-1 || total != pre.TotalSize {
 			return nil, fmt.Errorf("%w: unexpected sample range response HTTP %d (len=%d)", ErrRefreshIdentityMismatch, resp.StatusCode, len(body))
 		}
 

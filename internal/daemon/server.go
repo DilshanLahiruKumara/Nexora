@@ -58,16 +58,17 @@ type Server struct {
 
 	upgrader websocket.Upgrader
 
-	wsMu      sync.Mutex
-	wsClients map[*websocket.Conn]struct{}
+	browserTickets sync.Map
+	wsMu           sync.Mutex
+	wsClients      map[*websocket.Conn]chan []byte
 
 	transferViewsMu sync.Mutex
 	transferViews   map[string]time.Time
 
 	popupStateMu         sync.Mutex
 	handoffMu            sync.Mutex
-	sessionInitiatedJobs map[string]struct{}
-	completePopupShown   map[string]struct{}
+	sessionInitiatedJobs map[string]time.Time
+	completePopupShown   map[string]time.Time
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -109,10 +110,10 @@ func NewServer(cfg Config) (*Server, error) {
 		port:                 actualPort,
 		listener:             ln,
 		ui:                   webUIHandler(),
-		wsClients:            make(map[*websocket.Conn]struct{}),
+		wsClients:            make(map[*websocket.Conn]chan []byte),
 		transferViews:        make(map[string]time.Time),
-		sessionInitiatedJobs: make(map[string]struct{}),
-		completePopupShown:   make(map[string]struct{}),
+		sessionInitiatedJobs: make(map[string]time.Time),
+		completePopupShown:   make(map[string]time.Time),
 		ctx:                  ctx,
 		cancel:               cancel,
 		upgrader: websocket.Upgrader{
@@ -138,6 +139,8 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 
 	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/v1/browser-ticket", s.issueBrowserTicket)
+	mux.HandleFunc("GET /browser-launch", s.redeemBrowserTicket)
 	mux.HandleFunc("/api/v1/health", s.handleHealth)
 	mux.HandleFunc("/api/v1/shutdown", s.handleShutdown)
 	mux.HandleFunc("/api/v1/interfaces", s.handleInterfaces)
@@ -215,6 +218,35 @@ func (s *Server) BaseURL() string {
 	return fmt.Sprintf("http://127.0.0.1:%d", s.port)
 }
 
+// Browser fallback has no WebView2 init script. Exchange a single-use ticket
+// on loopback instead of exposing the daemon bearer token in process listings.
+func (s *Server) issueBrowserTicket(w http.ResponseWriter, r *http.Request) {
+	ticket, err := GenerateSessionToken()
+	if err != nil {
+		http.Error(w, "browser launch unavailable", 500)
+		return
+	}
+	s.browserTickets.Store(ticket, time.Now().Add(30*time.Second))
+	time.AfterFunc(30*time.Second, func() { s.browserTickets.Delete(ticket) })
+	json.NewEncoder(w).Encode(ticket)
+}
+
+func (s *Server) redeemBrowserTicket(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	expiry, ok := s.browserTickets.LoadAndDelete(q.Get("ticket"))
+	if !ok || time.Now().After(expiry.(time.Time)) {
+		http.Error(w, "Launch expired. Open Nexora again.", http.StatusGone)
+		return
+	}
+	q.Del("ticket")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; frame-ancestors 'none'")
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	token, _ := json.Marshal(s.token)
+	fmt.Fprintf(w, `<!doctype html><script>sessionStorage.setItem("nexora_session_token",%s);location.replace("/?%s")</script>`, token, q.Encode())
+}
+
 // UIURL returns the authenticated launch URL for Edge WebView2 / browser.
 func (s *Server) UIURL() string {
 	return fmt.Sprintf("%s/?token=%s", s.BaseURL(), s.token)
@@ -239,7 +271,7 @@ func (s *Server) launchPopup(mode, targetID string) {
 	if exe, err := os.Executable(); err == nil && strings.HasSuffix(strings.ToLower(exe), ".test.exe") {
 		return
 	}
-	go func() { _ = LaunchPopupWindow(mode, targetID, u) }()
+	go func() { _ = LaunchPopupWindow(mode, targetID, s.cfg.DataDir) }()
 }
 
 func (s *Server) recordTransferHeartbeat(jobID string) {
@@ -254,7 +286,7 @@ func (s *Server) markJobSessionInitiated(jobID string) {
 	}
 	s.popupStateMu.Lock()
 	if s.sessionInitiatedJobs != nil {
-		s.sessionInitiatedJobs[jobID] = struct{}{}
+		s.sessionInitiatedJobs[jobID] = time.Now()
 	}
 	if s.completePopupShown != nil {
 		delete(s.completePopupShown, jobID)
@@ -279,12 +311,12 @@ func (s *Server) markCompletePopupShownOnce(jobID string) bool {
 	s.popupStateMu.Lock()
 	defer s.popupStateMu.Unlock()
 	if s.completePopupShown == nil {
-		s.completePopupShown = make(map[string]struct{})
+		s.completePopupShown = make(map[string]time.Time)
 	}
 	if _, already := s.completePopupShown[jobID]; already {
 		return false
 	}
-	s.completePopupShown[jobID] = struct{}{}
+	s.completePopupShown[jobID] = time.Now()
 	return true
 }
 
@@ -1401,7 +1433,7 @@ func (s *Server) handlePipeMessageUncached(ctx context.Context, msg ipc.Message)
 		if s.cfg.OnOpenUI != nil {
 			go s.cfg.OnOpenUI()
 		} else {
-			go func() { _ = LaunchAppWindow(s.UIURL()) }()
+			go func() { _ = LaunchAppWindow(s.cfg.DataDir) }()
 		}
 		return ipc.Response{
 			Version:   ipc.ProtocolVersion,
@@ -1479,34 +1511,83 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	out := make(chan []byte, 1)
+	done := make(chan struct{})
 	s.wsMu.Lock()
-	s.wsClients[conn] = struct{}{}
+	s.wsClients[conn] = out
 	s.wsMu.Unlock()
-
-	// Send immediate initial telemetry frame.
-	if payload, err := s.buildTelemetryFrame(r.Context()); err == nil {
-		_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-		_ = conn.WriteMessage(websocket.TextMessage, payload)
-	}
-
-	// Read loop detects client disconnect.
+	defer func() {
+		s.wsMu.Lock()
+		delete(s.wsClients, conn)
+		s.wsMu.Unlock()
+		close(done)
+		conn.Close()
+	}()
 	go func() {
-		defer func() {
-			s.wsMu.Lock()
-			delete(s.wsClients, conn)
-			s.wsMu.Unlock()
-			_ = conn.Close()
-		}()
+		defer conn.Close()
+		write := func(payload []byte) error {
+			if err := conn.SetWriteDeadline(time.Now().Add(2 * time.Second)); err != nil {
+				return err
+			}
+			return conn.WriteMessage(websocket.TextMessage, payload)
+		}
+		if initial, err := s.buildTelemetryFrame(r.Context()); err == nil && write(initial) != nil {
+			return
+		}
 		for {
-			if _, _, rErr := conn.ReadMessage(); rErr != nil {
+			select {
+			case <-s.ctx.Done():
 				return
+			case <-done:
+				return
+			case payload := <-out:
+				if write(payload) != nil {
+					return
+				}
 			}
 		}
 	}()
+	for {
+		if _, _, err := conn.ReadMessage(); err != nil {
+			return
+		}
+	}
+}
+
+func (s *Server) broadcast(payload []byte) {
+	s.wsMu.Lock()
+	defer s.wsMu.Unlock()
+	for _, out := range s.wsClients {
+		select {
+		case <-out:
+		default:
+		}
+		out <- payload // one producer under wsMu, one free slot
+	}
+}
+
+func (s *Server) prunePopupState(now time.Time) {
+	cutoff := now.Add(-24 * time.Hour)
+	prune := func(entries map[string]time.Time) {
+		for id, at := range entries {
+			if at.Before(cutoff) {
+				delete(entries, id)
+			}
+		}
+	}
+	s.popupStateMu.Lock()
+	prune(s.sessionInitiatedJobs)
+	prune(s.completePopupShown)
+	s.popupStateMu.Unlock()
+	s.transferViewsMu.Lock()
+	prune(s.transferViews)
+	s.transferViewsMu.Unlock()
 }
 
 func (s *Server) broadcastLoop() {
 	defer s.wg.Done()
+	prune := time.NewTicker(time.Hour)
+	defer prune.Stop()
 	ticker := time.NewTicker(350 * time.Millisecond)
 	defer ticker.Stop()
 
@@ -1514,6 +1595,8 @@ func (s *Server) broadcastLoop() {
 		select {
 		case <-s.ctx.Done():
 			return
+		case now := <-prune.C:
+			s.prunePopupState(now)
 		case <-ticker.C:
 			s.wsMu.Lock()
 			count := len(s.wsClients)
@@ -1527,15 +1610,7 @@ func (s *Server) broadcastLoop() {
 				continue
 			}
 
-			s.wsMu.Lock()
-			for conn := range s.wsClients {
-				_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-				if err := conn.WriteMessage(websocket.TextMessage, payload); err != nil {
-					_ = conn.Close()
-					delete(s.wsClients, conn)
-				}
-			}
-			s.wsMu.Unlock()
+			s.broadcast(payload)
 		}
 	}
 }

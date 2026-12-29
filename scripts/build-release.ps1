@@ -155,14 +155,18 @@ try {
         throw "Compliance gate failed: forbidden substring found in extension/privacy files."
     }
 
+    $extensionVersion = (Get-Content -Raw -LiteralPath (Join-Path $extRoot "manifests\chrome.json") | ConvertFrom-Json).version
+    if ($extensionVersion -notmatch '^\d+(\.\d+){1,3}$') { throw "Invalid extension version" }
     foreach ($browser in @("chrome", "edge", "firefox")) {
         $srcDir = Join-Path $extRoot "dist\$browser"
-        $zipOut = Join-Path $releaseDir "nexora-extension-$browser-v$Version.zip"
+        $builtVersion = (Get-Content -Raw -LiteralPath (Join-Path $srcDir "manifest.json") | ConvertFrom-Json).version
+        if ($builtVersion -ne $extensionVersion) { throw "Mismatched $browser extension version" }
+        $zipOut = Join-Path $releaseDir "nexora-extension-$browser-v$extensionVersion.zip"
         Write-Host "==> Package extension zip: $zipOut" -ForegroundColor Cyan
         New-ExtensionZip -Root $srcDir -Includes @("background.js", "content.js", "popup.js", "popup.html", "popup.css", "manifest.json", "icons") -Destination $zipOut
     }
 
-    $sourceZip = Join-Path $releaseDir "nexora-extension-source-v$Version.zip"
+    $sourceZip = Join-Path $releaseDir "nexora-extension-source-v$extensionVersion.zip"
     Write-Host "==> Package extension source zip: $sourceZip" -ForegroundColor Cyan
     New-ExtensionZip -Root $extRoot -Includes @("package.json", "package-lock.json", "tsconfig.json", "build.mjs", "src", "manifests", "icons") -Destination $sourceZip
 

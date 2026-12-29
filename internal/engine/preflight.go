@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/nexora-dl/nexora/internal/security"
 	"github.com/nexora-dl/nexora/internal/storage"
 )
 
@@ -60,7 +61,7 @@ func PreflightWithHeaders(ctx context.Context, client *http.Client, rawURL strin
 		req.Header.Set("User-Agent", "Nexora/0.2")
 	}
 
-	resp, err := client.Do(req)
+	resp, err := security.ScopedClient(client, rawURL).Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("preflight GET range=0-0: %w", err)
 	}
@@ -130,7 +131,7 @@ func preflightHEAD(ctx context.Context, client *http.Client, rawURL string, head
 		req.Header.Set("User-Agent", "Nexora/0.2")
 	}
 
-	resp, err := client.Do(req)
+	resp, err := security.ScopedClient(client, rawURL).Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("preflight HEAD: %w", err)
 	}
@@ -190,7 +191,7 @@ func ResolveInterfaceURLWithHeaders(ctx context.Context, client *http.Client, or
 		req.Header.Set("User-Agent", "Nexora/0.2")
 	}
 
-	resp, err := client.Do(req)
+	resp, err := security.ScopedClient(client, originalURL).Do(req)
 	if err != nil {
 		return "", err
 	}

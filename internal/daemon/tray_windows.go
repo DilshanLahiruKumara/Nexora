@@ -17,11 +17,11 @@ const (
 	wmQueryEndSession = 0x0011
 	wmEndSession      = 0x0016
 	wmDestroy         = 0x0002
-	wmCommand     = 0x0111
-	wmAppTray     = 0x8000 + 1
-	wmLButtonDbl  = 0x0203
-	wmRButtonUp   = 0x0205
-	wmContextMenu = 0x007B
+	wmCommand         = 0x0111
+	wmAppTray         = 0x8000 + 1
+	wmLButtonDbl      = 0x0203
+	wmRButtonUp       = 0x0205
+	wmContextMenu     = 0x007B
 
 	nimAdd    = 0x00000000
 	nimDelete = 0x00000002
@@ -47,24 +47,24 @@ var (
 	user32DLL  = windows.NewLazySystemDLL("user32.dll")
 	shell32DLL = windows.NewLazySystemDLL("shell32.dll")
 
-	procRegisterClassExW  = user32DLL.NewProc("RegisterClassExW")
-	procCreateWindowExW   = user32DLL.NewProc("CreateWindowExW")
-	procDestroyWindow     = user32DLL.NewProc("DestroyWindow")
-	procDefWindowProcW    = user32DLL.NewProc("DefWindowProcW")
-	procGetMessageW       = user32DLL.NewProc("GetMessageW")
-	procTranslateMessage  = user32DLL.NewProc("TranslateMessage")
-	procDispatchMessageW  = user32DLL.NewProc("DispatchMessageW")
-	procPostQuitMessage   = user32DLL.NewProc("PostQuitMessage")
-	procPostMessageW      = user32DLL.NewProc("PostMessageW")
-	procLoadIconW         = user32DLL.NewProc("LoadIconW")
-	procLoadImageW        = user32DLL.NewProc("LoadImageW")
-	procCreatePopupMenu   = user32DLL.NewProc("CreatePopupMenu")
-	procAppendMenuW       = user32DLL.NewProc("AppendMenuW")
-	procTrackPopupMenu    = user32DLL.NewProc("TrackPopupMenu")
-	procDestroyMenu       = user32DLL.NewProc("DestroyMenu")
-	procGetCursorPos      = user32DLL.NewProc("GetCursorPos")
-	procSetForegroundWin  = user32DLL.NewProc("SetForegroundWindow")
-	procShellNotifyIconW  = shell32DLL.NewProc("Shell_NotifyIconW")
+	procRegisterClassExW = user32DLL.NewProc("RegisterClassExW")
+	procCreateWindowExW  = user32DLL.NewProc("CreateWindowExW")
+	procDestroyWindow    = user32DLL.NewProc("DestroyWindow")
+	procDefWindowProcW   = user32DLL.NewProc("DefWindowProcW")
+	procGetMessageW      = user32DLL.NewProc("GetMessageW")
+	procTranslateMessage = user32DLL.NewProc("TranslateMessage")
+	procDispatchMessageW = user32DLL.NewProc("DispatchMessageW")
+	procPostQuitMessage  = user32DLL.NewProc("PostQuitMessage")
+	procPostMessageW     = user32DLL.NewProc("PostMessageW")
+	procLoadIconW        = user32DLL.NewProc("LoadIconW")
+	procLoadImageW       = user32DLL.NewProc("LoadImageW")
+	procCreatePopupMenu  = user32DLL.NewProc("CreatePopupMenu")
+	procAppendMenuW      = user32DLL.NewProc("AppendMenuW")
+	procTrackPopupMenu   = user32DLL.NewProc("TrackPopupMenu")
+	procDestroyMenu      = user32DLL.NewProc("DestroyMenu")
+	procGetCursorPos     = user32DLL.NewProc("GetCursorPos")
+	procSetForegroundWin = user32DLL.NewProc("SetForegroundWindow")
+	procShellNotifyIconW = shell32DLL.NewProc("Shell_NotifyIconW")
 )
 
 type wndClassExW struct {
@@ -217,7 +217,22 @@ func (t *TrayController) dispatchCommand(hwnd uintptr, id int) {
 
 func initTrayWndProc() {
 	trayWndProcOnce.Do(func() {
+		name, _ := windows.UTF16PtrFromString("TaskbarCreated")
+		taskbar, _, _ := user32DLL.NewProc("RegisterWindowMessageW").Call(uintptr(unsafe.Pointer(name)))
 		trayWndProcPtr = windows.NewCallback(func(hwnd, msg, wParam, lParam uintptr) uintptr {
+			if taskbar != 0 && msg == taskbar {
+				trayRegistryMu.Lock()
+				tc := trayRegistry[hwnd]
+				trayRegistryMu.Unlock()
+				if tc != nil {
+					tc.iconMu.Lock()
+					if !tc.iconRemoved && tc.nid.cbSize != 0 {
+						procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&tc.nid)))
+					}
+					tc.iconMu.Unlock()
+				}
+				return 0
+			}
 			switch msg {
 			case wmAppTray:
 				if lParam == wmLButtonDbl {

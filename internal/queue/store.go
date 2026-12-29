@@ -18,14 +18,15 @@ import (
 type JobStatus string
 
 const (
-	StatusQueued       JobStatus = "queued"
-	StatusActive       JobStatus = "active"
-	StatusMuxing       JobStatus = "muxing"
-	StatusPaused       JobStatus = "paused"
-	StatusNeedsRefresh JobStatus = "needs_refresh"
-	StatusCompleted    JobStatus = "completed"
-	StatusFailed       JobStatus = "failed"
-	StatusCanceled     JobStatus = "canceled"
+	StatusWaitingNetwork JobStatus = "waiting_network"
+	StatusQueued         JobStatus = "queued"
+	StatusActive         JobStatus = "active"
+	StatusMuxing         JobStatus = "muxing"
+	StatusPaused         JobStatus = "paused"
+	StatusNeedsRefresh   JobStatus = "needs_refresh"
+	StatusCompleted      JobStatus = "completed"
+	StatusFailed         JobStatus = "failed"
+	StatusCanceled       JobStatus = "canceled"
 )
 
 // InterfacePref persists user-configured per-interface caps, speed limits, and
@@ -87,7 +88,7 @@ func DefaultSettings(downloadDir string) Settings {
 	return Settings{
 		DownloadDir:             downloadDir,
 		MaxConcurrentJobs:       3,
-		AutoCategorize:          true,
+		AutoCategorize:          false,
 		ConfirmBrowserDownloads: true,
 		ShowTransferPopup:       true,
 		ShowCompletePopup:       true,
@@ -157,6 +158,7 @@ type Job struct {
 	MediaKind        string                     `json:"media_kind,omitempty"`
 	ConvertPreset    string                     `json:"convert_preset,omitempty"`
 	UseChromeTLS     bool                       `json:"use_chrome_tls,omitempty"`
+	FileID           string                     `json:"-"`
 	MediaSpecJSON    string                     `json:"-"` // persisted media spec for HLS/DASH/AV jobs
 	SHA256           string                     `json:"sha256,omitempty"`
 	Error            string                     `json:"error,omitempty"`
@@ -281,6 +283,10 @@ CREATE TABLE IF NOT EXISTS browser_pending (
 	}
 
 	s := &Store{db: db, dbPath: dbPath}
+	if err := s.initHandoffs(); err != nil {
+		db.Close()
+		return nil, err
+	}
 	if err := s.ensureJobColumns(); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -304,10 +310,31 @@ CREATE TABLE IF NOT EXISTS browser_pending (
 	return s, nil
 }
 
+func (s *Store) initHandoffs() error {
+	var has int
+	if err := s.db.QueryRow("SELECT count(*) FROM pragma_table_info('browser_handoffs') WHERE name='created_at'").Scan(&has); err != nil {
+		return err
+	}
+	if has == 0 {
+		if _, err := s.db.Exec("ALTER TABLE browser_handoffs ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0"); err != nil {
+			return err
+		}
+	}
+	if _, err := s.db.Exec("UPDATE browser_handoffs SET created_at=unixepoch() WHERE created_at=0"); err != nil {
+		return err
+	}
+	return s.pruneHandoffs()
+}
+
+func (s *Store) pruneHandoffs() error {
+	_, err := s.db.Exec("DELETE FROM browser_handoffs WHERE created_at < unixepoch()-86400")
+	return err
+}
+
 // BeginBrowserHandoff reserves a request ID before any side effect occurs.
 // An empty response on a duplicate means an earlier attempt had an uncertain outcome.
 func (s *Store) BeginBrowserHandoff(id, digest string) (bool, string, error) {
-	res, err := s.db.Exec(`INSERT OR IGNORE INTO browser_handoffs(request_id,payload_hash) VALUES (?,?)`, id, digest)
+	res, err := s.db.Exec(`INSERT OR IGNORE INTO browser_handoffs(request_id,payload_hash,created_at) VALUES (?,?,unixepoch())`, id, digest)
 	if err != nil {
 		return false, "", err
 	}
@@ -424,6 +451,7 @@ func (s *Store) ensureJobColumns() error {
 		col string
 		ddl string
 	}{
+		{"file_id", `ALTER TABLE jobs ADD COLUMN file_id TEXT NOT NULL DEFAULT '';`},
 		{"source_page_url", `ALTER TABLE jobs ADD COLUMN source_page_url TEXT NOT NULL DEFAULT '';`},
 		{"headers_enc", `ALTER TABLE jobs ADD COLUMN headers_enc TEXT NOT NULL DEFAULT '';`},
 		{"has_auth_headers", `ALTER TABLE jobs ADD COLUMN has_auth_headers INTEGER NOT NULL DEFAULT 0;`},
@@ -499,8 +527,8 @@ INSERT INTO jobs (
 	source_page_url, headers_enc, has_auth_headers, sample_offset, sample_sha256,
 	mux_progress, media_kind, convert_preset, use_chrome_tls, media_spec_json,
 	queue_id, description, speed_limit_bps, completion_action, retry_count, max_retries,
-	sha256, error, created_at, updated_at, completed_at, ifaces_json, xray_json
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	sha256, error, created_at, updated_at, completed_at, ifaces_json, xray_json, file_id
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
 	url = excluded.url,
 	filename = excluded.filename,
@@ -543,7 +571,7 @@ ON CONFLICT(id) DO UPDATE SET
 	updated_at = excluded.updated_at,
 	completed_at = excluded.completed_at,
 	ifaces_json = excluded.ifaces_json,
-	xray_json = excluded.xray_json;
+	xray_json = excluded.xray_json, file_id = excluded.file_id;
 `,
 		j.ID, j.URL, j.Filename, j.FinalPath, j.Category, j.RecipeID, string(j.Status), j.Priority,
 		j.TotalSize, j.DownloadedBytes, j.ResumedBytes, j.SpeedBps, j.ETASeconds,
@@ -552,7 +580,7 @@ ON CONFLICT(id) DO UPDATE SET
 		j.SourcePageURL, j.HeadersEnc, boolToInt(j.HasAuthHeaders), j.SampleOffset, j.SampleSHA256,
 		j.MuxProgress, j.MediaKind, j.ConvertPreset, boolToInt(j.UseChromeTLS), j.MediaSpecJSON,
 		j.QueueID, j.Description, j.SpeedLimitBps, j.CompletionAction, j.RetryCount, j.MaxRetries,
-		j.SHA256, j.Error, j.CreatedAt, j.UpdatedAt, j.CompletedAt, string(ifacesJSON), string(xrayJSON),
+		j.SHA256, j.Error, j.CreatedAt, j.UpdatedAt, j.CompletedAt, string(ifacesJSON), string(xrayJSON), j.FileID,
 	)
 	return err
 }
@@ -566,7 +594,7 @@ SELECT id, url, filename, final_path, category, recipe_id, status, priority,
        source_page_url, headers_enc, has_auth_headers, sample_offset, sample_sha256,
        mux_progress, media_kind, convert_preset, use_chrome_tls, media_spec_json,
        queue_id, description, speed_limit_bps, completion_action, retry_count, max_retries,
-       sha256, error, created_at, updated_at, completed_at, ifaces_json, xray_json
+       sha256, error, created_at, updated_at, completed_at, ifaces_json, xray_json, file_id
 FROM jobs
 ORDER BY priority DESC, created_at ASC;`)
 	if err != nil {
@@ -587,7 +615,7 @@ ORDER BY priority DESC, created_at ASC;`)
 			&j.SourcePageURL, &j.HeadersEnc, &hasAuth, &j.SampleOffset, &j.SampleSHA256,
 			&j.MuxProgress, &j.MediaKind, &j.ConvertPreset, &useChromeTLS, &j.MediaSpecJSON,
 			&j.QueueID, &j.Description, &j.SpeedLimitBps, &j.CompletionAction, &j.RetryCount, &j.MaxRetries,
-			&j.SHA256, &j.Error, &j.CreatedAt, &j.UpdatedAt, &j.CompletedAt, &ifacesJSON, &xrayJSON,
+			&j.SHA256, &j.Error, &j.CreatedAt, &j.UpdatedAt, &j.CompletedAt, &ifacesJSON, &xrayJSON, &j.FileID,
 		); err != nil {
 			return nil, err
 		}

@@ -3,13 +3,9 @@
 package main
 
 import (
-	"os"
-	"os/exec"
 	"runtime"
-	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -108,7 +104,6 @@ const (
 	hwndTopMost                 = ^uintptr(0)
 	hwndNoTopMost               = ^uintptr(1)
 	monitorDefaultToNearest     = 0x00000002
-	createNoWindow              = 0x08000000
 	nexoraPopupProp             = "NexoraPopupWindow_v1"
 )
 
@@ -381,7 +376,7 @@ func positionAndSizeOnActiveMonitor(hwnd uintptr, widthDIP, heightDIP int, isPop
 	dpi := monitorDPI(mon, hwnd)
 	physW, physH := calcPhysicalWindowSizeForDPI(hwnd, widthDIP, heightDIP, dpi)
 	if !ok {
-		_, _, _ = procSetWindowPos.Call(hwnd, 0, 0, 0, uintptr(physW), uintptr(physH), swpNoMove|swpNoZOrder|swpShowWindow)
+		_, _, _ = procSetWindowPos.Call(hwnd, 0, 0, 0, uintptr(physW), uintptr(physH), swpNoMove|swpNoZOrder|swpShowWindow|swpNoActivate)
 		return
 	}
 
@@ -400,7 +395,7 @@ func positionAndSizeOnActiveMonitor(hwnd uintptr, widthDIP, heightDIP int, isPop
 	}
 	x, y := computeCascadedOrigin(work, physW, physH, dpi, visiblePopups)
 
-	_, _, _ = procSetWindowPos.Call(hwnd, 0, uintptr(x), uintptr(y), uintptr(physW), uintptr(physH), swpNoZOrder|swpShowWindow)
+	_, _, _ = procSetWindowPos.Call(hwnd, 0, uintptr(x), uintptr(y), uintptr(physW), uintptr(physH), swpNoZOrder|swpShowWindow|swpNoActivate)
 }
 
 func resizeWindowDIP(hwnd uintptr, widthDIP, heightDIP int) {
@@ -444,33 +439,62 @@ func resizeWindowDIP(hwnd uintptr, widthDIP, heightDIP int) {
 	_, _, _ = procSetWindowPos.Call(hwnd, 0, uintptr(x), uintptr(y), uintptr(physW), uintptr(physH), swpNoZOrder|swpNoActivate)
 }
 
-func pickFolderNative(initialDir string) string {
-	script := `
-Add-Type -AssemblyName System.Windows.Forms
-$owner = New-Object System.Windows.Forms.Form
-$owner.TopMost = $true
-$owner.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
-$owner.ShowInTaskbar = $false
-$owner.Opacity = 0
-$owner.Width = 1
-$owner.Height = 1
-$dlg = New-Object System.Windows.Forms.FolderBrowserDialog
-$dlg.Description = 'Choose download destination folder'
-$dlg.UseDescriptionForTitle = $true
-$dlg.ShowNewFolderButton = $true
-$init = $env:NEXORA_PICK_INIT_DIR
-if ($init -and (Test-Path -LiteralPath $init)) { $dlg.SelectedPath = $init }
-if ($dlg.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
-  [Console]::Out.Write($dlg.SelectedPath)
-}
-$owner.Dispose()
-`
-	cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-STA", "-Command", script)
-	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
-	cmd.Env = append(os.Environ(), "NEXORA_PICK_INIT_DIR="+strings.TrimSpace(initialDir))
-	out, err := cmd.Output()
-	if err != nil {
-		return ""
+func cloakWindow(hwnd uintptr, cloak bool) {
+	var value int32
+	if cloak {
+		value = 1
 	}
-	return strings.TrimSpace(string(out))
+	procDwmSetWindowAttr.Call(hwnd, 13, uintptr(unsafe.Pointer(&value)), 4) // DWMWA_CLOAK
+}
+
+// go-webview2 shows its HWND before NewWithOptions returns. Observe only
+// this UI thread during construction so the first paint is cloaked too.
+var startupPopup atomic.Bool
+var startupCallback = windows.NewCallback(func(code, wParam, lParam uintptr) uintptr {
+	if int32(code) >= 0 && lParam != 0 {
+		var message struct {
+			lParam, wParam uintptr
+			msg            uint32
+			hwnd           uintptr
+		}
+		procCopyMemory.Call(uintptr(unsafe.Pointer(&message)), lParam, unsafe.Sizeof(message))
+		const wmCreate = 1
+		const wmShowWindow = 0x18
+		if message.msg == wmCreate || (message.msg == wmShowWindow && message.wParam != 0) {
+			var class [32]uint16
+			user32DLL.NewProc("GetClassNameW").Call(message.hwnd, uintptr(unsafe.Pointer(&class[0])), uintptr(len(class)))
+			if windows.UTF16ToString(class[:]) == "webview" {
+				if startupPopup.Load() && message.msg == wmCreate {
+					setStartupNoActivate(message.hwnd, true)
+				}
+				cloakWindow(message.hwnd, true)
+			}
+		}
+	}
+	result, _, _ := user32DLL.NewProc("CallNextHookEx").Call(0, code, wParam, lParam)
+	return result
+})
+
+func setStartupNoActivate(hwnd uintptr, on bool) {
+	const gwlExStyle = ^uintptr(19)
+	const wsExNoActivate = 0x08000000
+	style, _, _ := user32DLL.NewProc("GetWindowLongPtrW").Call(hwnd, gwlExStyle)
+	if on {
+		style |= wsExNoActivate
+	} else {
+		style &^= wsExNoActivate
+	}
+	procSetWindowLongPtrW.Call(hwnd, gwlExStyle, style)
+}
+
+func guardInitialPaint(popup bool) func() {
+	startupPopup.Store(popup)
+	thread, _, _ := procGetCurrentThreadId.Call()
+	const whCallWndProc = 4
+	hook, _, _ := user32DLL.NewProc("SetWindowsHookExW").Call(whCallWndProc, startupCallback, 0, thread)
+	return func() {
+		if hook != 0 {
+			user32DLL.NewProc("UnhookWindowsHookEx").Call(hook)
+		}
+	}
 }

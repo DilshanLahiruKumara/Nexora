@@ -284,6 +284,7 @@ func TestEndToEndSyntheticAES128HLSMultiInterfaceAndResume(t *testing.T) {
 
 	_, err = RunSegmentedDownload(ctx1, SegmentRunConfig{
 		JobID:      "hls-resume-test",
+		OriginURL:  srv.URL + "/stream.m3u8",
 		OutputPath: outPath,
 		Segments:   pl.Segments,
 		Headers:    headers,
@@ -306,6 +307,7 @@ func TestEndToEndSyntheticAES128HLSMultiInterfaceAndResume(t *testing.T) {
 	var sawXRay atomic.Bool
 	res, err := RunSegmentedDownload(context.Background(), SegmentRunConfig{
 		JobID:      "hls-resume-test",
+		OriginURL:  srv.URL + "/stream.m3u8",
 		OutputPath: outPath,
 		Segments:   pl.Segments,
 		Headers:    headers,

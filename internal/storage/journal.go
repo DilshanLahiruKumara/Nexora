@@ -129,6 +129,7 @@ func OpenJournal(dbPath string) (*Journal, error) {
 	}
 
 	const schema = `
+CREATE TABLE IF NOT EXISTS staging_identity (id TEXT PRIMARY KEY, identity TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS downloads (
 	id             TEXT PRIMARY KEY,
 	url            TEXT NOT NULL,
@@ -218,6 +219,26 @@ ON CONFLICT(id) DO UPDATE SET
 		return fmt.Errorf("save download %q: %w", rec.ID, err)
 	}
 	return nil
+}
+
+// Remember the actual file created for this journal, independently of
+// the final destination, which may change after Content-Disposition.
+func (j *Journal) RememberPart(id string, f *os.File) error {
+	identity, err := FileIdentity(f)
+	if err != nil {
+		return err
+	}
+	_, err = j.db.Exec("INSERT OR REPLACE INTO staging_identity(id,identity) VALUES (?,?)", id, identity)
+	return err
+}
+
+func (j *Journal) PartIdentity(id string) (string, error) {
+	var identity string
+	err := j.db.QueryRow("SELECT identity FROM staging_identity WHERE id=?", id).Scan(&identity)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	return identity, err
 }
 
 // LoadDownload fetches a download record by ID. Returns sql.ErrNoRows if absent.

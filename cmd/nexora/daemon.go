@@ -134,7 +134,7 @@ func runDaemon(args []string, stdout, stderr io.Writer) int {
 		Updater:  upd,
 		OnOpenUI: func() {
 			if srv != nil {
-				_ = daemon.LaunchAppWindow(srv.UIURL())
+				_ = daemon.LaunchAppWindow(dataDir)
 			}
 		},
 		OnQuit: sigCancel,
@@ -149,7 +149,7 @@ func runDaemon(args []string, stdout, stderr io.Writer) int {
 	var tray *daemon.TrayController
 	if !noTray {
 		tray = daemon.StartTray(daemon.TrayCallbacks{
-			OnOpenUI:       func() { _ = daemon.LaunchAppWindow(srv.UIURL()) },
+			OnOpenUI:       func() { _ = daemon.LaunchAppWindow(dataDir) },
 			OnPauseAll:     func() { mgr.PauseAll() },
 			OnTogglePolite: func() { _, _ = mgr.TogglePoliteMode() },
 			OnCheckUpdates: func() {
@@ -157,7 +157,7 @@ func runDaemon(args []string, stdout, stderr io.Writer) int {
 					_, _ = upd.CheckForUpdate(sigCtx)
 				}()
 				if srv != nil {
-					_ = daemon.LaunchAppWindow(srv.UIURL())
+					_ = daemon.LaunchAppWindow(dataDir)
 				}
 			},
 			OnQuit: func() { sigCancel() },
@@ -169,7 +169,7 @@ func runDaemon(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "Session info written to %s\n", daemon.InfoPath(dataDir))
 
 	if openUI {
-		_ = daemon.LaunchAppWindow(srv.UIURL())
+		_ = daemon.LaunchAppWindow(dataDir)
 	}
 
 	<-sigCtx.Done()
@@ -207,8 +207,7 @@ func runUI(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if info, ok := checkRunningDaemon(dataDir); ok {
-		url := fmt.Sprintf("http://127.0.0.1:%d/?token=%s", info.Port, info.Token)
-		if err := daemon.LaunchAppWindow(url); err != nil {
+		if err := daemon.LaunchAppWindow(dataDir); err != nil {
 			fmt.Fprintf(stderr, "error launching UI window: %v\n", err)
 			return 1
 		}
@@ -225,8 +224,7 @@ func runUI(args []string, stdout, stderr io.Writer) int {
 	deadline := time.Now().Add(6 * time.Second)
 	for time.Now().Before(deadline) {
 		if info, ok := checkRunningDaemon(dataDir); ok {
-			url := fmt.Sprintf("http://127.0.0.1:%d/?token=%s", info.Port, info.Token)
-			if err := daemon.LaunchAppWindow(url); err != nil {
+			if err := daemon.LaunchAppWindow(dataDir); err != nil {
 				fmt.Fprintf(stderr, "error launching UI window: %v\n", err)
 				return 1
 			}

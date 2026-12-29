@@ -11,12 +11,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"time"
 	"unsafe"
 
 	"github.com/jchv/go-webview2"
 	"github.com/nexora-dl/nexora/internal/daemon"
+	"github.com/nexora-dl/nexora/internal/winshell"
 	"golang.org/x/sys/windows"
 )
 
@@ -109,14 +110,12 @@ func main() {
 func run() int {
 	fs := flag.NewFlagSet("nexora-gui", flag.ContinueOnError)
 	var (
-		targetURL string
 		dataDir   string
 		mode      string
 		pendingID string
 		jobID     string
 		showVer   bool
 	)
-	fs.StringVar(&targetURL, "url", "", "authenticated Nexora daemon UI URL")
 	fs.StringVar(&dataDir, "data-dir", daemon.DefaultDataDir(), "Nexora state directory")
 	fs.StringVar(&mode, "mode", "dashboard", "window mode: dashboard|capture|transfer|complete")
 	fs.StringVar(&pendingID, "pending-id", "", "pending confirmation ID for capture popup")
@@ -150,22 +149,19 @@ func run() int {
 		}
 	}
 
-	targetURL = strings.TrimSpace(targetURL)
-	if targetURL == "" {
-		resolved, err := ensureDaemonURL(dataDir, spec)
-		if err != nil {
-			showErrorBox("Unable to Start Nexora Daemon", err.Error())
-			return 1
-		}
-		targetURL = resolved
+	info, err := ensureDaemon(dataDir)
+	if err != nil {
+		showErrorBox("Unable to Start Nexora Daemon", err.Error())
+		return 1
 	}
-
+	_ = os.Setenv("WEBVIEW2_DEFAULT_BACKGROUND_COLOR", "FF070B14")
 	webviewData := filepath.Join(dataDir, "webview2")
 	_ = os.MkdirAll(webviewData, 0o700)
 
+	endGuard := guardInitialPaint(spec.view != "")
 	w := webview2.NewWithOptions(webview2.WebViewOptions{
 		Debug:     false,
-		AutoFocus: true,
+		AutoFocus: spec.view == "",
 		DataPath:  webviewData,
 		WindowOptions: webview2.WindowOptions{
 			Title:  spec.title,
@@ -175,9 +171,10 @@ func run() int {
 			Center: true,
 		},
 	})
+	endGuard()
 	if w == nil {
 		// Graceful fallback if Microsoft Edge WebView2 Runtime is missing.
-		if err := daemon.LaunchBrowserFallback(targetURL); err != nil {
+		if err := daemon.LaunchBrowserUI(dataDir, spec.view, spec.targetID); err != nil {
 			showErrorBox("Nexora WebView2 Unavailable", fmt.Sprintf("Failed to launch WebView2 or fallback browser: %v", err))
 			return 1
 		}
@@ -187,7 +184,7 @@ func run() int {
 
 	hwnd := uintptr(w.Window())
 	installDPIHandler(hwnd)
-	var pinnedTopMost atomic.Bool
+	cloakWindow(hwnd, true)
 	setWindowPropKey(hwnd, spec.mutexName)
 	isPopup := spec.view != ""
 	if isPopup {
@@ -196,7 +193,6 @@ func run() int {
 	applyDarkTheme(hwnd)
 	applyWindowIcon(hwnd)
 	positionAndSizeOnActiveMonitor(hwnd, spec.width, spec.height, isPopup)
-	forceForegroundWindow(hwnd, false)
 
 	_ = w.Bind("nexoraSetTitle", func(title string) {
 		trimmed := strings.TrimSpace(title)
@@ -213,7 +209,7 @@ func run() int {
 		})
 	})
 	_ = w.Bind("nexoraSetAlwaysOnTop", func(pinned bool) {
-		pinnedTopMost.Store(pinned)
+
 		w.Dispatch(func() {
 			setAlwaysOnTop(hwnd, pinned)
 		})
@@ -224,17 +220,36 @@ func run() int {
 	_ = w.Bind("nexoraCloseWindow", func() {
 		w.Terminate()
 	})
-	_ = w.Bind("nexoraPickFolder", func(initialDir string) string {
-		return pickFolderNative(initialDir)
+	_ = w.Bind("nexoraPickFolder", func(initialDir string) (string, error) {
+		return winshell.PickFolder(hwnd, initialDir)
 	})
 
-	w.Navigate(targetURL)
-	go func() {
-		time.Sleep(120 * time.Millisecond)
-		w.Dispatch(func() {
-			forceForegroundWindow(hwnd, pinnedTopMost.Load())
+	var once sync.Once
+	reveal := func() {
+		once.Do(func() {
+			w.Dispatch(func() {
+				cloakWindow(hwnd, false)
+				if isPopup {
+					setStartupNoActivate(hwnd, false)
+				}
+				if !isPopup {
+					forceForegroundWindow(hwnd, false)
+				}
+			})
 		})
-	}()
+	}
+	_ = w.Bind("nexoraReady", reveal)
+	u := url.URL{Scheme: "http", Host: fmt.Sprintf("127.0.0.1:%d", info.Port), Path: "/"}
+	if spec.view != "" {
+		u.RawQuery = url.Values{"view": {spec.view}, "id": {spec.targetID}}.Encode()
+	}
+	w.Init(fmt.Sprintf(`if (window === window.top && location.origin === %q) {
+		sessionStorage.setItem("nexora_session_token", %q);
+		addEventListener("DOMContentLoaded", () => requestAnimationFrame(() => requestAnimationFrame(() => window.nexoraReady())));
+	}`, "http://"+u.Host, info.Token))
+	timer := time.AfterFunc(5*time.Second, reveal)
+	defer timer.Stop()
+	w.Navigate(u.String())
 	w.Run()
 	return 0
 }
@@ -266,40 +281,32 @@ func applyWindowIcon(hwnd uintptr) {
 	}
 }
 
-func ensureDaemonURL(dataDir string, spec windowSpec) (string, error) {
-	formatURL := func(info *daemon.DaemonInfo) string {
-		u := fmt.Sprintf("http://127.0.0.1:%d/?token=%s", info.Port, url.QueryEscape(info.Token))
-		if spec.view != "" {
-			u += fmt.Sprintf("&view=%s&id=%s", url.QueryEscape(spec.view), url.QueryEscape(spec.targetID))
-		}
-		return u
-	}
-
+func ensureDaemon(dataDir string) (*daemon.DaemonInfo, error) {
 	if info, ok := checkDaemonHealth(dataDir); ok {
-		return formatURL(info), nil
+		return info, nil
 	}
 
 	selfExe, err := os.Executable()
 	if err != nil {
-		return "", fmt.Errorf("resolve nexora-gui executable path: %w", err)
+		return nil, fmt.Errorf("resolve nexora-gui executable path: %w", err)
 	}
 	nexoraExe := filepath.Join(filepath.Dir(selfExe), "nexora.exe")
 	if _, statErr := os.Stat(nexoraExe); statErr != nil {
-		return "", fmt.Errorf("sibling binary %s not found: %w", nexoraExe, statErr)
+		return nil, fmt.Errorf("sibling binary %s not found: %w", nexoraExe, statErr)
 	}
 
 	if err := daemon.LaunchDetachedDaemon(nexoraExe, "daemon", "--data-dir="+dataDir); err != nil {
-		return "", fmt.Errorf("launch nexora daemon: %w", err)
+		return nil, fmt.Errorf("launch nexora daemon: %w", err)
 	}
 
 	deadline := time.Now().Add(8 * time.Second)
 	for time.Now().Before(deadline) {
 		if info, ok := checkDaemonHealth(dataDir); ok {
-			return formatURL(info), nil
+			return info, nil
 		}
 		time.Sleep(150 * time.Millisecond)
 	}
-	return "", fmt.Errorf("timed out waiting for background Nexora daemon at %s", dataDir)
+	return nil, fmt.Errorf("timed out waiting for background Nexora daemon at %s", dataDir)
 }
 
 func checkDaemonHealth(dataDir string) (*daemon.DaemonInfo, bool) {
@@ -307,7 +314,7 @@ func checkDaemonHealth(dataDir string) (*daemon.DaemonInfo, bool) {
 	if err != nil {
 		return nil, false
 	}
-	client := &http.Client{Timeout: 1200 * time.Millisecond}
+	client := &http.Client{Timeout: 1200 * time.Millisecond, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/api/v1/health", info.Port), nil)
 	if err != nil {
 		return nil, false

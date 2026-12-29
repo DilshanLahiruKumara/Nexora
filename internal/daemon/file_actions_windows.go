@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"unsafe"
 
+	"github.com/nexora-dl/nexora/internal/winshell"
 	"golang.org/x/sys/windows"
 )
 
@@ -18,8 +19,6 @@ const (
 )
 
 var (
-	faShell32DLL       = windows.NewLazySystemDLL("shell32.dll")
-	faProcShellExecW   = faShell32DLL.NewProc("ShellExecuteW")
 	faKernel32DLL      = windows.NewLazySystemDLL("kernel32.dll")
 	faProcGlobalAlloc  = faKernel32DLL.NewProc("GlobalAlloc")
 	faProcGlobalLock   = faKernel32DLL.NewProc("GlobalLock")
@@ -34,26 +33,7 @@ var (
 )
 
 // OpenFileDefault opens targetPath using the default Windows shell association.
-func OpenFileDefault(targetPath string) error {
-	absPath, err := validateExistingFile(targetPath)
-	if err != nil {
-		return err
-	}
-	verb, _ := windows.UTF16PtrFromString("open")
-	file, _ := windows.UTF16PtrFromString(absPath)
-	r, _, callErr := faProcShellExecW.Call(
-		0,
-		uintptr(unsafe.Pointer(verb)),
-		uintptr(unsafe.Pointer(file)),
-		0,
-		0,
-		swShowNormal,
-	)
-	if r <= 32 {
-		return fmt.Errorf("ShellExecuteW open failed (code=%d): %v", r, callErr)
-	}
-	return nil
-}
+func OpenFileDefault(targetPath string) error { return winshell.Open(targetPath) }
 
 // OpenFileWithDialog invokes the native Windows "Open With" application chooser.
 func OpenFileWithDialog(targetPath string) error {
@@ -66,14 +46,7 @@ func OpenFileWithDialog(targetPath string) error {
 }
 
 // OpenFileInExplorer opens Windows Explorer with targetPath highlighted.
-func OpenFileInExplorer(targetPath string) error {
-	absPath, err := validateExistingFile(targetPath)
-	if err != nil {
-		return err
-	}
-	cmd := exec.Command("explorer.exe", "/select,"+absPath)
-	return cmd.Start()
-}
+func OpenFileInExplorer(targetPath string) error { return winshell.ShowInFolder(targetPath) }
 
 // CopyFileToClipboard places targetPath onto the Windows clipboard as CF_HDROP
 // so Ctrl+V works natively in Explorer, WhatsApp, Telegram, Discord, etc.

@@ -151,12 +151,13 @@ func TestListJobsDeterministicOrdering(t *testing.T) {
 	// Seed jobs directly including identical CreatedAt timestamps to exercise tie-breaker.
 	mgr.mu.Lock()
 	mgr.jobs["job-b"] = &Job{ID: "job-b", Filename: "b.zip", Status: StatusPaused, CreatedAt: 1000}
-	mgr.jobs["job-a"] = &Job{ID: "job-a", Filename: "a.zip", Status: StatusCompleted, CreatedAt: 1000}
+	mgr.jobs["job-a"] = &Job{ID: "job-a", Filename: "a.zip", Status: StatusCompleted, CreatedAt: 1000, CompletedAt: 5000}
+	mgr.jobs["job-e"] = &Job{ID: "job-e", Status: StatusCompleted, CreatedAt: 3000, CompletedAt: 4000}
 	mgr.jobs["job-c"] = &Job{ID: "job-c", Filename: "c.zip", Status: StatusPaused, CreatedAt: 2000}
 	mgr.jobs["job-d"] = &Job{ID: "job-d", Filename: "d.zip", Status: StatusQueued, CreatedAt: 1000}
 	mgr.mu.Unlock()
 
-	wantOrder := []string{"job-c", "job-a", "job-b", "job-d"}
+	wantOrder := []string{"job-c", "job-b", "job-d", "job-a", "job-e"}
 	for run := 0; run < 50; run++ {
 		got := mgr.ListJobs()
 		gotIDs := make([]string, len(got))

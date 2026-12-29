@@ -57,4 +57,5 @@ jobs:
             release/nexora-extension-chrome-v*.zip
             release/nexora-extension-edge-v*.zip
             release/nexora-extension-firefox-v*.zip
+            release/nexora-extension-source-v*.zip
             release/SHA256SUMS.txt

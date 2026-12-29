@@ -21,6 +21,7 @@ import (
 	"github.com/nexora-dl/nexora/internal/dialer"
 	"github.com/nexora-dl/nexora/internal/netif"
 	"github.com/nexora-dl/nexora/internal/scheduler"
+	"github.com/nexora-dl/nexora/internal/security"
 	"github.com/nexora-dl/nexora/internal/storage"
 )
 
@@ -118,6 +119,7 @@ type ProgressSnapshot struct {
 
 // Result summarizes a completed download.
 type Result struct {
+	FileID               string            `json:"-"`
 	FinalPath            string            `json:"final_path"`
 	TotalSize            int64             `json:"total_size"`
 	DownloadedBytes      int64             `json:"downloaded_bytes"`
@@ -211,7 +213,7 @@ func Download(ctx context.Context, cfg Config) (*Result, error) {
 		globalBucket = scheduler.NewTokenBucket(cfg.GlobalLimitBps)
 	}
 
-	runtimes, primaryRT, err := buildRuntimes(ctx, cfg)
+	runtimes, primaryRT, err := buildRuntimes(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -231,7 +233,7 @@ func Download(ctx context.Context, cfg Config) (*Result, error) {
 						Routing:      routingCfg,
 					})
 				}
-				if newRTs, newPrimary, bErr := buildRuntimes(ctx, cfg); bErr == nil {
+				if newRTs, newPrimary, bErr := buildRuntimes(cfg); bErr == nil {
 					runtimes = newRTs
 					primaryRT = newPrimary
 					pre = retryPre
@@ -247,10 +249,7 @@ func Download(ctx context.Context, cfg Config) (*Result, error) {
 	primaryRT.setResolvedURL(pre.ResolvedURL)
 
 	suggestedName := pre.SuggestedFilename
-	if cfg.JobID != "" && cfg.OutputPath != "" {
-		suggestedName = ""
-	}
-	finalPath, err := resolveOutputPath(cfg.OutputPath, cfg.OutputDir, suggestedName)
+	finalPath, err := resolveOutputPath(cfg.OutputPath, cfg.OutputDir, suggestedName, cfg.JobID)
 	if err != nil {
 		return nil, err
 	}
@@ -275,6 +274,20 @@ func Download(ctx context.Context, cfg Config) (*Result, error) {
 		}
 	}()
 
+	if id, err := journal.PartIdentity(dlID); err != nil {
+		return nil, err
+	} else if id != "" {
+		part, err := os.Open(storage.NormalizeLongPath(tempPath))
+		if err == nil {
+			actual, e := storage.FileIdentity(part)
+			part.Close()
+			if e != nil || actual != id {
+				return nil, fmt.Errorf("staged file identity changed for %q", tempPath)
+			}
+		} else if !os.IsNotExist(err) {
+			return nil, err
+		}
+	}
 	// Handle zero-byte files cleanly.
 	if pre.TotalSize == 0 {
 		f, err := os.Create(storage.NormalizeLongPath(tempPath))
@@ -290,7 +303,7 @@ func Download(ctx context.Context, cfg Config) (*Result, error) {
 		})
 		_ = journal.Close()
 		journalClosed = true
-		finalPath, err = finalizeUnique(tempPath, finalPath)
+		finalPath, fileID, err := storage.FinalizeUnique(tempPath, finalPath)
 		if err != nil {
 			return nil, err
 		}
@@ -300,6 +313,7 @@ func Download(ctx context.Context, cfg Config) (*Result, error) {
 			sum, _ = computeFileSHA256(finalPath)
 		}
 		return &Result{
+			FileID:            fileID,
 			FinalPath:         finalPath,
 			TotalSize:         0,
 			Elapsed:           time.Since(startTime),
@@ -381,6 +395,10 @@ func Download(ctx context.Context, cfg Config) (*Result, error) {
 		return nil, fmt.Errorf("open part file %q: %w", tempPath, err)
 	}
 
+	if err := journal.RememberPart(dlID, partFile); err != nil {
+		partFile.Close()
+		return nil, err
+	}
 	writerQueueCap := int((16 * 1024 * 1024) / blockSize)
 	if writerQueueCap < 4 {
 		writerQueueCap = 4
@@ -477,7 +495,7 @@ func Download(ctx context.Context, cfg Config) (*Result, error) {
 	_ = journal.Close()
 	journalClosed = true
 
-	finalPath, err = finalizeUnique(tempPath, finalPath)
+	finalPath, fileID, err := storage.FinalizeUnique(tempPath, finalPath)
 	if err != nil {
 		return nil, err
 	}
@@ -509,6 +527,7 @@ func Download(ctx context.Context, cfg Config) (*Result, error) {
 	}
 
 	return &Result{
+		FileID:             fileID,
 		FinalPath:          finalPath,
 		TotalSize:          targetSize,
 		DownloadedBytes:    snap.CompletedBytes,
@@ -640,6 +659,11 @@ func (c *coordinator) run(ctx context.Context) error {
 		if c.allBlockedAndIdle() && !c.sched.IsDone() {
 			loopCancel()
 			workersWG.Wait()
+			for _, rt := range c.runtimes {
+				if rt.getStatus() == "down" {
+					return ErrWaitingNetwork
+				}
+			}
 			return fmt.Errorf("no active/uncapped interfaces remaining to complete download")
 		}
 
@@ -833,10 +857,13 @@ func (c *coordinator) handleMonitorEvent(parentCtx context.Context, ev netif.Int
 func (c *coordinator) registerWorker(lease *scheduler.Lease, rt *ifaceRuntime) *workerTelemetry {
 	startOff, _ := lease.BlockRange(lease.StartBlock)
 	_, endExcl := lease.BlockRange(lease.EndBlock)
+	rt.mu.Lock()
+	name := rt.spec.Interface.FriendlyName
+	rt.mu.Unlock()
 	wt := &workerTelemetry{
 		workerID:   int(c.nextWorkerID.Add(1)),
 		ifaceID:    rt.id,
-		ifaceName:  rt.spec.Interface.FriendlyName,
+		ifaceName:  name,
 		rangeStart: startOff,
 		rangeEnd:   endExcl - 1,
 		state:      "Connecting...",
@@ -927,9 +954,18 @@ func (c *coordinator) runLeaseWorker(ctx context.Context, rt *ifaceRuntime, leas
 		client := rt.client
 		rt.mu.Unlock()
 
-		resp, err := client.Do(req)
+		resp, err := security.ScopedClient(client, c.cfg.URL).Do(req)
 		if err != nil {
 			if ctx.Err() != nil {
+				return
+			}
+			if attempt == maxChunkAttempts-1 {
+				if IsTransientNetworkError(err) {
+					rt.setStatus("down")
+					c.sched.RevokeInterface(rt.id)
+				} else {
+					c.setFatal(err)
+				}
 				return
 			}
 			rt.aimd.OnTimeout(time.Now())
@@ -962,6 +998,11 @@ func (c *coordinator) runLeaseWorker(ctx context.Context, rt *ifaceRuntime, leas
 				c.setFatal(fmt.Errorf("%w: HTTP 403", ErrLinkExpired))
 				return
 			}
+			if IsTransientNetworkError(rErr) {
+				rt.setStatus("down")
+				c.sched.RevokeInterface(rt.id)
+				return
+			}
 			rt.aimd.OnThrottle(time.Now(), 2*time.Second)
 			if c.cfg.Monitor != nil {
 				c.cfg.Monitor.ReportFailure(rt.id, "HTTP 403")
@@ -989,6 +1030,10 @@ func (c *coordinator) runLeaseWorker(ctx context.Context, rt *ifaceRuntime, leas
 
 		if resp.StatusCode != http.StatusPartialContent {
 			_ = resp.Body.Close()
+			if attempt == maxChunkAttempts-1 {
+				c.setFatal(fmt.Errorf("ranged transfer HTTP %d", resp.StatusCode))
+				return
+			}
 			rt.aimd.OnTimeout(time.Now())
 			continue
 		}
@@ -996,6 +1041,10 @@ func (c *coordinator) runLeaseWorker(ctx context.Context, rt *ifaceRuntime, leas
 		crStart, crEnd, crTotal, crErr := ParseContentRange(resp.Header.Get("Content-Range"))
 		if crErr != nil || crStart != startOff || crEnd != endOff || (resp.ContentLength >= 0 && resp.ContentLength != endOff-startOff+1) {
 			_ = resp.Body.Close()
+			if attempt == maxChunkAttempts-1 {
+				c.setFatal(fmt.Errorf("invalid response for range %d-%d", startOff, endOff))
+				return
+			}
 			rt.aimd.OnTimeout(time.Now())
 			continue
 		}
@@ -1029,6 +1078,11 @@ func (c *coordinator) runLeaseWorker(ctx context.Context, rt *ifaceRuntime, leas
 		rt.aimd.OnTimeout(time.Now())
 		if c.cfg.Monitor != nil {
 			c.cfg.Monitor.ReportFailure(rt.id, streamErr.Error())
+		}
+		if attempt == maxChunkAttempts-1 && IsTransientNetworkError(streamErr) {
+			rt.setStatus("down")
+			c.sched.RevokeInterface(rt.id)
+			return
 		}
 	}
 }
@@ -1155,7 +1209,9 @@ func (c *coordinator) emitProgress() {
 		if rt != nil {
 			activeW = int(rt.activeCount.Load())
 			targetW = rt.aimd.TargetWorkers()
+			rt.mu.Lock()
 			kind = string(rt.spec.Interface.Kind)
+			rt.mu.Unlock()
 			status = rt.getStatus()
 			sb := rt.sessionBytes.Load()
 			sessionTotal += sb
@@ -1231,7 +1287,6 @@ func downloadSingleStream(
 	journalClosed *bool,
 	startTime time.Time,
 ) (*Result, error) {
-	_ = os.Remove(storage.NormalizeLongPath(tempPath))
 	_ = journal.SaveDownload(storage.DownloadRecord{
 		ID:            dlID,
 		URL:           cfg.URL,
@@ -1255,7 +1310,7 @@ func downloadSingleStream(
 		req.Header.Set("User-Agent", "Nexora/0.2")
 	}
 
-	resp, err := primaryRT.client.Do(req)
+	resp, err := security.ScopedClient(primaryRT.client, cfg.URL).Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("single-stream GET: %w", err)
 	}
@@ -1268,9 +1323,13 @@ func downloadSingleStream(
 		return nil, err
 	}
 
-	outFile, err := os.Create(storage.NormalizeLongPath(tempPath))
+	outFile, err := os.Create(storage.NormalizeLongPath(tempPath)) // truncate only after validating response
 	if err != nil {
 		return nil, fmt.Errorf("create temp file: %w", err)
+	}
+	if err := journal.RememberPart(dlID, outFile); err != nil {
+		outFile.Close()
+		return nil, err
 	}
 	fileClosed := false
 	defer func() {
@@ -1360,7 +1419,7 @@ func downloadSingleStream(
 	_ = journal.Close()
 	*journalClosed = true
 
-	finalPath, err = finalizeUnique(tempPath, finalPath)
+	finalPath, fileID, err := storage.FinalizeUnique(tempPath, finalPath)
 	if err != nil {
 		return nil, err
 	}
@@ -1384,6 +1443,7 @@ func downloadSingleStream(
 	runtime.ReadMemStats(&ms)
 
 	return &Result{
+		FileID:               fileID,
 		FinalPath:            finalPath,
 		TotalSize:            written,
 		DownloadedBytes:      written,
@@ -1397,16 +1457,18 @@ func downloadSingleStream(
 	}, nil
 }
 
-func buildRuntimes(ctx context.Context, cfg Config) ([]*ifaceRuntime, *ifaceRuntime, error) {
+func buildRuntimes(cfg Config) ([]*ifaceRuntime, *ifaceRuntime, error) {
 	var runtimes []*ifaceRuntime
 	var primary *ifaceRuntime
+	var clientErr error
 
 	for _, spec := range cfg.Interfaces {
 		client, err := cfg.ClientFactory(spec.Interface, headerTimeout)
 		if err != nil {
+			clientErr = err
 			continue
 		}
-		rtCtx, rtCancel := context.WithCancel(ctx)
+
 		rt := &ifaceRuntime{
 			spec:   spec,
 			id:     spec.Interface.StableID(),
@@ -1415,8 +1477,6 @@ func buildRuntimes(ctx context.Context, cfg Config) ([]*ifaceRuntime, *ifaceRunt
 			bucket: scheduler.NewTokenBucket(spec.RateLimitBytesPerSec),
 			speed:  newRollingSpeedMeter(time.Now()),
 			status: "active",
-			ctx:    rtCtx,
-			cancel: rtCancel,
 		}
 		runtimes = append(runtimes, rt)
 		if primary == nil || (!spec.Interface.LikelyMetered && spec.CapBytes == 0 && (primary.spec.Interface.LikelyMetered || primary.spec.CapBytes > 0)) {
@@ -1425,7 +1485,10 @@ func buildRuntimes(ctx context.Context, cfg Config) ([]*ifaceRuntime, *ifaceRunt
 	}
 
 	if len(runtimes) == 0 {
-		return nil, nil, fmt.Errorf("failed to initialize HTTP client on any selected interface")
+		if clientErr != nil {
+			return nil, nil, fmt.Errorf("initialize interface client: %w", clientErr)
+		}
+		return nil, nil, ErrWaitingNetwork
 	}
 	return runtimes, primary, nil
 }
@@ -1438,7 +1501,7 @@ func closeAllClientIdles(rts []*ifaceRuntime) {
 	}
 }
 
-func resolveOutputPath(explicitPath, outputDir, suggestedName string) (string, error) {
+func resolveOutputPath(explicitPath, outputDir, suggestedName, jobID string) (string, error) {
 	if explicitPath != "" {
 		absExplicit, err := filepath.Abs(explicitPath)
 		if err != nil {
@@ -1449,8 +1512,7 @@ func resolveOutputPath(explicitPath, outputDir, suggestedName string) (string, e
 		if suggestedName != "" &&
 			storage.LooksLikeOpaqueFilename(filepath.Base(absExplicit)) &&
 			!storage.LooksLikeOpaqueFilename(suggestedName) {
-			partPath := storage.TempPathFor(absExplicit)
-			dbPath := storage.JournalPathFor(absExplicit)
+			partPath, dbPath := storage.StagingPaths(absExplicit, jobID)
 			_, errPart := os.Stat(partPath)
 			_, errDB := os.Stat(dbPath)
 			_, errFinal := os.Stat(absExplicit)
@@ -1465,23 +1527,6 @@ func resolveOutputPath(explicitPath, outputDir, suggestedName string) (string, e
 		dir = "."
 	}
 	return filepath.Abs(filepath.Join(dir, suggestedName))
-}
-
-func finalizeUnique(tempPath, finalPath string) (string, error) {
-	ext := filepath.Ext(finalPath)
-	stem := strings.TrimSuffix(finalPath, ext)
-	for n := 0; n < 10000; n++ {
-		candidate := finalPath
-		if n > 0 {
-			candidate = fmt.Sprintf("%s (%d)%s", stem, n, ext)
-		}
-		if err := storage.AtomicFinalize(tempPath, candidate); err == nil {
-			return candidate, nil
-		} else if !errors.Is(err, os.ErrExist) {
-			return "", err
-		}
-	}
-	return "", fmt.Errorf("too many destination collisions: %s", finalPath)
 }
 
 func canResumeEntity(existing storage.DownloadRecord, pre *PreflightInfo) bool {

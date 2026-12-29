@@ -20,10 +20,10 @@ import (
 var version = "1.4.1"
 
 type probeReport struct {
-	Version  string              `json:"version"`
+	Version  string               `json:"version"`
 	Active   []dialer.ProbeResult `json:"active"`
-	Filtered []netif.Interface   `json:"filtered,omitempty"`
-	Warnings []string            `json:"warnings,omitempty"`
+	Filtered []netif.Interface    `json:"filtered,omitempty"`
+	Warnings []string             `json:"warnings,omitempty"`
 }
 
 func main() {
@@ -51,6 +51,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runBench(args[1:], stdout, stderr)
 	case "testserver":
 		return runTestServer(args[1:], stdout, stderr)
+	case "stop-daemon":
+		if err := stopDaemon(args[1:]); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		return 0
 	case "daemon":
 		return runDaemon(args[1:], stdout, stderr)
 	case "ui":

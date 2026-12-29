@@ -13,6 +13,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/nexora-dl/nexora/internal/security"
 )
 
 // HLSVariant represents one stream variant declared in a Master HLS playlist.
@@ -69,7 +71,7 @@ func FetchHLSPlaylist(ctx context.Context, client *http.Client, rawURL string, h
 		return nil, err
 	}
 	applyHeaders(req, headers)
-	resp, err := client.Do(req)
+	resp, err := security.ScopedClient(client, rawURL).Do(req)
 	if err != nil {
 		return nil, err
 	}

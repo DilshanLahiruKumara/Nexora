@@ -20,6 +20,7 @@ import (
 	"github.com/nexora-dl/nexora/internal/media"
 	"github.com/nexora-dl/nexora/internal/netif"
 	"github.com/nexora-dl/nexora/internal/scheduler"
+	"github.com/nexora-dl/nexora/internal/security"
 	"github.com/nexora-dl/nexora/internal/storage"
 )
 
@@ -256,7 +257,7 @@ func runMediaDownload(args []string, stdout, stderr io.Writer) int {
 
 	fmt.Fprintf(stdout, "Downloading %q via %d interface(s) -> %s\n", info.Title, len(specs), absOut)
 
-	runTrack := func(trackID string, f *media.MediaFormat, target string) error {
+	runTrack := func(trackID string, f *media.MediaFormat, target string) (string, error) {
 		hdrs := make(map[string]string)
 		for k, v := range info.DefaultHeaders {
 			hdrs[k] = v
@@ -264,18 +265,20 @@ func runMediaDownload(args []string, stdout, stderr io.Writer) int {
 		for k, v := range f.HTTPHeaders {
 			hdrs[k] = v
 		}
+		hdrs = security.ScopedHeaders(rawURL, f.URL, hdrs)
 		if f.Protocol == "m3u8_native" || strings.HasSuffix(strings.ToLower(strings.Split(f.URL, "?")[0]), ".m3u8") {
 			pl, pErr := media.FetchHLSPlaylist(sigCtx, probeClient, f.URL, hdrs)
 			if pErr != nil {
-				return pErr
+				return "", pErr
 			}
 			if pl.IsMaster && len(pl.Variants) > 0 {
-				pl, pErr = media.FetchHLSPlaylist(sigCtx, probeClient, pl.Variants[0].URL, hdrs)
+				pl, pErr = media.FetchHLSPlaylist(sigCtx, probeClient, pl.Variants[0].URL, security.ScopedHeaders(f.URL, pl.Variants[0].URL, hdrs))
 				if pErr != nil {
-					return pErr
+					return "", pErr
 				}
 			}
-			_, sErr := media.RunSegmentedDownload(sigCtx, media.SegmentRunConfig{
+			seg, sErr := media.RunSegmentedDownload(sigCtx, media.SegmentRunConfig{
+				OriginURL:        f.URL,
 				JobID:            trackID,
 				Title:            info.Title,
 				OutputPath:       target,
@@ -287,12 +290,15 @@ func runMediaDownload(args []string, stdout, stderr io.Writer) int {
 				MaxConnsPerIface: maxConns,
 				UseChromeTLS:     chromeTLS,
 			})
-			return sErr
+			if sErr != nil {
+				return "", sErr
+			}
+			return seg.FinalPath, nil
 		}
 		if f.Protocol == "http_dash_segments" || strings.HasSuffix(strings.ToLower(strings.Split(f.URL, "?")[0]), ".mpd") {
 			mpd, dErr := media.FetchDASHManifest(sigCtx, probeClient, f.URL, hdrs)
 			if dErr != nil {
-				return dErr
+				return "", dErr
 			}
 			var rep *media.DASHRepresentation
 			for i := range mpd.Representations {
@@ -304,7 +310,8 @@ func runMediaDownload(args []string, stdout, stderr io.Writer) int {
 			if rep == nil {
 				rep = &mpd.Representations[0]
 			}
-			_, sErr := media.RunSegmentedDownload(sigCtx, media.SegmentRunConfig{
+			seg, sErr := media.RunSegmentedDownload(sigCtx, media.SegmentRunConfig{
+				OriginURL:        f.URL,
 				JobID:            trackID,
 				Title:            info.Title,
 				OutputPath:       target,
@@ -316,9 +323,12 @@ func runMediaDownload(args []string, stdout, stderr io.Writer) int {
 				MaxConnsPerIface: maxConns,
 				UseChromeTLS:     chromeTLS,
 			})
-			return sErr
+			if sErr != nil {
+				return "", sErr
+			}
+			return seg.FinalPath, nil
 		}
-		_, dErr := engine.Download(sigCtx, engine.Config{
+		result, dErr := engine.Download(sigCtx, engine.Config{
 			JobID:            trackID,
 			URL:              f.URL,
 			Headers:          hdrs,
@@ -328,7 +338,10 @@ func runMediaDownload(args []string, stdout, stderr io.Writer) int {
 			MaxConnsPerIface: maxConns,
 			UseChromeTLS:     chromeTLS,
 		})
-		return dErr
+		if dErr != nil {
+			return "", dErr
+		}
+		return result.FinalPath, nil
 	}
 
 	needsMux := (vid != nil && aud != nil) || preset != media.PresetOriginal || subLang != "" || strings.EqualFold(formatStr, "mkv")
@@ -337,11 +350,12 @@ func runMediaDownload(args []string, stdout, stderr io.Writer) int {
 		if trk == nil {
 			trk = aud
 		}
-		if err := runTrack(storage.DownloadID(rawURL, absOut), trk, absOut); err != nil {
+		actual, err := runTrack(storage.DownloadID(rawURL, absOut), trk, absOut)
+		if err != nil {
 			fmt.Fprintf(stderr, "media download failed: %v\n", err)
 			return 1
 		}
-		fmt.Fprintf(stdout, "Completed -> %s\n", absOut)
+		fmt.Fprintf(stdout, "Completed -> %s\n", actual)
 		return 0
 	}
 
@@ -351,17 +365,26 @@ func runMediaDownload(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	stage, release, err := media.OpenStage(filepath.Dir(absOut), "mux:"+storage.DownloadID(rawURL, absOut))
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	published := false
+	defer func() { release(published) }()
 	var vPath, aPath string
 	if vid != nil {
-		vPath = absOut + ".video.tmp"
-		if err := runTrack(storage.DownloadID(vid.URL, vPath), vid, vPath); err != nil {
+		vPath = filepath.Join(stage, "video.tmp")
+		vPath, err = runTrack(storage.DownloadID(vid.URL, vPath), vid, vPath)
+		if err != nil {
 			fmt.Fprintf(stderr, "video track failed: %v\n", err)
 			return 1
 		}
 	}
 	if aud != nil {
-		aPath = absOut + ".audio.tmp"
-		if err := runTrack(storage.DownloadID(aud.URL, aPath), aud, aPath); err != nil {
+		aPath = filepath.Join(stage, "audio.tmp")
+		aPath, err = runTrack(storage.DownloadID(aud.URL, aPath), aud, aPath)
+		if err != nil {
 			fmt.Fprintf(stderr, "audio track failed: %v\n", err)
 			return 1
 		}
@@ -371,14 +394,13 @@ func runMediaDownload(args []string, stdout, stderr io.Writer) int {
 	if subLang != "" {
 		for _, s := range info.Subtitles {
 			if strings.EqualFold(s.Lang, subLang) {
-				sPath := absOut + ".sub." + s.Ext
-				if _, dErr := engine.Download(sigCtx, engine.Config{
+				sPath := filepath.Join(stage, storage.SanitizeFilename("subtitle."+s.Ext))
+				if result, dErr := engine.Download(sigCtx, engine.Config{
 					URL:        s.URL,
 					OutputPath: sPath,
 					Interfaces: specs[:1],
 				}); dErr == nil {
-					subs = append(subs, media.SubtitleInput{Lang: s.Lang, Path: sPath})
-					defer os.Remove(sPath)
+					subs = append(subs, media.SubtitleInput{Lang: s.Lang, Path: result.FinalPath})
 				}
 				break
 			}
@@ -386,7 +408,7 @@ func runMediaDownload(args []string, stdout, stderr io.Writer) int {
 	}
 
 	fmt.Fprintln(stdout, "Muxing tracks with FFmpeg...")
-	muxTmp := absOut + ".mux.tmp" + filepath.Ext(absOut)
+	muxTmp := filepath.Join(stage, "mux.tmp"+filepath.Ext(absOut))
 	if err := media.RemuxOrConvert(sigCtx, media.FFmpegOptions{
 		FFmpegPath:       ffmpegPath,
 		VideoInput:       vPath,
@@ -400,17 +422,13 @@ func runMediaDownload(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "ffmpeg remux failed: %v\n", err)
 		return 1
 	}
-	if err := storage.AtomicFinalize(muxTmp, absOut); err != nil {
+	actual, _, err := storage.FinalizeUnique(muxTmp, absOut)
+	if err != nil {
 		fmt.Fprintf(stderr, "finalize output failed: %v\n", err)
 		return 1
 	}
-	if vPath != "" {
-		_ = os.Remove(vPath)
-	}
-	if aPath != "" {
-		_ = os.Remove(aPath)
-	}
-	fmt.Fprintf(stdout, "Completed -> %s\n", absOut)
+	published = true
+	fmt.Fprintf(stdout, "Completed -> %s\n", actual)
 	return 0
 }
 

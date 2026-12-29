@@ -18,9 +18,8 @@ import (
 	bt "github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/metainfo"
 	btstorage "github.com/anacrolix/torrent/storage"
-	"golang.org/x/time/rate"
-
 	"github.com/nexora-dl/nexora/internal/netif"
+	"golang.org/x/time/rate"
 )
 
 // FileInfo describes a file inside a torrent or magnet metadata payload.
@@ -467,16 +466,26 @@ func (m *Manager) Delete(id string, deleteFiles bool) error {
 	delete(m.entries, id)
 	tor := e.tor
 	saveDir := e.rec.SaveDir
-	name := e.rec.Name
 	m.mu.Unlock()
 
 	if tor != nil {
 		tor.Drop()
 	}
-	if deleteFiles && saveDir != "" && name != "" {
-		_ = os.RemoveAll(filepath.Join(saveDir, name))
+	var err error
+	if deleteFiles {
+		err = m.store.removeOwned(id, saveDir)
 	}
-	return m.store.Delete(id)
+	if err == nil {
+		err = m.store.Delete(id)
+	}
+	if err != nil {
+		m.mu.Lock()
+		e.tor = nil
+		e.rec.Status = StatusPaused
+		m.entries[id] = e
+		m.mu.Unlock()
+	}
+	return err
 }
 
 // List returns snapshots of all managed torrents ordered newest-first.
@@ -656,22 +665,28 @@ func (m *Manager) attachTorrentLocked(e *managedEntry, rawBytes []byte, peerAddr
 	}
 
 	var (
-		t   *bt.Torrent
-		err error
+		spec *bt.TorrentSpec
+		err  error
 	)
 	if len(rawBytes) > 0 {
 		mi, mErr := metainfo.Load(bytes.NewReader(rawBytes))
 		if mErr != nil {
 			return mErr
 		}
-		t, err = cl.AddTorrent(mi)
+		spec, err = bt.TorrentSpecFromMetaInfoErr(mi)
 	} else {
-		t, err = cl.AddMagnet(e.rec.SourceData)
+		spec, err = bt.TorrentSpecFromMagnetUri(e.rec.SourceData)
 	}
 	if err != nil {
 		return fmt.Errorf("add torrent: %w", err)
 	}
 
+	backend := btstorage.NewFileOpts(btstorage.NewFileClientOpts{ClientBaseDir: e.rec.SaveDir, PieceCompletion: btstorage.NewMapPieceCompletion(), DisableMmap: true, KeepFileModes: true})
+	spec.Storage = ownedStorage{backend, e.rec.SaveDir, e.rec.ID, m.store}
+	t, _, err := cl.AddTorrentSpec(spec)
+	if err != nil {
+		return fmt.Errorf("attach torrent: %w", err)
+	}
 	e.tor = t
 	if len(peerAddrs) > 0 {
 		var peers []bt.PeerInfo

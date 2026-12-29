@@ -9,11 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -26,6 +26,7 @@ import (
 	"github.com/nexora-dl/nexora/internal/scheduler"
 	"github.com/nexora-dl/nexora/internal/security"
 	"github.com/nexora-dl/nexora/internal/storage"
+	"github.com/nexora-dl/nexora/internal/winshell"
 )
 
 // DetectedMedia represents a redacted media stream candidate reported by the
@@ -167,7 +168,14 @@ type activeRun struct {
 
 // Manager orchestrates persistent download jobs, recipes, schedules, Polite
 // Mode, Boost Budget, and live telemetry.
+type networkRetry struct {
+	due   time.Time
+	delay time.Duration
+}
+
 type Manager struct {
+	persistMu           sync.Mutex
+	retries             map[string]networkRetry
 	store               *Store
 	clientFactory       engine.ClientFactory
 	customClientFactory bool
@@ -265,6 +273,7 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		openPathFunc:        opts.OpenPathFunc,
 		onExitDaemon:        opts.OnExitDaemon,
 		monitor:             opts.Monitor,
+		retries:             make(map[string]networkRetry),
 		nowFunc:             opts.NowFunc,
 		globalBucket:        globalBucket,
 		polite:              polite,
@@ -278,6 +287,21 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 
 	for i := range loadedJobs {
 		j := loadedJobs[i]
+		if j.MediaSpecJSON != "" && !strings.HasPrefix(j.MediaSpecJSON, "dpapi:") {
+			var legacy MediaJobSpec
+			if err := json.Unmarshal([]byte(j.MediaSpecJSON), &legacy); err == nil {
+				protected, err := sealMediaPlan(legacy)
+				if err != nil {
+					cancel()
+					return nil, err
+				}
+				j.MediaSpecJSON = protected
+				if err := opts.Store.SaveJob(j); err != nil {
+					cancel()
+					return nil, err
+				}
+			}
+		}
 		if j.Status == StatusActive || j.Status == StatusMuxing {
 			// Interrupted by previous daemon shutdown: re-queue cleanly for WAL resume.
 			j.Status = StatusQueued
@@ -321,6 +345,14 @@ func (m *Manager) FinishBrowserHandoff(id, response string) error {
 
 func (m *Manager) schedulerLoop() {
 	defer m.wg.Done()
+	var events <-chan netif.InterfaceEvent
+	if mon, ok := m.monitor.(netif.Subscriber); ok {
+		ch, stop := mon.Subscribe()
+		defer stop()
+		events = ch
+	}
+	prune := time.NewTicker(time.Hour)
+	defer prune.Stop()
 	ticker := time.NewTicker(300 * time.Millisecond)
 	defer ticker.Stop()
 
@@ -329,6 +361,21 @@ func (m *Manager) schedulerLoop() {
 		select {
 		case <-m.ctx.Done():
 			return
+		case <-prune.C:
+			if err := m.store.pruneHandoffs(); err != nil {
+				log.Printf("prune browser handoffs: %v", err)
+			}
+		case ev, ok := <-events:
+			if !ok {
+				events = nil
+				continue
+			}
+			switch ev.Type {
+			case netif.EventAdded, netif.EventRecovered, netif.EventAddressChanged:
+				m.mu.Lock()
+				clear(m.retries)
+				m.mu.Unlock()
+			}
 		case <-ticker.C:
 		}
 	}
@@ -392,7 +439,7 @@ func (m *Manager) tickSchedule() {
 	if activeCount < st.MaxConcurrentJobs {
 		var candidates []*Job
 		for _, job := range m.jobs {
-			if job.Status != StatusQueued {
+			if job.Status != StatusQueued && (job.Status != StatusWaitingNetwork || now.Before(m.retries[job.ID].due)) {
 				continue
 			}
 			qID := job.QueueID
@@ -436,7 +483,6 @@ func (m *Manager) tickSchedule() {
 			cand.Error = ""
 			cand.UpdatedAt = now.Unix()
 			jobCopy := *cand
-			_ = m.store.SaveJob(jobCopy)
 
 			runCtx, runCancel := context.WithCancel(m.ctx)
 			ar := &activeRun{
@@ -462,6 +508,7 @@ func (m *Manager) tickSchedule() {
 	m.mu.Unlock()
 
 	for _, item := range toStart {
+		_ = m.persistJob(item.job.ID)
 		m.wg.Add(1)
 		go m.executeJob(item.job, item.run)
 	}
@@ -479,7 +526,7 @@ func (m *Manager) tickSchedule() {
 
 func (m *Manager) hasQueuedLocked() bool {
 	for _, j := range m.jobs {
-		if j.Status == StatusQueued {
+		if j.Status == StatusQueued || j.Status == StatusWaitingNetwork {
 			return true
 		}
 	}
@@ -492,7 +539,7 @@ func (m *Manager) executeJob(job *Job, ar *activeRun) {
 
 	specs, st, recipe := m.buildSpecsForJob(job)
 	if len(specs) == 0 {
-		m.finishJobRun(job.ID, ar, nil, fmt.Errorf("no enabled active physical IPv4 interfaces available"))
+		m.finishJobRun(job.ID, ar, nil, engine.ErrWaitingNetwork)
 		return
 	}
 
@@ -582,7 +629,7 @@ func (m *Manager) executeJob(job *Job, ar *activeRun) {
 				j.UpdatedAt = time.Now().Unix()
 				if time.Since(lastPersist) >= 2*time.Second {
 					lastPersist = time.Now()
-					_ = m.store.SaveJob(*j)
+					_ = m.saveJobLocked(j.ID)
 				}
 			}
 			m.mu.Unlock()
@@ -612,6 +659,7 @@ func (m *Manager) finishJobRun(jobID string, ar *activeRun, res *engine.Result, 
 	switch {
 	case runErr == nil && res != nil:
 		j.Status = StatusCompleted
+		j.FileID = res.FileID
 		j.FinalPath = res.FinalPath
 		j.Filename = filepath.Base(res.FinalPath)
 		j.TotalSize = res.TotalSize
@@ -625,6 +673,7 @@ func (m *Manager) finishJobRun(jobID string, ar *activeRun, res *engine.Result, 
 		completionAction = j.CompletionAction
 		completedFinalPath = j.FinalPath
 		// Mark all XRay cells done on final completion.
+		j.BlockMap = slices.Clone(j.BlockMap)
 		for idx := range j.BlockMap {
 			if j.BlockMap[idx].State == "pending" || j.BlockMap[idx].State == "active" {
 				j.BlockMap[idx].State = "done"
@@ -647,7 +696,7 @@ func (m *Manager) finishJobRun(jobID string, ar *activeRun, res *engine.Result, 
 			}
 		}
 
-	case errors.Is(runErr, context.Canceled):
+	case errors.Is(runErr, context.Canceled) || reason == "cancel" || reason == "pause":
 		if reason == "cancel" {
 			j.Status = StatusCanceled
 		} else {
@@ -655,6 +704,13 @@ func (m *Manager) finishJobRun(jobID string, ar *activeRun, res *engine.Result, 
 		}
 		j.Error = ""
 
+	case engine.IsTransientNetworkError(runErr):
+		retry := m.retries[jobID]
+		retry.delay = min(time.Minute, max(2*time.Second, 2*retry.delay))
+		retry.due = m.nowFunc().Add(retry.delay)
+		m.retries[jobID] = retry
+		j.Status = StatusWaitingNetwork
+		j.Error = runErr.Error()
 	default:
 		if j.MaxRetries > 0 && j.RetryCount < j.MaxRetries {
 			j.RetryCount++
@@ -666,9 +722,12 @@ func (m *Manager) finishJobRun(jobID string, ar *activeRun, res *engine.Result, 
 		}
 	}
 
+	if j.Status != StatusWaitingNetwork {
+		delete(m.retries, jobID)
+	}
 	completedCopy := *j
 	shouldNotifyCompleted := j.Status == StatusCompleted
-	_ = m.store.SaveJob(*j)
+	_ = m.saveJobLocked(j.ID)
 	m.mu.Unlock()
 
 	if shouldNotifyCompleted {
@@ -1119,7 +1178,32 @@ func (m *Manager) AddJob(req AddJobRequest) (Job, error) {
 	return m.reserveAndSaveJob(job)
 }
 
+// Serialize persistence with inserts/deletes. Always take the latest snapshot
+// after the preceding write so a delayed progress callback cannot revert a pause.
+func (m *Manager) persistJob(id string) error {
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+	m.mu.Lock()
+	j := m.jobs[id]
+	if j == nil {
+		m.mu.Unlock()
+		return nil
+	}
+	snapshot := *j
+	m.mu.Unlock()
+	return m.store.SaveJob(snapshot)
+}
+
+// Called at the end of a mutation. Drops the queue lock for all SQLite I/O.
+func (m *Manager) saveJobLocked(id string) error {
+	m.mu.Unlock()
+	defer m.mu.Lock()
+	return m.persistJob(id)
+}
+
 func (m *Manager) reserveAndSaveJob(job Job) (Job, error) {
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	basePath := job.FinalPath
@@ -1148,7 +1232,10 @@ func (m *Manager) reserveAndSaveJob(job Job) (Job, error) {
 			break
 		}
 	}
-	if err := m.store.SaveJob(job); err != nil {
+	m.mu.Unlock()
+	err := m.store.SaveJob(job)
+	m.mu.Lock()
+	if err != nil {
 		return Job{}, err
 	}
 	jCopy := job
@@ -1172,10 +1259,10 @@ func (m *Manager) PauseJob(id string) error {
 		<-ar.done
 		return nil
 	}
-	if j.Status == StatusQueued {
+	if j.Status == StatusQueued || j.Status == StatusWaitingNetwork {
 		j.Status = StatusPaused
 		j.UpdatedAt = time.Now().Unix()
-		_ = m.store.SaveJob(*j)
+		_ = m.saveJobLocked(j.ID)
 	}
 	m.mu.Unlock()
 	return nil
@@ -1188,13 +1275,13 @@ func (m *Manager) ResumeJob(id string) error {
 	if !ok {
 		return fmt.Errorf("job %q not found", id)
 	}
-	if j.Status == StatusCompleted || j.Status == StatusActive {
+	if j.Status == StatusCompleted || j.Status == StatusActive || j.Status == StatusMuxing {
 		return nil
 	}
 	j.Status = StatusQueued
 	j.Error = ""
 	j.UpdatedAt = time.Now().Unix()
-	return m.store.SaveJob(*j)
+	return m.saveJobLocked(j.ID)
 }
 
 func (m *Manager) RetryJob(id string) error {
@@ -1218,10 +1305,11 @@ func (m *Manager) RefreshJob(ctx context.Context, id, newURL string, headers map
 	}
 	ar := m.runs[id]
 	jobSnap := *j
-	m.mu.Unlock()
-
 	if ar != nil {
 		ar.reason = "pause"
+	}
+	m.mu.Unlock()
+	if ar != nil {
 		ar.cancel()
 		<-ar.done
 		m.mu.Lock()
@@ -1250,24 +1338,13 @@ func (m *Manager) RefreshJob(ctx context.Context, id, newURL string, headers map
 	effectiveHeaders := headers
 	if len(effectiveHeaders) == 0 && jobSnap.HeadersEnc != "" {
 		if dec, decErr := security.UnprotectHeaders(jobSnap.HeadersEnc); decErr == nil {
-			effectiveHeaders = dec
+			effectiveHeaders = security.ScopedHeaders(jobSnap.URL, newURL, dec)
 		}
 	}
 
-	active, err := m.discoverFunc()
-	if err != nil || len(active) == 0 {
-		return Job{}, fmt.Errorf("no active physical IPv4 interface available")
-	}
-	var client *http.Client
-	for _, ifc := range active {
-		c, cErr := m.clientFactory(ifc, 12*time.Second)
-		if cErr == nil {
-			client = c
-			break
-		}
-	}
-	if client == nil {
-		return Job{}, fmt.Errorf("failed to initialize HTTP client for refresh verification")
+	client, err := m.RoutedHTTPClient(12 * time.Second)
+	if err != nil {
+		return Job{}, err
 	}
 	defer client.CloseIdleConnections()
 
@@ -1276,8 +1353,9 @@ func (m *Manager) RefreshJob(ctx context.Context, id, newURL string, headers map
 		return Job{}, err
 	}
 
-	var nextHeadersEnc = jobSnap.HeadersEnc
-	hasAuth := jobSnap.HasAuthHeaders
+	var nextHeadersEnc string
+	hasAuth := false
+	headers = effectiveHeaders
 	if len(headers) > 0 {
 		enc, encErr := security.ProtectHeaders(headers)
 		if encErr != nil {
@@ -1305,7 +1383,7 @@ func (m *Manager) RefreshJob(ctx context.Context, id, newURL string, headers map
 	j.Error = ""
 	j.UpdatedAt = time.Now().Unix()
 
-	if err := m.store.SaveJob(*j); err != nil {
+	if err := m.saveJobLocked(j.ID); err != nil {
 		return Job{}, err
 	}
 	return *j, nil
@@ -1357,14 +1435,18 @@ func (m *Manager) CancelJob(id string) error {
 	if j.Status != StatusCompleted {
 		j.Status = StatusCanceled
 		j.UpdatedAt = time.Now().Unix()
-		_ = m.store.SaveJob(*j)
+		_ = m.saveJobLocked(j.ID)
 	}
 	m.mu.Unlock()
 	return nil
 }
 
 func (m *Manager) DeleteJob(id string, deleteFiles bool) error {
-	_ = m.CancelJob(id)
+	if err := m.CancelJob(id); err != nil {
+		return err
+	}
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
 
 	m.mu.Lock()
 	j, ok := m.jobs[id]
@@ -1372,18 +1454,46 @@ func (m *Manager) DeleteJob(id string, deleteFiles bool) error {
 		m.mu.Unlock()
 		return fmt.Errorf("job %q not found", id)
 	}
-	finalPath := j.FinalPath
-	delete(m.jobs, id)
-	m.mu.Unlock()
-
-	if err := m.store.DeleteJob(id); err != nil {
-		return err
+	if m.runs[id] != nil {
+		m.mu.Unlock()
+		return errors.New("job restarted while deleting")
 	}
-	if deleteFiles && finalPath != "" {
-		partPath, dbPath := storage.StagingPaths(finalPath, id)
-		_ = os.Remove(storage.NormalizeLongPath(finalPath))
-		_ = os.Remove(storage.NormalizeLongPath(partPath))
-		_ = storage.RemoveSidecarFiles(dbPath)
+	snapshot := *j
+	delete(m.jobs, id)
+	delete(m.retries, id)
+	m.mu.Unlock()
+	restore := func(err error) error { m.mu.Lock(); m.jobs[id] = j; m.mu.Unlock(); return err }
+	if deleteFiles && snapshot.FinalPath != "" {
+		if snapshot.Status == StatusCompleted {
+			if err := storage.RemoveOwned(snapshot.FinalPath, snapshot.FileID); err != nil {
+				return restore(err)
+			}
+		}
+		part, db := storage.StagingPaths(snapshot.FinalPath, id)
+		// Never infer ownership of a partial from its name alone.
+		if _, err := os.Stat(db); err == nil {
+			journal, err := storage.OpenJournal(db)
+			if err != nil {
+				return restore(err)
+			}
+			rec, loadErr := journal.LoadDownload(id)
+			partID, idErr := journal.PartIdentity(id)
+			journal.Close()
+			if idErr != nil {
+				return restore(idErr)
+			}
+			if loadErr == nil && strings.EqualFold(rec.TempPath, part) {
+				if err := storage.RemoveOwned(part, partID); err != nil {
+					return restore(err)
+				}
+				if err := storage.RemoveSidecarFiles(db); err != nil {
+					return restore(err)
+				}
+			}
+		}
+	}
+	if err := m.store.DeleteJob(id); err != nil {
+		return restore(err)
 	}
 	return nil
 }
@@ -1397,14 +1507,14 @@ func (m *Manager) ReorderJob(id string, priority int) error {
 	}
 	j.Priority = priority
 	j.UpdatedAt = time.Now().Unix()
-	return m.store.SaveJob(*j)
+	return m.saveJobLocked(j.ID)
 }
 
 func (m *Manager) PauseAll() {
 	m.mu.Lock()
 	var ids []string
 	for id, j := range m.jobs {
-		if j.Status == StatusActive || j.Status == StatusQueued {
+		if j.Status == StatusActive || j.Status == StatusQueued || j.Status == StatusWaitingNetwork {
 			ids = append(ids, id)
 		}
 	}
@@ -1423,6 +1533,13 @@ func (m *Manager) ListJobs() []Job {
 		out = append(out, *j)
 	}
 	sort.Slice(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if (a.Status == StatusCompleted) != (b.Status == StatusCompleted) {
+			return a.Status != StatusCompleted
+		}
+		if a.Status == StatusCompleted && a.CompletedAt != b.CompletedAt {
+			return a.CompletedAt > b.CompletedAt
+		}
 		if out[i].CreatedAt != out[j].CreatedAt {
 			return out[i].CreatedAt > out[j].CreatedAt
 		}
@@ -1852,7 +1969,7 @@ func (m *Manager) AddMediaJob(ctx context.Context, req AddMediaJobRequest) (Job,
 			}
 		}
 	}
-	specBytes, err := json.Marshal(spec)
+	specBytes, err := sealMediaPlan(spec)
 	if err != nil {
 		return Job{}, err
 	}
@@ -1933,7 +2050,7 @@ func (m *Manager) AddMediaJob(ctx context.Context, req AddMediaJobRequest) (Job,
 		MediaKind:        info.DirectKind,
 		ConvertPreset:    string(preset),
 		UseChromeTLS:     req.UseChromeTLS,
-		MediaSpecJSON:    string(specBytes),
+		MediaSpecJSON:    specBytes,
 		CreatedAt:        now,
 		UpdatedAt:        now,
 	}
@@ -1946,6 +2063,28 @@ func (m *Manager) AddMediaJob(ctx context.Context, req AddMediaJobRequest) (Job,
 	return job, nil
 }
 
+func sealMediaPlan(spec MediaJobSpec) (string, error) {
+	strip := func(f *media.MediaFormat) *media.MediaFormat {
+		if f == nil {
+			return nil
+		}
+		copy := *f
+		copy.HTTPHeaders = nil
+		return &copy
+	}
+	spec.VideoFormat = strip(spec.VideoFormat)
+	spec.AudioFormat = strip(spec.AudioFormat)
+	raw, err := json.Marshal(spec)
+	if err != nil {
+		return "", err
+	}
+	enc, err := security.ProtectString(string(raw))
+	if err != nil {
+		return "", err
+	}
+	return "dpapi:" + enc, nil
+}
+
 func (m *Manager) executeMediaJob(
 	job *Job,
 	ar *activeRun,
@@ -1956,7 +2095,16 @@ func (m *Manager) executeMediaJob(
 	hdrs map[string]string,
 ) {
 	var spec MediaJobSpec
-	if err := json.Unmarshal([]byte(job.MediaSpecJSON), &spec); err != nil {
+	plan := job.MediaSpecJSON
+	if strings.HasPrefix(plan, "dpapi:") {
+		plain, err := security.UnprotectString(strings.TrimPrefix(plan, "dpapi:"))
+		if err != nil {
+			m.finishJobRun(job.ID, ar, nil, err)
+			return
+		}
+		plan = plain
+	}
+	if err := json.Unmarshal([]byte(plan), &spec); err != nil {
 		m.finishJobRun(job.ID, ar, nil, fmt.Errorf("invalid media spec: %w", err))
 		return
 	}
@@ -1978,7 +2126,7 @@ func (m *Manager) executeMediaJob(
 			j.UpdatedAt = time.Now().Unix()
 			if time.Since(lastPersist) >= 2*time.Second {
 				lastPersist = time.Now()
-				_ = m.store.SaveJob(*j)
+				_ = m.saveJobLocked(j.ID)
 			}
 		}
 		m.mu.Unlock()
@@ -1991,34 +2139,31 @@ func (m *Manager) executeMediaJob(
 		mon = m.monitor
 	}
 
-	runMediaTrack := func(trackID, trackURL, protocol, outTarget string) (int64, int64, error) {
-		trackHdrs := make(map[string]string, len(hdrs))
-		for k, v := range hdrs {
-			trackHdrs[k] = v
-		}
-
+	runMediaTrack := func(trackID, trackURL, protocol, outTarget string) (*engine.Result, error) {
+		trackHdrs := security.ScopedHeaders(job.URL, trackURL, hdrs)
 		if protocol == "m3u8_native" || strings.HasSuffix(strings.ToLower(strings.Split(trackURL, "?")[0]), ".m3u8") {
 			client, cErr := cf(specs[0].Interface, 15*time.Second)
 			if cErr != nil {
-				return 0, 0, cErr
+				return nil, cErr
 			}
 			pl, pErr := media.FetchHLSPlaylist(ar.ctx, client, trackURL, trackHdrs)
 			client.CloseIdleConnections()
 			if pErr != nil {
-				return 0, 0, pErr
+				return nil, pErr
 			}
 			if pl.IsMaster && len(pl.Variants) > 0 {
 				client2, c2Err := cf(specs[0].Interface, 15*time.Second)
 				if c2Err != nil {
-					return 0, 0, c2Err
+					return nil, c2Err
 				}
-				pl, pErr = media.FetchHLSPlaylist(ar.ctx, client2, pl.Variants[0].URL, trackHdrs)
+				pl, pErr = media.FetchHLSPlaylist(ar.ctx, client2, pl.Variants[0].URL, security.ScopedHeaders(trackURL, pl.Variants[0].URL, trackHdrs))
 				client2.CloseIdleConnections()
 				if pErr != nil {
-					return 0, 0, pErr
+					return nil, pErr
 				}
 			}
 			sRes, sErr := media.RunSegmentedDownload(ar.ctx, media.SegmentRunConfig{
+				OriginURL:            trackURL,
 				JobID:                trackID,
 				Title:                spec.Title,
 				OutputPath:           outTarget,
@@ -2035,20 +2180,20 @@ func (m *Manager) executeMediaJob(
 				OnProgress:           emitProg,
 			})
 			if sErr != nil {
-				return 0, 0, sErr
+				return nil, sErr
 			}
-			return sRes.TotalBytes, sRes.ResumedBytes, nil
+			return &engine.Result{TotalSize: sRes.TotalBytes, DownloadedBytes: sRes.TotalBytes, ResumedBytes: sRes.ResumedBytes, FinalPath: sRes.FinalPath, FileID: sRes.FileID}, nil
 		}
 
 		if protocol == "http_dash_segments" || strings.HasSuffix(strings.ToLower(strings.Split(trackURL, "?")[0]), ".mpd") {
 			client, cErr := cf(specs[0].Interface, 15*time.Second)
 			if cErr != nil {
-				return 0, 0, cErr
+				return nil, cErr
 			}
 			mpd, dErr := media.FetchDASHManifest(ar.ctx, client, trackURL, trackHdrs)
 			client.CloseIdleConnections()
 			if dErr != nil {
-				return 0, 0, dErr
+				return nil, dErr
 			}
 			var rep *media.DASHRepresentation
 			for i := range mpd.Representations {
@@ -2062,6 +2207,7 @@ func (m *Manager) executeMediaJob(
 				rep = &mpd.Representations[0]
 			}
 			sRes, sErr := media.RunSegmentedDownload(ar.ctx, media.SegmentRunConfig{
+				OriginURL:            trackURL,
 				JobID:                trackID,
 				Title:                spec.Title,
 				OutputPath:           outTarget,
@@ -2078,9 +2224,9 @@ func (m *Manager) executeMediaJob(
 				OnProgress:           emitProg,
 			})
 			if sErr != nil {
-				return 0, 0, sErr
+				return nil, sErr
 			}
-			return sRes.TotalBytes, sRes.ResumedBytes, nil
+			return &engine.Result{TotalSize: sRes.TotalBytes, DownloadedBytes: sRes.TotalBytes, ResumedBytes: sRes.ResumedBytes, FinalPath: sRes.FinalPath, FileID: sRes.FileID}, nil
 		}
 
 		dRes, dErr := engine.Download(ar.ctx, engine.Config{
@@ -2099,9 +2245,9 @@ func (m *Manager) executeMediaJob(
 			OnProgress:           emitProg,
 		})
 		if dErr != nil {
-			return 0, 0, dErr
+			return nil, dErr
 		}
-		return dRes.TotalSize, dRes.ResumedBytes, nil
+		return dRes, nil
 	}
 
 	preset := media.ConvertPreset(spec.ConvertPreset)
@@ -2125,57 +2271,57 @@ func (m *Manager) executeMediaJob(
 			m.finishJobRun(job.ID, ar, nil, fmt.Errorf("no selected format in media spec"))
 			return
 		}
-		dl, resB, err := runMediaTrack(job.ID, fmtObj.URL, fmtObj.Protocol, job.FinalPath)
-		if err != nil {
-			m.finishJobRun(job.ID, ar, nil, err)
-			return
+		result, err := runMediaTrack(job.ID, fmtObj.URL, fmtObj.Protocol, job.FinalPath)
+		if err == nil {
+			result.SHA256, _ = sha256File(result.FinalPath)
 		}
-		sum, _ := sha256File(job.FinalPath)
-		m.finishJobRun(job.ID, ar, &engine.Result{
-			FinalPath:       job.FinalPath,
-			TotalSize:       dl,
-			DownloadedBytes: dl,
-			ResumedBytes:    resB,
-			SHA256:          sum,
-		}, nil)
+		m.finishJobRun(job.ID, ar, result, err)
 		return
 	}
 
-	// Verify FFmpeg exists before spending bandwidth on separate A/V tracks unless already present.
 	ffmpegPath, _, hasFFmpeg := media.ResolveTool("ffmpeg")
 	if !hasFFmpeg {
 		m.finishJobRun(job.ID, ar, nil, fmt.Errorf("%w: ffmpeg required to remux/convert (%s)", media.ErrToolNotFound, media.WingetInstallHint))
 		return
 	}
 
+	stage, release, err := media.OpenStage(filepath.Dir(job.FinalPath), "mux:"+job.ID)
+	if err != nil {
+		m.finishJobRun(job.ID, ar, nil, err)
+		return
+	}
+	published := false
+	defer func() { release(published) }()
 	if spec.VideoFormat != nil {
-		videoPath = job.FinalPath + ".video.tmp"
-		dl, resB, err := runMediaTrack(job.ID+"-v", spec.VideoFormat.URL, spec.VideoFormat.Protocol, videoPath)
+		videoPath = filepath.Join(stage, "video.tmp")
+		track, err := runMediaTrack(job.ID+"-v", spec.VideoFormat.URL, spec.VideoFormat.Protocol, videoPath)
 		if err != nil {
 			m.finishJobRun(job.ID, ar, nil, err)
 			return
 		}
-		totalDL += dl
-		totalResumed += resB
+		videoPath = track.FinalPath
+		totalDL += track.DownloadedBytes
+		totalResumed += track.ResumedBytes
 	}
 	if spec.AudioFormat != nil {
-		audioPath = job.FinalPath + ".audio.tmp"
-		dl, resB, err := runMediaTrack(job.ID+"-a", spec.AudioFormat.URL, spec.AudioFormat.Protocol, audioPath)
+		audioPath = filepath.Join(stage, "audio.tmp")
+		track, err := runMediaTrack(job.ID+"-a", spec.AudioFormat.URL, spec.AudioFormat.Protocol, audioPath)
 		if err != nil {
 			m.finishJobRun(job.ID, ar, nil, err)
 			return
 		}
-		totalDL += dl
-		totalResumed += resB
+		audioPath = track.FinalPath
+		totalDL += track.DownloadedBytes
+		totalResumed += track.ResumedBytes
 	}
 	if spec.SubtitleURL != "" {
 		subExt := spec.SubtitleExt
 		if subExt == "" {
 			subExt = "vtt"
 		}
-		subPath = job.FinalPath + ".sub." + subExt
-		if _, _, sErr := runMediaTrack(job.ID+"-s", spec.SubtitleURL, "https", subPath); sErr != nil {
-			subPath = "" // subtitle download failure should not abort completed video/audio
+		target := filepath.Join(stage, storage.SanitizeFilename("subtitle."+subExt))
+		if track, sErr := runMediaTrack(job.ID+"-s", spec.SubtitleURL, "https", target); sErr == nil {
+			subPath = track.FinalPath
 		}
 	}
 
@@ -2184,7 +2330,7 @@ func (m *Manager) executeMediaJob(
 		j.Status = StatusMuxing
 		j.SpeedBps = 0
 		j.MuxProgress = 0
-		_ = m.store.SaveJob(*j)
+		_ = m.saveJobLocked(j.ID)
 	}
 	m.mu.Unlock()
 
@@ -2193,8 +2339,8 @@ func (m *Manager) executeMediaJob(
 		subs = append(subs, media.SubtitleInput{Lang: spec.SubtitleLang, Path: subPath})
 	}
 
-	muxTmpOut := job.FinalPath + ".mux.tmp" + filepath.Ext(job.FinalPath)
-	err := media.RemuxOrConvert(ar.ctx, media.FFmpegOptions{
+	muxTmpOut := filepath.Join(stage, "mux.tmp"+filepath.Ext(job.FinalPath))
+	err = media.RemuxOrConvert(ar.ctx, media.FFmpegOptions{
 		FFmpegPath:       ffmpegPath,
 		VideoInput:       videoPath,
 		AudioInput:       audioPath,
@@ -2216,28 +2362,20 @@ func (m *Manager) executeMediaJob(
 		return
 	}
 
-	if err := storage.AtomicFinalize(muxTmpOut, job.FinalPath); err != nil {
+	finalPath, fileID, err := storage.FinalizeUnique(muxTmpOut, job.FinalPath)
+	if err != nil {
 		m.finishJobRun(job.ID, ar, nil, err)
 		return
 	}
-	if videoPath != "" {
-		_ = os.Remove(videoPath)
-	}
-	if audioPath != "" {
-		_ = os.Remove(audioPath)
-	}
-	if subPath != "" {
-		_ = os.Remove(subPath)
-	}
-
-	finalStat, _ := os.Stat(job.FinalPath)
+	published = true
+	finalStat, _ := os.Stat(finalPath)
 	finalSize := totalDL
 	if finalStat != nil {
 		finalSize = finalStat.Size()
 	}
-	sum, _ := sha256File(job.FinalPath)
+	sum, _ := sha256File(finalPath)
 	m.finishJobRun(job.ID, ar, &engine.Result{
-		FinalPath:       job.FinalPath,
+		FinalPath: finalPath, FileID: fileID,
 		TotalSize:       finalSize,
 		DownloadedBytes: totalDL,
 		ResumedBytes:    totalResumed,
@@ -2293,7 +2431,7 @@ func (m *Manager) UpdateJobOptions(id string, patch JobOptionsPatch) (Job, error
 		j.MaxRetries = *patch.MaxRetries
 	}
 	j.UpdatedAt = time.Now().Unix()
-	if err := m.store.SaveJob(*j); err != nil {
+	if err := m.saveJobLocked(j.ID); err != nil {
 		return Job{}, err
 	}
 	return *j, nil
@@ -2319,9 +2457,13 @@ func (m *Manager) runCompletionAction(action, finalPath string) {
 	case "", "none", "notify", "show_complete":
 		return
 	case "open_file":
-		m.invokeOpenPath("file", finalPath)
+		if err := m.invokeOpenPath("file", finalPath); err != nil {
+			log.Printf("completion action: %v", err)
+		}
 	case "open_folder":
-		m.invokeOpenPath("folder", finalPath)
+		if err := m.invokeOpenPath("folder", finalPath); err != nil {
+			log.Printf("completion action: %v", err)
+		}
 	case "sleep":
 		st := m.GetSettings()
 		exec := m.powerExec
@@ -2335,19 +2477,14 @@ func (m *Manager) runCompletionAction(action, finalPath string) {
 	}
 }
 
-func (m *Manager) invokeOpenPath(mode, targetPath string) {
+func (m *Manager) invokeOpenPath(mode, targetPath string) error {
 	if m.openPathFunc != nil {
-		_ = m.openPathFunc(mode, targetPath)
-		return
-	}
-	if runtime.GOOS != "windows" {
-		return
+		return m.openPathFunc(mode, targetPath)
 	}
 	if mode == "folder" {
-		_ = exec.Command("explorer.exe", "/select,"+targetPath).Start()
-	} else {
-		_ = exec.Command("cmd.exe", "/C", "start", "", targetPath).Start()
+		return winshell.ShowInFolder(targetPath)
 	}
+	return winshell.Open(targetPath)
 }
 
 // OpenJobFolder opens the containing folder (highlighting final_path on Windows).
@@ -2359,8 +2496,7 @@ func (m *Manager) OpenJobFolder(id string) error {
 	if j.FinalPath == "" {
 		return fmt.Errorf("job %q has no file path", id)
 	}
-	m.invokeOpenPath("folder", j.FinalPath)
-	return nil
+	return m.invokeOpenPath("folder", j.FinalPath)
 }
 
 func (m *Manager) ListCategories() ([]CategoryRule, error) {
@@ -2423,7 +2559,7 @@ func (m *Manager) ReorderQueueJobs(queueID string, jobIDs []string) error {
 		}
 		j.Priority = base - idx*10
 		j.UpdatedAt = time.Now().Unix()
-		if err := m.store.SaveJob(*j); err != nil {
+		if err := m.saveJobLocked(j.ID); err != nil {
 			return err
 		}
 	}

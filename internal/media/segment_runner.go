@@ -16,19 +16,20 @@ import (
 	"sync/atomic"
 	"time"
 
-	_ "modernc.org/sqlite"
-
 	"github.com/nexora-dl/nexora/internal/dialer"
 	"github.com/nexora-dl/nexora/internal/engine"
 	"github.com/nexora-dl/nexora/internal/netif"
 	"github.com/nexora-dl/nexora/internal/scheduler"
+	"github.com/nexora-dl/nexora/internal/security"
 	"github.com/nexora-dl/nexora/internal/storage"
+	_ "modernc.org/sqlite"
 )
 
 var castagnoliTable = crc32.MakeTable(crc32.Castagnoli)
 
 // SegmentRunConfig configures crash-safe multi-interface HLS/DASH segment execution.
 type SegmentRunConfig struct {
+	OriginURL            string
 	JobID                string
 	Title                string
 	OutputPath           string
@@ -49,6 +50,7 @@ type SegmentRunConfig struct {
 
 // SegmentRunResult summarizes a completed multi-interface HLS/DASH segment run.
 type SegmentRunResult struct {
+	FileID            string            `json:"-"`
 	FinalPath         string            `json:"final_path"`
 	TotalSegments     int               `json:"total_segments"`
 	ResumedSegments   int               `json:"resumed_segments"`
@@ -114,11 +116,12 @@ func RunSegmentedDownload(ctx context.Context, cfg SegmentRunConfig) (*SegmentRu
 	if jobKey == "" {
 		jobKey = storage.DownloadID(cfg.Segments[0].URL, absOut)
 	}
-	segDir := filepath.Join(filepath.Dir(absOut), ".nexora.segs."+jobKey)
-	if err := os.MkdirAll(segDir, 0o755); err != nil {
-		return nil, fmt.Errorf("create segment staging dir: %w", err)
+	segDir, release, err := OpenStage(filepath.Dir(absOut), "segments:"+jobKey)
+	if err != nil {
+		return nil, err
 	}
-
+	finished := false
+	defer func() { release(finished) }()
 	db, err := openSegmentJournal(filepath.Join(segDir, "segments.db"))
 	if err != nil {
 		return nil, err
@@ -159,7 +162,7 @@ func RunSegmentedDownload(ctx context.Context, cfg SegmentRunConfig) (*SegmentRu
 		runtimes = append(runtimes, &segIfaceState{
 			id:     spec.Interface.StableID(),
 			spec:   specCopy,
-			client: client,
+			client: security.ScopedClient(client, cfg.OriginURL),
 			bucket: scheduler.NewTokenBucket(spec.RateLimitBytesPerSec),
 		})
 	}
@@ -531,7 +534,7 @@ func RunSegmentedDownload(ctx context.Context, cfg SegmentRunConfig) (*SegmentRu
 	}
 	mu.Unlock()
 
-	partPath := storage.TempPathFor(absOut)
+	partPath := filepath.Join(segDir, "assembled.part")
 	totalOutBytes, sha, err := assembleSegments(partPath, initPath, segDir, totalSegs, cfg.InitSegment != nil, cfg.ComputeSHA256)
 	if err != nil {
 		return nil, err
@@ -540,10 +543,11 @@ func RunSegmentedDownload(ctx context.Context, cfg SegmentRunConfig) (*SegmentRu
 	if err := db.Close(); err == nil {
 		dbClosed = true
 	}
-	if err := storage.AtomicFinalize(partPath, absOut); err != nil {
+	finalPath, fileID, err := storage.FinalizeUnique(partPath, absOut)
+	if err != nil {
 		return nil, err
 	}
-	_ = os.RemoveAll(segDir)
+	finished = true
 
 	emitProgress()
 
@@ -560,7 +564,7 @@ func RunSegmentedDownload(ctx context.Context, cfg SegmentRunConfig) (*SegmentRu
 	}
 
 	return &SegmentRunResult{
-		FinalPath:         absOut,
+		FinalPath: finalPath, FileID: fileID,
 		TotalSegments:     totalSegs,
 		ResumedSegments:   resumedSegs,
 		TotalBytes:        totalOutBytes,
@@ -592,6 +596,7 @@ func fetchDecryptWriteSegment(
 			return 0, err
 		}
 		applyHeaders(req, headers)
+		req.Header.Set("Accept-Encoding", "identity")
 		if seg.ByteLength > 0 {
 			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", seg.ByteStart, seg.ByteStart+seg.ByteLength-1))
 		}
@@ -610,7 +615,7 @@ func fetchDecryptWriteSegment(
 		}
 
 		lr := scheduler.NewLimitedReader(ctx, resp.Body, rt.bucket, globalBucket)
-		raw, readErr := io.ReadAll(io.LimitReader(lr, 128*1024*1024))
+		raw, readErr := readSegment(resp, lr, seg, 128<<20)
 		_ = resp.Body.Close()
 		if readErr != nil {
 			lastErr = readErr
@@ -640,12 +645,46 @@ func fetchDecryptWriteSegment(
 	return 0, lastErr
 }
 
+func readSegment(resp *http.Response, body io.Reader, seg MediaSegment, limit int64) ([]byte, error) {
+	expected := resp.ContentLength
+	if seg.ByteLength < 0 || seg.ByteStart < 0 {
+		return nil, fmt.Errorf("invalid segment bounds")
+	}
+	if seg.ByteLength > 0 {
+		start, end, total, err := engine.ParseContentRange(resp.Header.Get("Content-Range"))
+		if resp.StatusCode != http.StatusPartialContent || err != nil || start != seg.ByteStart || end < start || end >= total || end-start != seg.ByteLength-1 {
+			return nil, fmt.Errorf("invalid segment Content-Range %q (HTTP %d)", resp.Header.Get("Content-Range"), resp.StatusCode)
+		}
+		if expected >= 0 && expected != seg.ByteLength {
+			return nil, fmt.Errorf("segment Content-Length mismatch")
+		}
+		expected = seg.ByteLength
+	} else if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("unexpected segment status %d", resp.StatusCode)
+	}
+	if expected > limit {
+		return nil, fmt.Errorf("segment exceeds size limit")
+	}
+	if expected >= 0 {
+		limit = expected
+	}
+	data, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit || expected >= 0 && int64(len(data)) != expected {
+		return nil, fmt.Errorf("segment body length mismatch: %d bytes", len(data))
+	}
+	return data, nil
+}
+
 func downloadInitSegment(ctx context.Context, client *http.Client, seg *MediaSegment, headers map[string]string, dstPath string) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, seg.URL, nil)
 	if err != nil {
 		return err
 	}
 	applyHeaders(req, headers)
+	req.Header.Set("Accept-Encoding", "identity")
 	if seg.ByteLength > 0 {
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", seg.ByteStart, seg.ByteStart+seg.ByteLength-1))
 	}
@@ -657,7 +696,7 @@ func downloadInitSegment(ctx context.Context, client *http.Client, seg *MediaSeg
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 		return fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
+	data, err := readSegment(resp, resp.Body, *seg, 16<<20)
 	if err != nil {
 		return err
 	}

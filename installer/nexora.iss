@@ -44,6 +44,7 @@ Name: "addtopath"; Description: "Add Nexora CLI (`nexora.exe`) to your user PATH
 Name: "runonstartup"; Description: "Start Nexora background daemon automatically when Windows starts"; GroupDescription: "System Integration:"; Flags: unchecked
 
 [Files]
+Source: "..\bin\nexora.exe"; DestName: "nexora-stop.exe"; Flags: dontcopy
 Source: "..\bin\nexora.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\bin\nexora-gui.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
@@ -78,25 +79,15 @@ const
 function StopRunningNexora(): Boolean;
 var
   Res: Integer;
-  ScriptPath, ScriptText, Params: String;
+  Helper: String;
 begin
-  ScriptPath := ExpandConstant('{tmp}\nexora-stop-installed.ps1');
-  ScriptText :=
-    'param([string]$InstallDir)' + #13#10 +
-    '$ErrorActionPreference = "Stop"' + #13#10 +
-    '$targets = @([IO.Path]::GetFullPath((Join-Path $InstallDir "nexora.exe")), [IO.Path]::GetFullPath((Join-Path $InstallDir "nexora-gui.exe")))' + #13#10 +
-    'function installed { Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and ($targets -contains $_.ExecutablePath) } }' + #13#10 +
-    '$infoPath = Join-Path $env:LOCALAPPDATA "Nexora\daemon.json"' + #13#10 +
-    'if (Test-Path -LiteralPath $infoPath) {' + #13#10 +
-    '  try { $info = Get-Content -LiteralPath $infoPath -Raw | ConvertFrom-Json; $proc = installed | Where-Object { $_.ProcessId -eq $info.pid -and $_.ExecutablePath -ieq $targets[0] }; if ($proc) { Invoke-RestMethod -Method Post -Uri ("http://127.0.0.1:{0}/api/v1/shutdown" -f [int]$info.port) -Headers @{ Authorization = "Bearer " + $info.token } -TimeoutSec 3 | Out-Null } } catch { }' + #13#10 +
-    '}' + #13#10 +
-    '$until = (Get-Date).AddSeconds(8); do { $remaining = @(installed); if ($remaining.Count -eq 0) { exit 0 }; Start-Sleep -Milliseconds 200 } while ((Get-Date) -lt $until)' + #13#10 +
-    'foreach ($p in $remaining) { $current = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $p.ProcessId); if ($current -and $current.ExecutablePath -and ($targets -contains $current.ExecutablePath)) { Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop } }' + #13#10 +
-    'Start-Sleep -Milliseconds 500; if (@(installed).Count -ne 0) { exit 1 }; exit 0';
+  Helper := ExpandConstant('{app}\nexora.exe');
+  if not IsUninstaller then begin
+    ExtractTemporaryFile('nexora-stop.exe');
+    Helper := ExpandConstant('{tmp}\nexora-stop.exe');
+  end;
   Result := False;
-  if not SaveStringToFile(ScriptPath, ScriptText, False) then Exit;
-  Params := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + ScriptPath + '" "' + ExpandConstant('{app}') + '"';
-  if Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Params, '', SW_HIDE, ewWaitUntilTerminated, Res) then
+  if Exec(Helper, 'stop-daemon --install-dir "' + ExpandConstant('{app}') + '"', '', SW_HIDE, ewWaitUntilTerminated, Res) then
     Result := Res = 0;
 end;
 

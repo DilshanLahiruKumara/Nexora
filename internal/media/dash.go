@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/nexora-dl/nexora/internal/security"
 )
 
 // DASHRepresentation represents one selectable video or audio representation
@@ -49,13 +51,13 @@ type xmlPeriod struct {
 }
 
 type xmlAdaptationSet struct {
-	ContentType       string                `xml:"contentType,attr"`
-	MimeType          string                `xml:"mimeType,attr"`
-	Codecs            string                `xml:"codecs,attr"`
-	BaseURL           []string              `xml:"BaseURL"`
-	ContentProtection []xmlContentProtect   `xml:"ContentProtection"`
-	SegmentTemplate   *xmlSegmentTemplate   `xml:"SegmentTemplate"`
-	Representations   []xmlRepresentation   `xml:"Representation"`
+	ContentType       string              `xml:"contentType,attr"`
+	MimeType          string              `xml:"mimeType,attr"`
+	Codecs            string              `xml:"codecs,attr"`
+	BaseURL           []string            `xml:"BaseURL"`
+	ContentProtection []xmlContentProtect `xml:"ContentProtection"`
+	SegmentTemplate   *xmlSegmentTemplate `xml:"SegmentTemplate"`
+	Representations   []xmlRepresentation `xml:"Representation"`
 }
 
 type xmlContentProtect struct {
@@ -92,10 +94,10 @@ type xmlSegmentTimeline struct {
 }
 
 type xmlTimelineS struct {
-	T int64  `xml:"t,attr"`
-	HasT bool `xml:"-"`
-	D int64  `xml:"d,attr"`
-	R int64  `xml:"r,attr"`
+	T    int64 `xml:"t,attr"`
+	HasT bool  `xml:"-"`
+	D    int64 `xml:"d,attr"`
+	R    int64 `xml:"r,attr"`
 }
 
 func (s *xmlTimelineS) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
@@ -157,7 +159,7 @@ func FetchDASHManifest(ctx context.Context, client *http.Client, rawURL string, 
 		return nil, err
 	}
 	applyHeaders(req, headers)
-	resp, err := client.Do(req)
+	resp, err := security.ScopedClient(client, rawURL).Do(req)
 	if err != nil {
 		return nil, err
 	}

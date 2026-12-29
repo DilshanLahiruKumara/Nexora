@@ -77,6 +77,7 @@ func OpenStore(dbPath string) (*Store, error) {
 	}
 
 	const schema = `
+CREATE TABLE IF NOT EXISTS torrent_files (job_id TEXT, path TEXT, identity TEXT NOT NULL, PRIMARY KEY(job_id,path));
 CREATE TABLE IF NOT EXISTS torrents (
 	id                 TEXT PRIMARY KEY,
 	info_hash          TEXT NOT NULL,
@@ -200,6 +201,6 @@ FROM torrents ORDER BY created_at DESC;`)
 }
 
 func (s *Store) Delete(id string) error {
-	_, err := s.db.Exec(`DELETE FROM torrents WHERE id = ?;`, id)
+	_, err := s.db.Exec(`DELETE FROM torrents WHERE id = ?1; DELETE FROM torrent_files WHERE job_id=?1;`, id)
 	return err
 }

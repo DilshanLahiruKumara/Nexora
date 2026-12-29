@@ -169,6 +169,7 @@ func TestManagerLifecycleAutoCategorizeAndSchedule(t *testing.T) {
 
 	// Enable post-queue dry-run shutdown hook and preflight check.
 	cur := mgr.GetSettings()
+	cur.AutoCategorize = true
 	cur.PostQueueAction = ActionShutdown
 	cur.AllowPowerActions = true
 	if _, err := mgr.UpdateSettings(cur); err != nil {
