@@ -28,12 +28,22 @@ var ErrLinkExpired = errors.New("download link expired")
 // partially downloaded file's size or 64 KiB sample-block SHA-256.
 var ErrRefreshIdentityMismatch = errors.New("refreshed URL does not match existing download")
 
+type ResumeCapability string
+
+const (
+	ResumeUnknown      ResumeCapability = "unknown"
+	ResumeAdvertised   ResumeCapability = "advertised"
+	ResumeVerified     ResumeCapability = "verified"
+	ResumeSingleStream ResumeCapability = "single_stream"
+)
+
 // PreflightInfo captures server capabilities and file identity metadata.
 type PreflightInfo struct {
 	OriginalURL        string
 	ResolvedURL        string
 	TotalSize          int64 // -1 if unknown
 	SupportsRange      bool
+	ResumeCapability   ResumeCapability
 	ETag               string
 	LastModified       string
 	ContentDisposition string
@@ -65,7 +75,12 @@ func PreflightWithHeaders(ctx context.Context, client *http.Client, rawURL strin
 	if err != nil {
 		return nil, fmt.Errorf("preflight GET range=0-0: %w", err)
 	}
-	_, _ = io.CopyN(io.Discard, resp.Body, 4096)
+	// A verified bytes=0-0 response contains exactly one byte.
+	var sampleBytes int64
+	var sampleErr error
+	if resp.StatusCode == http.StatusPartialContent {
+		sampleBytes, sampleErr = io.CopyN(io.Discard, resp.Body, 2)
+	}
 	_ = resp.Body.Close()
 
 	resolved := rawURL
@@ -74,6 +89,7 @@ func PreflightWithHeaders(ctx context.Context, client *http.Client, rawURL strin
 	}
 
 	info := &PreflightInfo{
+		ResumeCapability:   ResumeSingleStream,
 		OriginalURL:        rawURL,
 		ResolvedURL:        resolved,
 		TotalSize:          -1,
@@ -85,7 +101,8 @@ func PreflightWithHeaders(ctx context.Context, client *http.Client, rawURL strin
 	switch resp.StatusCode {
 	case http.StatusPartialContent:
 		start, end, total, crErr := ParseContentRange(resp.Header.Get("Content-Range"))
-		if crErr == nil && start == 0 && end == 0 && total > 0 {
+		if crErr == nil && start == 0 && end == 0 && total > 0 && sampleBytes == 1 && errors.Is(sampleErr, io.EOF) {
+			info.ResumeCapability = ResumeVerified
 			info.TotalSize = total
 			info.SupportsRange = true
 		} else if total > 0 {
@@ -148,13 +165,20 @@ func preflightHEAD(ctx context.Context, client *http.Client, rawURL string, head
 
 	cd := strings.TrimSpace(resp.Header.Get("Content-Disposition"))
 	acceptRanges := strings.ToLower(strings.TrimSpace(resp.Header.Get("Accept-Ranges")))
-	supportsRange := strings.Contains(acceptRanges, "bytes") && resp.ContentLength > 0
+	capability := ResumeUnknown
+	for _, unit := range strings.Split(acceptRanges, ",") {
+		if strings.TrimSpace(unit) == "bytes" {
+			capability = ResumeAdvertised
+		}
+	}
+	supportsRange := capability == ResumeAdvertised && resp.ContentLength > 0
 
 	return &PreflightInfo{
 		OriginalURL:        rawURL,
 		ResolvedURL:        resolved,
 		TotalSize:          resp.ContentLength,
 		SupportsRange:      supportsRange,
+		ResumeCapability:   capability,
 		ETag:               strings.TrimSpace(resp.Header.Get("ETag")),
 		LastModified:       strings.TrimSpace(resp.Header.Get("Last-Modified")),
 		ContentDisposition: cd,

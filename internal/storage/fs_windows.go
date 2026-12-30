@@ -135,6 +135,108 @@ func publish(tempPath, finalPath string) (string, error) {
 	return id, nil
 }
 
+// protectedDirs lists folders Nexora must never re-stamp. A variable so tests
+// can substitute temporary directories.
+var protectedDirs = func() ([]string, error) {
+	var out []string
+	for _, id := range []*windows.KNOWNFOLDERID{windows.FOLDERID_Downloads, windows.FOLDERID_Profile} {
+		dir, err := windows.KnownFolderPath(id, 0)
+		if err != nil {
+			return nil, err
+		}
+		if !filepath.IsAbs(dir) {
+			return nil, errors.New("invalid known folder")
+		}
+		out = append(out, filepath.Clean(dir))
+	}
+	return out, nil
+}
+
+// pathWithin reports whether path is dir itself or lies underneath it.
+func pathWithin(path, dir string) bool {
+	rel, err := filepath.Rel(dir, path)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, `..\`)
+}
+
+// TouchDirChain sets LastWriteTime to now on the folders from finalPath's parent
+// up to and including baseDir. NTFS only updates the immediate parent, which
+// leaves the download root looking stale in Explorer. It does nothing when
+// finalPath is outside baseDir, or when baseDir is a volume root or contains
+// Downloads or the user profile.
+func TouchDirChain(finalPath, baseDir string) error {
+	if !filepath.IsAbs(finalPath) || !filepath.IsAbs(baseDir) {
+		return nil
+	}
+	base := filepath.Clean(baseDir)
+	dir := filepath.Dir(filepath.Clean(finalPath))
+	volume := filepath.VolumeName(base)
+	// Only local drive paths. Reject device namespaces, UNC and drive roots.
+	if len(volume) != 2 || base == volume+"\\" || !pathWithin(dir, base) {
+		return nil
+	}
+	protected, err := protectedDirs()
+	if err != nil {
+		return err
+	}
+	for _, p := range protected {
+		if pathWithin(p, base) {
+			return nil
+		}
+	}
+
+	// Pin ancestors too. OPEN_REPARSE_POINT only protects the last component
+	// of each CreateFile call. Never modify anything until all checks pass.
+	var managed []windows.Handle
+	current := volume + "\\"
+	for _, part := range strings.Split(dir[len(current):], "\\") {
+		if part == "" || strings.TrimRight(part, " .") != part || !filepath.IsLocal(part) {
+			return nil
+		}
+		current = filepath.Join(current, part)
+		access := uint32(windows.FILE_READ_ATTRIBUTES)
+		touch := pathWithin(current, base)
+		if touch {
+			access |= windows.FILE_WRITE_ATTRIBUTES
+		}
+		p, err := windows.UTF16PtrFromString(NormalizeLongPath(current))
+		if err != nil {
+			return err
+		}
+		h, err := windows.CreateFile(p, access, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+		if err != nil {
+			return err
+		}
+		defer windows.CloseHandle(h)
+		var info windows.ByHandleFileInformation
+		if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+			return err
+		}
+		if info.FileAttributes&(windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DIRECTORY) != windows.FILE_ATTRIBUTE_DIRECTORY {
+			return nil
+		}
+		if touch {
+			// Reject alternate spellings such as short names of protected roots.
+			buf := make([]uint16, len(current)+8)
+			n, err := windows.GetFinalPathNameByHandle(h, &buf[0], uint32(len(buf)), 0)
+			if err != nil {
+				return err
+			}
+			if int(n) >= len(buf) || !strings.EqualFold(windows.UTF16ToString(buf[:n]), "\\\\?\\"+current) {
+				return nil
+			}
+			managed = append(managed, h)
+		}
+	}
+	stamp := windows.NsecToFiletime(time.Now().UnixNano())
+	var errs []error
+	for _, h := range managed {
+		if err := windows.SetFileTime(h, nil, nil, &stamp); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
 func handleIdentity(h windows.Handle) (string, error) {
 	var st windows.ByHandleFileInformation
 	if err := windows.GetFileInformationByHandle(h, &st); err != nil {

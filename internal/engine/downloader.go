@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -67,6 +68,7 @@ type Config struct {
 	ClientFactory        ClientFactory
 	Monitor              netif.Monitor
 	OnProgress           func(ProgressSnapshot)
+	OnResumeCapability   func(ResumeCapability)
 }
 
 // InterfaceProgress captures live per-interface progress for CLI/UI display.
@@ -170,6 +172,19 @@ func (ir *ifaceRuntime) getStatus() string {
 	return ir.status
 }
 
+// Preserve the underlying socket error for the retry UI without retaining
+// a signed request URL from net/http's wrapper.
+func (ir *ifaceRuntime) markDown(err error) {
+	var requestErr *url.Error
+	if errors.As(err, &requestErr) {
+		err = requestErr.Err
+	}
+	ir.mu.Lock()
+	ir.status = "down"
+	ir.failedErr = err
+	ir.mu.Unlock()
+}
+
 func (ir *ifaceRuntime) setStatus(s string) {
 	ir.mu.Lock()
 	ir.status = s
@@ -245,6 +260,9 @@ func Download(ctx context.Context, cfg Config) (*Result, error) {
 	}
 	if err != nil {
 		return nil, fmt.Errorf("preflight: %w", err)
+	}
+	if cfg.OnResumeCapability != nil {
+		cfg.OnResumeCapability(pre.ResumeCapability)
 	}
 	primaryRT.setResolvedURL(pre.ResolvedURL)
 
@@ -557,6 +575,7 @@ type workerTelemetry struct {
 }
 
 type coordinator struct {
+	verified     sync.Once
 	cfg          Config
 	pre          *PreflightInfo
 	sched        *scheduler.Scheduler
@@ -659,10 +678,19 @@ func (c *coordinator) run(ctx context.Context) error {
 		if c.allBlockedAndIdle() && !c.sched.IsDone() {
 			loopCancel()
 			workersWG.Wait()
+			var waiting bool
+			// All workers have exited. Prefer an actual failure over a generic
+			// interface removal when several adapters went down together.
 			for _, rt := range c.runtimes {
 				if rt.getStatus() == "down" {
-					return ErrWaitingNetwork
+					waiting = true
+					if rt.failedErr != nil {
+						return fmt.Errorf("%w: %v", ErrWaitingNetwork, rt.failedErr)
+					}
 				}
+			}
+			if waiting {
+				return ErrWaitingNetwork
 			}
 			return fmt.Errorf("no active/uncapped interfaces remaining to complete download")
 		}
@@ -842,6 +870,7 @@ func (c *coordinator) handleMonitorEvent(parentCtx context.Context, ev netif.Int
 		rt.resolvedURL = c.pre.OriginalURL // re-resolve per new IP on next request
 		rt.ctx, rt.cancel = context.WithCancel(parentCtx)
 		rt.status = "active"
+		rt.failedErr = nil
 		rt.mu.Unlock()
 
 		c.sched.AddOrUpdateInterface(scheduler.InterfaceConfig{
@@ -961,7 +990,7 @@ func (c *coordinator) runLeaseWorker(ctx context.Context, rt *ifaceRuntime, leas
 			}
 			if attempt == maxChunkAttempts-1 {
 				if IsTransientNetworkError(err) {
-					rt.setStatus("down")
+					rt.markDown(err)
 					c.sched.RevokeInterface(rt.id)
 				} else {
 					c.setFatal(err)
@@ -999,7 +1028,7 @@ func (c *coordinator) runLeaseWorker(ctx context.Context, rt *ifaceRuntime, leas
 				return
 			}
 			if IsTransientNetworkError(rErr) {
-				rt.setStatus("down")
+				rt.markDown(rErr)
 				c.sched.RevokeInterface(rt.id)
 				return
 			}
@@ -1080,7 +1109,7 @@ func (c *coordinator) runLeaseWorker(ctx context.Context, rt *ifaceRuntime, leas
 			c.cfg.Monitor.ReportFailure(rt.id, streamErr.Error())
 		}
 		if attempt == maxChunkAttempts-1 && IsTransientNetworkError(streamErr) {
-			rt.setStatus("down")
+			rt.markDown(streamErr)
 			c.sched.RevokeInterface(rt.id)
 			return
 		}
@@ -1184,6 +1213,9 @@ func (c *coordinator) consumeBlocksFromStream(
 			return nil
 		}
 
+		if c.cfg.OnResumeCapability != nil && c.pre.ResumeCapability != ResumeVerified {
+			c.verified.Do(func() { c.cfg.OnResumeCapability(ResumeVerified) })
+		}
 		*curBlock++
 	}
 	return nil
@@ -1276,6 +1308,8 @@ func (c *coordinator) emitProgress() {
 	})
 }
 
+var ErrAdapterCap = errors.New("adapter byte cap reached before the single-stream download could finish")
+
 func downloadSingleStream(
 	ctx context.Context,
 	cfg Config,
@@ -1287,6 +1321,13 @@ func downloadSingleStream(
 	journalClosed *bool,
 	startTime time.Time,
 ) (*Result, error) {
+	if cfg.OnResumeCapability != nil && pre.ResumeCapability != ResumeSingleStream {
+		cfg.OnResumeCapability(ResumeSingleStream)
+	}
+	limit := primaryRT.spec.CapBytes
+	if limit > 0 && pre.TotalSize > limit {
+		return nil, ErrAdapterCap
+	}
 	_ = journal.SaveDownload(storage.DownloadRecord{
 		ID:            dlID,
 		URL:           cfg.URL,
@@ -1323,6 +1364,9 @@ func downloadSingleStream(
 		return nil, err
 	}
 
+	if limit > 0 && resp.ContentLength > limit {
+		return nil, ErrAdapterCap
+	}
 	outFile, err := os.Create(storage.NormalizeLongPath(tempPath)) // truncate only after validating response
 	if err != nil {
 		return nil, fmt.Errorf("create temp file: %w", err)
@@ -1345,6 +1389,18 @@ func downloadSingleStream(
 	speedMeter := newRollingSpeedMeter(startTime)
 
 	for {
+		// Do not manufacture EOF with LimitReader. At the exact limit we
+		// require real EOF or a validated response length before publication.
+		if limit > 0 {
+			remaining := limit - written
+			if remaining == 0 {
+				if resp.ContentLength == written {
+					break
+				}
+				return nil, ErrAdapterCap
+			}
+			buf = buf[:min(int64(len(buf)), remaining)]
+		}
 		n, rErr := lr.Read(buf)
 		if n > 0 {
 			if _, wErr := outFile.Write(buf[:n]); wErr != nil {

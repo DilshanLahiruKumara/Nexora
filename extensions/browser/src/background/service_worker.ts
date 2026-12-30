@@ -32,7 +32,7 @@ import {
 } from '../shared/native';
 import { AddDownloadPayload, DetectedMediaItem, IpcResponse, StatusPayload } from '../shared/protocol';
 import { RecentRequestMethods } from '../shared/request_methods';
-import { runPausedHandoff } from '../shared/auto_handoff';
+import { cancelWithRetry, runPausedHandoff, withinRetention } from '../shared/auto_handoff';
 
 const CONTEXT_MENU_SINGLE = 'nexora-download-with';
 const CONTEXT_MENU_BATCH = 'nexora-download-selected-links';
@@ -47,16 +47,29 @@ const recentMethods = new RecentRequestMethods();
 const bypassUrls = new Map<string, number>();
 const bypassPages = new Map<string, number>();
 const activeAutoDownloads = new Set<number>();
-const filenameGates = new Map<number, (suggestion?: chrome.downloads.DownloadFilenameSuggestion) => void>();
+// Remember a decision across both events, including a consumed one-shot bypass.
+const recentClaims = new Map<number, { expires: number; waiting: boolean }>();
+const filenameGates = new Map<number, { suggest: () => void; timer: ReturnType<typeof setTimeout> }>();
+const FILENAME_GUARD_MS = 90_000; // allow one recovery alarm before abandoning a stale callback
+interface AutoRecord {
+  id: number;
+  request_id?: string;
+  state: string;
+  started_at?: number;
+  updated_at?: number;
+}
 const AUTO_PREFIX = 'auto-handoff:';
 const RECOVERY_PREFIX = 'nexora-auto-recovery:';
 
 function releaseFilenameGate(id: number): void {
-  const suggest = filenameGates.get(id);
-  if (!suggest) return;
+  const claim = recentClaims.get(id);
+  if (claim) claim.waiting = false;
+  const gate = filenameGates.get(id);
+  if (!gate) return;
+  clearTimeout(gate.timer);
   filenameGates.delete(id);
   try {
-    suggest();
+    gate.suggest();
   } catch {
     // browser may have already canceled/erased the download
   }
@@ -173,7 +186,7 @@ function updateBadge(tabId: number): void {
   const text = count > 0 ? String(count) : '';
   chrome.action.setBadgeText({ tabId, text }).catch(() => {});
   if (count > 0) {
-    chrome.action.setBadgeBackgroundColor({ tabId, color: '#06b6d4' }).catch(() => {});
+    chrome.action.setBadgeBackgroundColor({ tabId, color: '#3b82f6' }).catch(() => {});
   }
 }
 
@@ -311,7 +324,10 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     source_page_url: info.pageUrl || tab?.url,
     headers,
   });
-  if (resp.ok) notifyMiniProgress(tab?.id);
+  if (resp.ok) {
+    notifyMiniProgress(tab?.id);
+    await showResolved(resp.request_id).catch(() => {});
+  }
 });
 
 async function reportAutoFailure(message: string): Promise<void> {
@@ -341,92 +357,84 @@ async function resumeOriginal(id: number): Promise<void> {
 }
 
 async function cancelAndEraseOriginal(id: number): Promise<boolean> {
+  const canceled = await cancelWithRetry(() => chrome.downloads.cancel(id));
   releaseFilenameGate(id);
-  let canceled = false;
-  for (let i = 0; i < 3; i++) {
-    try {
-      await chrome.downloads.cancel(id);
-      canceled = true;
-      break;
-    } catch {
-      // retry immediately
-    }
-  }
-  if (canceled) {
-    try {
-      await chrome.downloads.erase({ id });
-    } catch {
-      // ignore erase failure
-    }
-  }
+  if (canceled) await chrome.downloads.erase({ id });
   return canceled;
 }
 
+async function clearRecovery(id: number, requestId?: string): Promise<void> {
+  await chrome.storage.local.remove(AUTO_PREFIX + id);
+  await chrome.alarms.clear(RECOVERY_PREFIX + id);
+  if (requestId) await chrome.storage.local.remove('handoff:' + requestId);
+}
+
+async function showResolved(requestId?: string): Promise<void> {
+  // An unrelated success must not hide another paused download.
+  const all = await chrome.storage.local.get(null);
+  const unresolved = Object.keys(all).some(key => key.startsWith(AUTO_PREFIX));
+  if (unresolved) return;
+  await chrome.storage.local.set({ lastHandoff: { state: 'resolved', request_id: requestId } });
+  await chrome.action.setBadgeText({ text: '' });
+}
+
+async function reconcile(id: number, record: AutoRecord): Promise<void> {
+  const requestId = record.request_id;
+  if (record.state === 'manual') return;
+  const unsent = record.state === 'pausing' || record.state === 'paused';
+  let accepted = record.state === 'accepted';
+  if (!accepted && !unsent) {
+    const response = requestId ? await sendGetHandoffStatus(requestId) : undefined;
+    const state = response?.ok ? response.payload?.state : undefined;
+    accepted = state === 'accepted';
+    if (!accepted && state !== 'rejected') {
+      if (!withinRetention(record.started_at ?? record.updated_at)) {
+        await chrome.storage.local.set({ [AUTO_PREFIX + id]: { ...record, state: 'manual' } });
+        await chrome.alarms.clear(RECOVERY_PREFIX + id);
+        await reportAutoFailure('Confirmation expired. Check Nexora and browser downloads before manually resuming or canceling the paused item.');
+        return;
+      }
+      if (state !== 'absent') {
+        throw new Error('Confirmation unavailable');
+      }
+    }
+  }
+
+  if (accepted) {
+    await chrome.storage.local.set({ [AUTO_PREFIX + id]: { ...record, state: 'accepted' } });
+    if (!(await cancelAndEraseOriginal(id))) {
+      await chrome.alarms.create(RECOVERY_PREFIX + id, { delayInMinutes: 1 });
+      await reportAutoFailure('Nexora accepted this download. Cancel the paused browser entry manually.');
+      return;
+    }
+  } else {
+    await resumeOriginal(id);
+  }
+  await clearRecovery(id, requestId);
+  await showResolved(requestId);
+}
+
 async function recoverAutoDownload(id: number): Promise<void> {
+  const alarm = RECOVERY_PREFIX + id;
   if (activeAutoDownloads.has(id)) {
-    await chrome.alarms.create(RECOVERY_PREFIX + id, { delayInMinutes: 1 });
+    await chrome.alarms.create(alarm, { delayInMinutes: 1 });
     return;
   }
-  const key = AUTO_PREFIX + id;
-  const data = await chrome.storage.local.get(key);
-  const record = data[key] as { id?: number; request_id?: string; state?: string } | undefined;
-  if (!record) return;
-
-  const clearRecord = async () => {
-    await chrome.storage.local.remove(key);
-    await chrome.alarms.clear(RECOVERY_PREFIX + id);
-  };
-
+  activeAutoDownloads.add(id);
+  recentClaims.set(id, { expires: Date.now() + FILENAME_GUARD_MS, waiting: true });
   try {
-    // Already confirmed accepted -> cancel + erase (NEVER resume!).
-    if (record.state === 'accepted') {
-      const canceled = await cancelAndEraseOriginal(id);
-      await clearRecord();
-      if (!canceled) {
-        await reportAutoFailure(
-          'Nexora accepted the download, but the browser entry could not be canceled. Do not restart it in your browser.'
-        );
-      }
+    const key = AUTO_PREFIX + id;
+    const record = (await chrome.storage.local.get(key))[key] as AutoRecord | undefined;
+    if (!record) {
+      releaseFilenameGate(id);
       return;
     }
-
-    // Never reached sending (paused before dispatch) -> safe to resume browser download.
-    if (record.state === 'pausing' || record.state === 'paused' || !record.request_id) {
-      await resumeOriginal(id);
-      await clearRecord();
-      return;
-    }
-
-    // Reconcile uncertain/in-flight handoff with Nexora daemon before deciding!
-    const statusResp = await sendGetHandoffStatus(record.request_id);
-    if (statusResp.ok && statusResp.payload) {
-      if (statusResp.payload.state === 'accepted') {
-        const canceled = await cancelAndEraseOriginal(id);
-        await clearRecord();
-        if (!canceled) {
-          await reportAutoFailure(
-            'Nexora accepted the download, but the browser entry could not be canceled. Do not restart it in your browser.'
-          );
-        }
-        return;
-      }
-      if (statusResp.payload.state === 'absent' || statusResp.payload.state === 'rejected') {
-        await resumeOriginal(id);
-        await clearRecord();
-        return;
-      }
-    }
-
-    // Daemon unreachable or outcome still unknown -> keep paused and retry later (NEVER double-download!).
-    await chrome.alarms.create(RECOVERY_PREFIX + id, { delayInMinutes: 1 });
-    await reportAutoFailure(
-      'An interrupted handoff is awaiting Nexora confirmation. The browser download stays paused to avoid downloading twice.'
-    );
+    await reconcile(id, record);
   } catch {
-    await chrome.alarms.create(RECOVERY_PREFIX + id, { delayInMinutes: 1 });
-    await reportAutoFailure(
-      'Could not reconcile an interrupted browser download. Check your browser downloads and Nexora.'
-    );
+    await reportAutoFailure('An interrupted handoff needs confirmation. Check Nexora before resuming the browser download.');
+    await chrome.alarms.create(alarm, { delayInMinutes: 1 });
+  } finally {
+    activeAutoDownloads.delete(id);
   }
 }
 
@@ -450,73 +458,66 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 });
 void recoverPendingAutoDownloads().catch(() => {});
 
-// Suppress Chrome/Edge "Ask where to save" modal while a Nexora handoff is in flight.
-chrome.downloads.onDeterminingFilename?.addListener((item, suggest) => {
-  if (!activeAutoDownloads.has(item.id)) {
-    return false;
+// A manual decision about an expired handoff also retires its warning.
+async function clearManualDecision(id: number): Promise<void> {
+  const key = AUTO_PREFIX + id;
+  const record = (await chrome.storage.local.get(key))[key] as AutoRecord | undefined;
+  if (record?.state !== 'manual') return;
+  releaseFilenameGate(id);
+  await clearRecovery(id, record.request_id);
+  await showResolved(record.request_id);
+}
+chrome.downloads.onChanged?.addListener((delta) => {
+  if (delta.paused?.current === false || delta.state?.current === 'complete' || delta.state?.current === 'interrupted') {
+    void clearManualDecision(delta.id).catch(() => {});
   }
-  filenameGates.set(item.id, suggest);
-  return true;
 });
+chrome.downloads.onErased?.addListener((id) => { void clearManualDecision(id).catch(() => {}); });
 
-chrome.downloads.onCreated.addListener((item) => {
-  if (activeAutoDownloads.has(item.id)) return;
+// Both events must decide synchronously. Neither event is guaranteed to be first.
+function claimDownload(item: chrome.downloads.DownloadItem): boolean {
+  const id = item.id;
+  if (filenameGates.has(id)) return true;
+  // A late event during resume/erase must not re-close a released gate.
+  if (activeAutoDownloads.has(id)) return recentClaims.get(id)?.waiting ?? true;
+  const now = Date.now();
+  for (const [key, claim] of recentClaims) {
+    if (claim.expires <= now) recentClaims.delete(key);
+  }
+  // The filename event can arrive after an inconclusive native response.
+  const previous = recentClaims.get(id);
+  if (previous) return previous.waiting;
+  const claim = { expires: now + FILENAME_GUARD_MS, waiting: false };
+  recentClaims.set(id, claim);
+
   const url = item.url;
   const targetUrl = item.finalUrl || url;
-  if (!isSupportedHttpUrl(url) || !isSupportedHttpUrl(targetUrl)) return;
-  if (consumeIntentionalBypass(url, targetUrl, item.referrer)) return;
-  if (!recentMethods.isAllowedDownloadMethod(url, targetUrl)) return;
-
+  if (item.paused || (item.state && item.state !== 'in_progress')) return false;
+  if (!isSupportedHttpUrl(url) || !isSupportedHttpUrl(targetUrl)) return false;
+  if (consumeIntentionalBypass(url, targetUrl, item.referrer)) return false;
   const filename = resolveBestDownloadFilename(targetUrl, item.filename);
-  if (
-    INTERNAL_EXTENSIONS.has(extractExtension(filename)) ||
-    INTERNAL_EXTENSIONS.has(extractExtension(url)) ||
-    INTERNAL_EXTENSIONS.has(extractExtension(targetUrl))
-  ) {
-    return;
-  }
+  const eligible = () => cachedSettings.enabled &&
+    recentMethods.isAllowedDownloadMethod(url, targetUrl) &&
+    shouldInterceptDownload(url, filename, item.fileSize, item.mime || '', cachedSettings) &&
+    shouldInterceptDownload(targetUrl, filename, item.fileSize, item.mime || '', cachedSettings);
+  if (!recentMethods.isAllowedDownloadMethod(url, targetUrl) ||
+      [filename, url, targetUrl].some(name => INTERNAL_EXTENSIONS.has(extractExtension(name))) ||
+      (settingsReady && !eligible())) return false;
 
-  // Only skip synchronously if settings are ALREADY hydrated and explicitly disable/exclude it.
-  if (settingsReady) {
-    if (!cachedSettings.enabled) return;
-    if (
-      !shouldInterceptDownload(url, filename, item.fileSize, item.mime || '', cachedSettings) ||
-      !shouldInterceptDownload(targetUrl, filename, item.fileSize, item.mime || '', cachedSettings)
-    ) {
-      return;
-    }
-  }
-
-  activeAutoDownloads.add(item.id);
-  const coldStart = !settingsReady;
-
+  claim.waiting = true;
+  activeAutoDownloads.add(id);
   void (async () => {
+    const key = AUTO_PREFIX + id;
+    let hold = false;
     try {
-      // Cold-start MV3 race: hold/pause IMMEDIATELY, then hydrate settings asynchronously.
-      if (coldStart) {
-        let pausedEarly = false;
-        try {
-          await chrome.downloads.pause(item.id);
-          pausedEarly = true;
-        } catch {
-          return;
-        }
-        const st = await hydrateSettings();
-        if (
-          !st.enabled ||
-          consumeIntentionalBypass(url, targetUrl, item.referrer) ||
-          !shouldInterceptDownload(url, filename, item.fileSize, item.mime || '', st) ||
-          !shouldInterceptDownload(targetUrl, filename, item.fileSize, item.mime || '', st)
-        ) {
-          if (pausedEarly) {
-            await resumeOriginal(item.id);
-          }
-          return;
-        }
+      // A restarted worker may receive the second event before startup recovery.
+      const prior = (await chrome.storage.local.get(key))[key] as AutoRecord | undefined;
+      if (prior) {
+        hold = true;
+        await reconcile(id, prior);
+        return;
       }
-
-      const requestId = `ext-${crypto.randomUUID()}`;
-      const key = AUTO_PREFIX + item.id;
+      const requestId = 'ext-' + crypto.randomUUID();
       const payload: AddDownloadPayload = {
         url: targetUrl,
         filename: filename || undefined,
@@ -524,66 +525,63 @@ chrome.downloads.onCreated.addListener((item) => {
         content_length: item.fileSize > 0 ? item.fileSize : undefined,
         mime_type: item.mime || undefined,
       };
-
+      let dispatched = false;
+      let reported = false;
+      // One owner for cold and warm pauses. There is no unjournaled early pause.
       const outcome = await runPausedHandoff(payload, {
         requestId,
-        persist: (state) =>
-          chrome.storage.local.set({
-            [key]: { id: item.id, request_id: requestId, state, updated_at: Date.now() },
-          }),
-        scheduleRecovery: () => chrome.alarms.create(RECOVERY_PREFIX + item.id, { delayInMinutes: 1 }),
-        pause: async () => {
-          if (!coldStart) {
-            await chrome.downloads.pause(item.id);
-          }
+        persist: (state) => chrome.storage.local.set({
+          [key]: { id, request_id: requestId, state, started_at: now, updated_at: Date.now() },
+        }),
+        scheduleRecovery: async () => { await chrome.alarms.create(RECOVERY_PREFIX + id, { delayInMinutes: 1 }); },
+        pause: () => chrome.downloads.pause(id),
+        prepare: async () => {
+          if (!settingsReady) await hydrateSettings();
+          if (!eligible()) return false;
+          payload.headers = await collectRequestHeaders(targetUrl, item.referrer);
+          return eligible();
         },
-        resume: () => resumeOriginal(item.id),
-        cancel: async () => {
-          releaseFilenameGate(item.id);
-          await chrome.downloads.cancel(item.id);
+        dispatched: () => dispatched,
+        resume: () => resumeOriginal(id),
+        cancel: () => chrome.downloads.cancel(id),
+        releaseGate: () => releaseFilenameGate(id),
+        erase: async () => { await chrome.downloads.erase({ id }); },
+        clear: () => clearRecovery(id, requestId),
+        report: (message) => {
+          reported = true;
+          return reportAutoFailure(message);
         },
-        erase: async () => {
-          await chrome.downloads.erase({ id: item.id });
-        },
-        clear: async () => {
-          await chrome.storage.local.remove(key);
-          await chrome.alarms.clear(RECOVERY_PREFIX + item.id);
-        },
-        report: reportAutoFailure,
-        checkStatus: (reqId) => sendGetHandoffStatus(reqId),
+        checkStatus: sendGetHandoffStatus,
         send: async (request, signal) => {
-          request.headers = await collectRequestHeaders(targetUrl, item.referrer);
-          const response = await sendAddDownload(request, requestId, signal);
-          if (
-            response.ok &&
-            !response.payload?.job_id &&
-            !response.payload?.pending_id
-          ) {
-            return {
-              version: response.version,
-              request_id: response.request_id,
-              ok: false,
-              error_code: 'internal_error',
-              error: 'Nexora returned no durable job or confirmation ID.',
-            };
+          const response = await sendAddDownload(request, requestId, signal, () => { dispatched = true; });
+          if (response.ok && !response.payload?.job_id && !response.payload?.pending_id) {
+            return { version: response.version, ok: false, error_code: 'internal_error' };
           }
           return response;
         },
       });
-
-      if (outcome === 'accepted') {
-        notifyMiniProgress();
-      }
+      hold = outcome === 'uncertain';
+      if (!hold && !reported) await showResolved(requestId);
+      if (outcome === 'accepted') notifyMiniProgress();
     } catch {
-      await reportAutoFailure(
-        'The handoff encountered an unexpected error. Check the browser download and Nexora.'
-      );
+      await reportAutoFailure('Could not finish the handoff. Check browser downloads and Nexora.');
+      if (hold) await chrome.alarms.create(RECOVERY_PREFIX + id, { delayInMinutes: 1 });
     } finally {
-      releaseFilenameGate(item.id);
-      activeAutoDownloads.delete(item.id);
+      if (!hold) releaseFilenameGate(id);
+      activeAutoDownloads.delete(id);
     }
   })();
+  return true;
+}
+
+chrome.downloads.onDeterminingFilename?.addListener((item, suggest) => {
+  if (!claimDownload(item) || filenameGates.has(item.id)) return false;
+  const timer = setTimeout(() => releaseFilenameGate(item.id), FILENAME_GUARD_MS);
+  filenameGates.set(item.id, { suggest, timer });
+  return true;
 });
+
+chrome.downloads.onCreated.addListener((item) => { claimDownload(item); });
 
 // Popup & Content Script RPC router
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {

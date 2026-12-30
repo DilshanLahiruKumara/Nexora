@@ -103,7 +103,8 @@ export const SettingsRecipesView: React.FC<Props> = ({
   const applyRecipeDefaults = async (r: Recipe) => {
     const next: Settings = {
       ...draft,
-      auto_categorize: r.auto_categorize,
+      // Built-in presets leave the folder choice alone.
+      auto_categorize: r.builtin ? draft.auto_categorize : r.auto_categorize,
       max_conns_per_iface: r.max_conns_per_iface || draft.max_conns_per_iface,
       polite: { ...draft.polite, enabled: r.polite_mode },
       budget: {
@@ -397,7 +398,12 @@ export const SettingsRecipesView: React.FC<Props> = ({
                   onChange={(e) => setDraft({ ...draft, auto_categorize: e.target.checked })}
                   className="w-4 h-4 accent-accent"
                 />
-                Auto-Categorize into Subfolders
+                <span>
+                  Organize into category subfolders
+                  <span className="block text-[11px] text-fg3">
+                    Off saves new files directly in the download folder.
+                  </span>
+                </span>
               </label>
               <label className="inline-flex items-center gap-2 cursor-pointer">
                 <input

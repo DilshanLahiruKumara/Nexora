@@ -20,7 +20,6 @@ interface PopupStateResponse {
 async function render(): Promise<void> {
   const statusPill = document.getElementById('status-pill')!;
   const statusError = document.getElementById('status-error')!;
-  const handoffState = await chrome.storage.local.get('lastHandoff');
   const toggleIntercept = document.getElementById('toggle-intercept') as HTMLInputElement;
   const toggleVideoPanel = document.getElementById('toggle-video-panel') as HTMLInputElement;
   const toggleBatchBtn = document.getElementById('toggle-batch-btn') as HTMLInputElement;
@@ -83,17 +82,12 @@ async function render(): Promise<void> {
       statusError.classList.add('hidden');
     } else if (connState === 'CONNECTING' && !state?.daemon?.ok) {
       statusPill.textContent = 'Connecting...';
-      statusPill.className = 'pill pill-ok';
+      statusPill.className = 'pill pill-connecting';
       statusError.classList.add('hidden');
     } else if (state?.daemon?.ok && state.daemon.payload) {
       statusPill.textContent = 'Connected';
       statusPill.className = 'pill pill-ok';
-      if (handoffState.lastHandoff?.state === 'uncertain') {
-        statusError.textContent = `The last download could not be confirmed. Check Nexora before trying again. ${handoffState.lastHandoff.error || ''}`;
-        statusError.classList.remove('hidden');
-      } else {
-        statusError.classList.add('hidden');
-      }
+      statusError.classList.add('hidden');
       statActive.textContent = String(activeJobsCount);
       statCompleted.textContent = String(state.daemon.payload.completed_jobs ?? 0);
       statRoute.textContent = state.daemon.payload.routing_label || 'Auto';
@@ -134,7 +128,7 @@ async function render(): Promise<void> {
     if (sig !== lastMediaSignature || mediaList.children.length === 0) {
       lastMediaSignature = sig;
       mediaCount.textContent = String(items.length);
-      mediaList.innerHTML = '';
+      mediaList.replaceChildren();
 
       if (items.length === 0) {
         const empty = document.createElement('div');
@@ -193,7 +187,12 @@ async function render(): Promise<void> {
   const refreshState = async () => {
     try {
       const state = (await chrome.runtime.sendMessage({ action: 'getPopupState' })) as PopupStateResponse;
+      const { lastHandoff } = await chrome.storage.local.get('lastHandoff');
       applyState(state);
+      if (lastHandoff?.state === 'uncertain') {
+        statusError.textContent = lastHandoff.error || 'Check Nexora before resuming this download.';
+        statusError.classList.remove('hidden');
+      }
     } catch {
       // ignore transient disconnect
     }

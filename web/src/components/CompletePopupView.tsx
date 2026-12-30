@@ -1,3 +1,4 @@
+import { displayAddress } from '../downloadHelpers';
 import React, { useEffect, useState } from 'react';
 import {
   Check,
@@ -147,8 +148,8 @@ export const CompletePopupView: React.FC<Props> = ({
         <div className="space-y-2 text-[11px]">
           <div className="p-2 rounded-lg bg-surface border border-line flex items-center justify-between gap-2">
             <span className="text-fg3 shrink-0 w-16">Address</span>
-            <span className="font-mono text-fg2 truncate flex-1 select-text" title={job.url}>
-              {job.url}
+            <span className="font-mono text-fg2 truncate flex-1 select-text" title={displayAddress(job.url)}>
+              {displayAddress(job.url)}
             </span>
           </div>
           <div className="p-2 rounded-lg bg-surface border border-line flex items-center justify-between gap-2">

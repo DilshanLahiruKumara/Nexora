@@ -90,6 +90,8 @@ export const InterfacesView: React.FC<Props> = ({
           const pref = settings?.interface_prefs[ov.stable_id] ?? ov.pref;
           const capMB = Math.round((pref.cap_bytes || 0) / (1024 * 1024));
           const limitMBs = Number(((pref.rate_limit_bps || 0) / (1024 * 1024)).toFixed(2));
+          // Auto with one adapter follows the OS route, so it cannot be switched off.
+          const locked = routingStatus?.reason === 'single_nic_os_default' && interfaces.length === 1;
 
           return (
             <div
@@ -119,10 +121,14 @@ export const InterfacesView: React.FC<Props> = ({
                   </div>
                 </div>
 
-                <label className="inline-flex items-center gap-2 cursor-pointer text-xs font-medium">
+                <label
+                  className={`inline-flex items-center gap-2 text-xs font-medium ${locked ? '' : 'cursor-pointer'}`}
+                  title={locked ? 'Your only connection, so Auto always uses it' : undefined}
+                >
                   <input
                     type="checkbox"
-                    checked={pref.enabled}
+                    checked={locked || pref.enabled}
+                    disabled={locked}
                     onChange={(e) => updatePref(ov.stable_id, { enabled: e.target.checked })}
                     className="w-4 h-4 accent-accent rounded"
                   />

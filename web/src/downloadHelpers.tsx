@@ -1,3 +1,4 @@
+import type { CategoryRule, Recipe } from './types';
 import React from 'react';
 import {
   AppWindow,
@@ -130,8 +131,13 @@ export function formatFileActionError(err: unknown): string {
   return msg || 'Action failed';
 }
 
+// Keep original URLs for requests and explicit copy actions only.
+export function displayAddress(value: string): string {
+  return value.replace(/(https?:\/\/)[^/\s?#]+@/gi, '$1').replace(/[?#][^\s"'<>]*/g, '');
+}
+
 export function formatFriendlyError(raw?: string): string {
-  const msg = (raw || '').trim();
+  const msg = displayAddress(raw || '').trim();
   if (!msg) return '';
   const lower = msg.toLowerCase();
 
@@ -179,4 +185,20 @@ export function formatFriendlyError(raw?: string): string {
   const segments = msg.split(': ');
   const cleaned = segments.length > 2 ? segments.slice(-2).join(': ') : msg;
   return cleaned.length > 90 ? `${cleaned.slice(0, 87)}...` : cleaned;
+}
+
+// Derived hints stay out of save_dir. Only typed or picked paths override
+// the queue's category rules when a user confirms the download.
+export function destinationPreview(
+  base: string, category: string, categories: CategoryRule[],
+  auto: boolean, recipe?: Recipe, requested?: string,
+): string {
+  if (requested?.trim()) return requested.trim();
+  const rule = categories.find(c => c.name.toLowerCase() === category.toLowerCase());
+  if (rule?.remember_path && rule.save_dir?.trim()) return rule.save_dir.trim();
+  const organize = recipe && !recipe.builtin ? recipe.auto_categorize : auto;
+  if (!base) return '';
+  if (!organize) return base;
+  if (!category) return 'Automatic category folder';
+  return base.replace(/[\\/]+$/, '') + '\\' + category;
 }

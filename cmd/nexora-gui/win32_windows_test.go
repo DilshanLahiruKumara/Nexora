@@ -56,3 +56,47 @@ func TestComputeCascadedOrigin(t *testing.T) {
 		t.Fatalf("clamping failed at 144 DPI: (%d,%d) with size (%d,%d) outside %+v", cx, cy, physW150, physH150, tightWork)
 	}
 }
+
+func TestPresentationPolicy(t *testing.T) {
+	for mode, want := range map[string]presentationPolicy{"main": dashboard, "dashboard": dashboard, "capture": interactivePopup, "transfer": interactivePopup, "complete": notification} {
+		p := resolveWindowSpec(mode, "p", "j").policy
+		if p != want || p.interactive() != (mode != "complete") {
+			t.Fatalf("%s policy %d", mode, p)
+		}
+		start := p.style(wsExToolWindow|wsExTopMost, true)
+		end := p.style(start, false)
+		if start&wsExNoActivate == 0 || end&wsExTopMost == 0 || p.style(end, false) != end {
+			t.Fatalf("%s unexpected styles %x -> %x", mode, start, end)
+		}
+		if p.interactive() && end != wsExAppWindow|wsExTopMost {
+			t.Errorf("%s final style %x", mode, end)
+		}
+		if mode == "complete" && end&wsExNoActivate == 0 {
+			t.Fatal("notification can activate")
+		}
+	}
+}
+
+func TestTemporaryRaiseRespectsPin(t *testing.T) {
+	for _, pinned := range []bool{false, true} {
+		p := windowPresentation{temporary: true, pinned: pinned}
+		if p.releaseRaise() == pinned || p.releaseRaise() || p.pinned != pinned {
+			t.Fatalf("pin lost or repeated demotion: %+v", p)
+		}
+	}
+}
+
+func TestRevealShowCommand(t *testing.T) {
+	for _, p := range []presentationPolicy{dashboard, interactivePopup} {
+		if p.showCommand(true, true) != swRestore || p.showCommand(false, true) != 0 || p.showCommand(false, false) != swShowNoActivate {
+			t.Fatalf("unexpected placement for mode %d", p)
+		}
+	}
+	for _, visible := range []bool{true, false} {
+		for _, iconic := range []bool{true, false} {
+			if notification.showCommand(iconic, visible) != swShowNoActivate {
+				t.Fatal("completion requested activation")
+			}
+		}
+	}
+}

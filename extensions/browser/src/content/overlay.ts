@@ -3,6 +3,10 @@ import { DEFAULT_INTERCEPTION_SETTINGS, InterceptionSettings } from '../shared/i
 import { isValidMediaItem, prioritizeMediaItems } from '../shared/media';
 import { formatBytes, formatSpeed } from '../shared/format';
 
+export function isRestrictedVideoHost(hostname: string): boolean {
+  return /(^|\.)youtu(?:\.be|be(?:-nocookie)?\.com)\.?$/i.test(hostname);
+}
+
 (() => {
   if (window.top !== window.self && document.querySelectorAll('video').length === 0) {
     return;
@@ -528,6 +532,9 @@ import { formatBytes, formatSpeed } from '../shared/format';
   }
 
   function scanVideos(): void {
+    // Exclude the short-link, standard and privacy-enhanced embed domains,
+    // including their subdomains. Keep unrelated selection and progress tools.
+    if (isRestrictedVideoHost(window.location.hostname)) return;
     const videos = Array.from(document.querySelectorAll('video'));
     const best =
       videos.find((v) => {

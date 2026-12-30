@@ -1,14 +1,14 @@
 {
   "manifest_version": 3,
   "name": "Nexora — Download Manager & Media Detector",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "description": "Accelerate browser downloads, capture HTML5 media streams, and send links or magnets locally to Nexora.",
   "browser_specific_settings": {
     "gecko": {
       "id": "nexora@dilshanlahiru.com",
-      "strict_min_version": "121.0",
+      "strict_min_version": "140.0",
       "data_collection_permissions": {
-        "required": ["none"]
+        "required": ["authenticationInfo", "browsingActivity", "websiteContent"]
       }
     }
   },

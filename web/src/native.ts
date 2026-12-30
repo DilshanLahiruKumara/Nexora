@@ -1,5 +1,6 @@
 declare global {
   interface Window {
+    nexoraCompleted?: () => Promise<void> | void;
     nexoraSetTitle?: (title: string) => Promise<void> | void;
     nexoraResize?: (width: number, height: number) => Promise<void> | void;
     nexoraSetAlwaysOnTop?: (pinned: boolean) => Promise<void> | void;

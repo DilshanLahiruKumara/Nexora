@@ -122,53 +122,56 @@ func DefaultSettings(downloadDir string) Settings {
 
 // Job represents a persistent queued, active, or completed download job.
 type Job struct {
-	ID               string                     `json:"id"`
-	URL              string                     `json:"url"`
-	Filename         string                     `json:"filename"`
-	FinalPath        string                     `json:"final_path"`
-	Category         string                     `json:"category"`
-	QueueID          string                     `json:"queue_id,omitempty"`
-	RecipeID         string                     `json:"recipe_id,omitempty"`
-	Description      string                     `json:"description,omitempty"`
-	Status           JobStatus                  `json:"status"`
-	Priority         int                        `json:"priority"`
-	TotalSize        int64                      `json:"total_size"`
-	DownloadedBytes  int64                      `json:"downloaded_bytes"`
-	ResumedBytes     int64                      `json:"resumed_bytes"`
-	SpeedBps         float64                    `json:"speed_bps"`
-	SpeedLimitBps    int64                      `json:"speed_limit_bps,omitempty"`
-	CompletionAction string                     `json:"completion_action,omitempty"`
-	RetryCount       int                        `json:"retry_count,omitempty"`
-	MaxRetries       int                        `json:"max_retries,omitempty"`
-	ETASeconds       float64                    `json:"eta_seconds"`
-	TotalSteals      int64                      `json:"total_steals"`
-	SingleStream     bool                       `json:"single_stream_fallback"`
-	ReliabilityScore int                        `json:"reliability_score"`
-	ReliabilityGrade string                     `json:"reliability_grade,omitempty"`
-	BudgetMode       scheduler.BudgetMode       `json:"budget_mode"`
-	MeteredCapBytes  int64                      `json:"metered_cap_bytes"`
-	MaxConnsPerIface int                        `json:"max_conns_per_iface"`
-	ScheduledOnly    bool                       `json:"scheduled_only"`
-	SourcePageURL    string                     `json:"source_page_url,omitempty"`
-	HeadersEnc       string                     `json:"-"` // DPAPI-encrypted; NEVER exposed in REST/WS/UI
-	HasAuthHeaders   bool                       `json:"has_auth_headers"`
-	SampleOffset     int64                      `json:"sample_offset,omitempty"`
-	SampleSHA256     string                     `json:"sample_sha256,omitempty"`
-	MuxProgress      float64                    `json:"mux_progress,omitempty"`
-	MediaKind        string                     `json:"media_kind,omitempty"`
-	ConvertPreset    string                     `json:"convert_preset,omitempty"`
-	UseChromeTLS     bool                       `json:"use_chrome_tls,omitempty"`
-	FileID           string                     `json:"-"`
-	MediaSpecJSON    string                     `json:"-"` // persisted media spec for HLS/DASH/AV jobs
-	SHA256           string                     `json:"sha256,omitempty"`
-	Error            string                     `json:"error,omitempty"`
-	CreatedAt        int64                      `json:"created_at"`
-	UpdatedAt        int64                      `json:"updated_at"`
-	CompletedAt      int64                      `json:"completed_at,omitempty"`
-	NextRetryAt      int64                      `json:"next_retry_at,omitempty"` // live only: next automatic network retry
-	Interfaces       []engine.InterfaceProgress `json:"interfaces,omitempty"`
-	Workers          []engine.WorkerProgress    `json:"workers,omitempty"`
-	BlockMap         []scheduler.XRayCell       `json:"block_map,omitempty"`
+	ManagedBase      string                      `json:"-"`
+	AttemptRoute     *dialer.AutoRoutingDecision `json:"attempt_route,omitempty"`
+	ResumeCapability engine.ResumeCapability     `json:"resume_capability"`
+	ID               string                      `json:"id"`
+	URL              string                      `json:"url"`
+	Filename         string                      `json:"filename"`
+	FinalPath        string                      `json:"final_path"`
+	Category         string                      `json:"category"`
+	QueueID          string                      `json:"queue_id,omitempty"`
+	RecipeID         string                      `json:"recipe_id,omitempty"`
+	Description      string                      `json:"description,omitempty"`
+	Status           JobStatus                   `json:"status"`
+	Priority         int                         `json:"priority"`
+	TotalSize        int64                       `json:"total_size"`
+	DownloadedBytes  int64                       `json:"downloaded_bytes"`
+	ResumedBytes     int64                       `json:"resumed_bytes"`
+	SpeedBps         float64                     `json:"speed_bps"`
+	SpeedLimitBps    int64                       `json:"speed_limit_bps,omitempty"`
+	CompletionAction string                      `json:"completion_action,omitempty"`
+	RetryCount       int                         `json:"retry_count,omitempty"`
+	MaxRetries       int                         `json:"max_retries,omitempty"`
+	ETASeconds       float64                     `json:"eta_seconds"`
+	TotalSteals      int64                       `json:"total_steals"`
+	SingleStream     bool                        `json:"single_stream_fallback"`
+	ReliabilityScore int                         `json:"reliability_score"`
+	ReliabilityGrade string                      `json:"reliability_grade,omitempty"`
+	BudgetMode       scheduler.BudgetMode        `json:"budget_mode"`
+	MeteredCapBytes  int64                       `json:"metered_cap_bytes"`
+	MaxConnsPerIface int                         `json:"max_conns_per_iface"`
+	ScheduledOnly    bool                        `json:"scheduled_only"`
+	SourcePageURL    string                      `json:"source_page_url,omitempty"`
+	HeadersEnc       string                      `json:"-"` // DPAPI-encrypted; NEVER exposed in REST/WS/UI
+	HasAuthHeaders   bool                        `json:"has_auth_headers"`
+	SampleOffset     int64                       `json:"sample_offset,omitempty"`
+	SampleSHA256     string                      `json:"sample_sha256,omitempty"`
+	MuxProgress      float64                     `json:"mux_progress,omitempty"`
+	MediaKind        string                      `json:"media_kind,omitempty"`
+	ConvertPreset    string                      `json:"convert_preset,omitempty"`
+	UseChromeTLS     bool                        `json:"use_chrome_tls,omitempty"`
+	FileID           string                      `json:"-"`
+	MediaSpecJSON    string                      `json:"-"` // persisted media spec for HLS/DASH/AV jobs
+	SHA256           string                      `json:"sha256,omitempty"`
+	Error            string                      `json:"error,omitempty"`
+	CreatedAt        int64                       `json:"created_at"`
+	UpdatedAt        int64                       `json:"updated_at"`
+	CompletedAt      int64                       `json:"completed_at,omitempty"`
+	NextRetryAt      int64                       `json:"next_retry_at,omitempty"` // live only: next automatic network retry
+	Interfaces       []engine.InterfaceProgress  `json:"interfaces,omitempty"`
+	Workers          []engine.WorkerProgress     `json:"workers,omitempty"`
+	BlockMap         []scheduler.XRayCell        `json:"block_map,omitempty"`
 }
 
 // Store wraps SQLite WAL persistence for jobs, recipes, and settings.
@@ -627,6 +630,9 @@ func (s *Store) ensureJobColumns() error {
 		col string
 		ddl string
 	}{
+		{"managed_base", `ALTER TABLE jobs ADD COLUMN managed_base TEXT NOT NULL DEFAULT '';`},
+		{"attempt_route", `ALTER TABLE jobs ADD COLUMN attempt_route TEXT NOT NULL DEFAULT 'null';`},
+		{"resume_capability", `ALTER TABLE jobs ADD COLUMN resume_capability TEXT NOT NULL DEFAULT 'unknown';`},
 		{"file_id", `ALTER TABLE jobs ADD COLUMN file_id TEXT NOT NULL DEFAULT '';`},
 		{"source_page_url", `ALTER TABLE jobs ADD COLUMN source_page_url TEXT NOT NULL DEFAULT '';`},
 		{"headers_enc", `ALTER TABLE jobs ADD COLUMN headers_enc TEXT NOT NULL DEFAULT '';`},
@@ -665,15 +671,20 @@ func (s *Store) Close() error {
 
 func (s *Store) seedBuiltinRecipes() error {
 	for _, r := range BuiltinRecipes() {
-		var exists int
-		err := s.db.QueryRow(`SELECT COUNT(1) FROM recipes WHERE id = ?;`, r.ID).Scan(&exists)
-		if err != nil {
+		var raw string
+		err := s.db.QueryRow("SELECT data FROM recipes WHERE id=?", r.ID).Scan(&raw)
+		if err == nil {
+			var saved Recipe
+			if json.Unmarshal([]byte(raw), &saved) != nil || !saved.Builtin || saved.Description == r.Description {
+				continue
+			}
+			saved.Description = r.Description
+			r = saved
+		} else if err != sql.ErrNoRows {
 			return err
 		}
-		if exists == 0 {
-			if err := s.SaveRecipe(r); err != nil {
-				return err
-			}
+		if err := s.SaveRecipe(r); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -703,6 +714,10 @@ func saveJobExec(ex sqlExecer, j Job) error {
 	if j.QueueID == "" {
 		j.QueueID = "main"
 	}
+	routeJSON, _ := json.Marshal(j.AttemptRoute)
+	if j.ResumeCapability == "" {
+		j.ResumeCapability = engine.ResumeUnknown
+	}
 	ifacesJSON, _ := json.Marshal(j.Interfaces)
 	xrayJSON, _ := json.Marshal(j.BlockMap)
 
@@ -715,8 +730,8 @@ INSERT INTO jobs (
 	source_page_url, headers_enc, has_auth_headers, sample_offset, sample_sha256,
 	mux_progress, media_kind, convert_preset, use_chrome_tls, media_spec_json,
 	queue_id, description, speed_limit_bps, completion_action, retry_count, max_retries,
-	sha256, error, created_at, updated_at, completed_at, ifaces_json, xray_json, file_id
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	sha256, error, created_at, updated_at, completed_at, ifaces_json, xray_json, file_id, managed_base, attempt_route, resume_capability
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
 	url = excluded.url,
 	filename = excluded.filename,
@@ -759,7 +774,10 @@ ON CONFLICT(id) DO UPDATE SET
 	updated_at = excluded.updated_at,
 	completed_at = excluded.completed_at,
 	ifaces_json = excluded.ifaces_json,
-	xray_json = excluded.xray_json, file_id = excluded.file_id;
+	xray_json = excluded.xray_json, file_id = excluded.file_id,
+	managed_base = excluded.managed_base,
+	attempt_route = excluded.attempt_route,
+	resume_capability = excluded.resume_capability;
 `,
 		j.ID, j.URL, j.Filename, j.FinalPath, j.Category, j.RecipeID, string(j.Status), j.Priority,
 		j.TotalSize, j.DownloadedBytes, j.ResumedBytes, j.SpeedBps, j.ETASeconds,
@@ -768,7 +786,7 @@ ON CONFLICT(id) DO UPDATE SET
 		j.SourcePageURL, j.HeadersEnc, boolToInt(j.HasAuthHeaders), j.SampleOffset, j.SampleSHA256,
 		j.MuxProgress, j.MediaKind, j.ConvertPreset, boolToInt(j.UseChromeTLS), j.MediaSpecJSON,
 		j.QueueID, j.Description, j.SpeedLimitBps, j.CompletionAction, j.RetryCount, j.MaxRetries,
-		j.SHA256, j.Error, j.CreatedAt, j.UpdatedAt, j.CompletedAt, string(ifacesJSON), string(xrayJSON), j.FileID,
+		j.SHA256, j.Error, j.CreatedAt, j.UpdatedAt, j.CompletedAt, string(ifacesJSON), string(xrayJSON), j.FileID, j.ManagedBase, string(routeJSON), j.ResumeCapability,
 	)
 	return err
 }
@@ -782,7 +800,7 @@ SELECT id, url, filename, final_path, category, recipe_id, status, priority,
        source_page_url, headers_enc, has_auth_headers, sample_offset, sample_sha256,
        mux_progress, media_kind, convert_preset, use_chrome_tls, media_spec_json,
        queue_id, description, speed_limit_bps, completion_action, retry_count, max_retries,
-       sha256, error, created_at, updated_at, completed_at, ifaces_json, xray_json, file_id
+       sha256, error, created_at, updated_at, completed_at, ifaces_json, xray_json, file_id, managed_base, attempt_route, resume_capability
 FROM jobs
 ORDER BY priority DESC, created_at ASC;`)
 	if err != nil {
@@ -793,7 +811,7 @@ ORDER BY priority DESC, created_at ASC;`)
 	var out []Job
 	for rows.Next() {
 		var j Job
-		var statusStr, budgetStr, ifacesJSON, xrayJSON string
+		var statusStr, budgetStr, ifacesJSON, xrayJSON, routeJSON string
 		var singleStream, schedOnly, hasAuth, useChromeTLS int
 		if err := rows.Scan(
 			&j.ID, &j.URL, &j.Filename, &j.FinalPath, &j.Category, &j.RecipeID, &statusStr, &j.Priority,
@@ -803,10 +821,11 @@ ORDER BY priority DESC, created_at ASC;`)
 			&j.SourcePageURL, &j.HeadersEnc, &hasAuth, &j.SampleOffset, &j.SampleSHA256,
 			&j.MuxProgress, &j.MediaKind, &j.ConvertPreset, &useChromeTLS, &j.MediaSpecJSON,
 			&j.QueueID, &j.Description, &j.SpeedLimitBps, &j.CompletionAction, &j.RetryCount, &j.MaxRetries,
-			&j.SHA256, &j.Error, &j.CreatedAt, &j.UpdatedAt, &j.CompletedAt, &ifacesJSON, &xrayJSON, &j.FileID,
+			&j.SHA256, &j.Error, &j.CreatedAt, &j.UpdatedAt, &j.CompletedAt, &ifacesJSON, &xrayJSON, &j.FileID, &j.ManagedBase, &routeJSON, &j.ResumeCapability,
 		); err != nil {
 			return nil, err
 		}
+		_ = json.Unmarshal([]byte(routeJSON), &j.AttemptRoute)
 		j.Status = JobStatus(statusStr)
 		j.BudgetMode = scheduler.BudgetMode(budgetStr)
 		j.SingleStream = singleStream != 0

@@ -76,6 +76,7 @@ export const PopupShell: React.FC<Props> = ({ initialView, initialId }) => {
   const handleTransferCompleted = async (job: Job) => {
     setTargetId(job.id);
     setView('complete');
+    void window.nexoraCompleted?.();
     await nativeResize(540, 340);
   };
 

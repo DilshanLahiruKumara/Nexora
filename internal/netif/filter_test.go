@@ -279,3 +279,31 @@ func TestHasDisconnectedWiFi(t *testing.T) {
 		t.Fatalf("expected HasDisconnectedWiFi to be false when Wi-Fi is up")
 	}
 }
+
+func TestVPNMiniportAdapterDetected(t *testing.T) {
+	up := func(desc string) Interface {
+		return Interface{FriendlyName: "Ethernet 3", Description: desc, IfType: IfTypeEthernetCSMACD, IsUp: true, LocalIPv4: net.IPv4(10, 8, 0, 2)}
+	}
+	if !IsActiveVPNAdapter(up("Cisco AnyConnect Virtual Miniport Adapter for Windows x64")) {
+		t.Fatal("Cisco AnyConnect not detected")
+	}
+	for _, desc := range []string{"WAN Miniport (IP)", "Hyper-V Virtual Ethernet Adapter", "VirtualBox Host-Only Ethernet Adapter"} {
+		if IsActiveVPNAdapter(up(desc)) {
+			t.Fatalf("%q treated as a VPN", desc)
+		}
+	}
+}
+
+func TestVPNMiniportRequiresActiveUsableAdapter(t *testing.T) {
+	nic := Interface{Description: "Cisco AnyConnect Virtual Miniport Adapter", IfType: IfTypeEthernetCSMACD, IsUp: true, LocalIPv4: net.IPv4(10, 1, 1, 1)}
+	down, empty, loop := nic, nic, nic
+	down.IsUp = false
+	empty.LocalIPv4 = nil
+	loop.IfType = IfTypeSoftwareLoopback
+	if _, ok := DetectActiveVPNAdapter([]Interface{down, empty, loop}); ok {
+		t.Fatal("inactive, empty or loopback VPN reported")
+	}
+	if _, ok := DetectActiveVPNAdapter([]Interface{down, nic}); !ok {
+		t.Fatal("missed active VPN miniport")
+	}
+}

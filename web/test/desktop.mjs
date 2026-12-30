@@ -14,7 +14,25 @@ function fixture() {
     url: 'https://example.com/' + i + '.mp4', final_path: 'test-' + i + '.mp4',
     total_size: 1000, downloaded_bytes: 10, created_at: 10 - i, next_retry_at: Date.now() / 1000 + 60,
   }));
-  let settings = { polite: { enabled: false }, budget: {}, schedule: {}, routing_mode: 'auto' };
+  const categories = [
+    { id: 'video', name: 'Video', remember_path: false, save_dir: 'C:/Old' },
+    { id: 'other', name: 'Other', remember_path: true, save_dir: 'C:/Remembered' },
+  ];
+  const popup = location.search.includes('view=');
+  const route = { configured_mode: 'auto', effective_mode: 'system_vpn', reason: 'single_nic_os_default', active_nic_count: 1 };
+  if (popup) {
+    jobs.forEach((job, i) => {
+      job.resume_capability = ['unknown', 'advertised', 'verified', 'single_stream'][i];
+      job.url += '?sig=SECRET';
+    });
+    jobs[0].workers = [{worker_id: 1, interface_id: 'wifi', range_start: 0, range_end: 999, downloaded_bytes: 0}];
+    jobs[1].error = 'all network adapters are turned off for downloads';
+    jobs[3].attempt_route = {configured_mode: 'direct_multi_nic', effective_mode: 'direct_multi_nic', reason: 'manual_direct'};
+    jobs[3].error = 'dial blocked https://example.com/file?sig=SECRET&token=PRIVATE';
+    route.system_proxy_url = 'http://localhost:8888';
+  }
+  let settings = { download_dir: 'C:/Downloads', auto_categorize: false, show_complete_popup: false,
+    interface_prefs: { metered: { enabled: false } }, polite: { enabled: false }, budget: {}, schedule: {}, routing_mode: 'auto' };
   window.addEventListener('error', e => document.body.dataset.error = e.message);
   window.calls = [];
   window.fetch = async (path, init) => {
@@ -23,7 +41,11 @@ function fixture() {
       settings = JSON.parse(init.body);
       window.saved = settings;
     }
-    const data = path.endsWith('/settings') ? settings : { jobs, files: [], report: {}, interfaces: [], tools: [], browsers: [], registered_origins: {} };
+    if (path.endsWith('/pending/p')) return new Response(JSON.stringify({
+      id: 'p', request: {url: jobs[0].url}, suggested_category: 'Video', suggested_name: 'test.mp4',
+    }));
+    if (path.endsWith('/pending/p/confirm')) window.confirmed = JSON.parse(init.body);
+    const data = path.endsWith('/settings') ? settings : { jobs, categories, routing_status: popup ? route : undefined, files: [], report: {}, interfaces: [], tools: [], browsers: [], registered_origins: {} };
     return new Response(JSON.stringify(data));
   };
   window.WebSocket = class { close() {} };
@@ -115,6 +137,18 @@ async function exercise() {
     check(!dialog(), 'IME guard');
     await key('n', { ctrlKey:true });
     check(dialog(), 'Ctrl+N');
+    const directory = () => q('[aria-label="Save directory"]');
+    check(directory()?.placeholder === 'C:/Downloads', 'flat destination preview');
+    const choose = async (select, value) => {
+      select.value = value;
+      select.dispatchEvent(new select.ownerDocument.defaultView.Event('change', {bubbles:true}));
+      await tick();
+    };
+    const category = doc => doc.querySelector('option[value="Video"]').parentElement;
+    await choose(category(document), 'Other');
+    check(directory().placeholder === 'C:/Remembered', 'manual dialog remembered path');
+    await choose(category(document), 'Video');
+    check(directory().placeholder === 'C:/Downloads', 'manual dialog ignores disabled remembered path');
     await key('Escape');
     await drop('https://example.com/2.mp4');
     check(dialog()?.innerText.includes('Download Another Copy'), 'duplicate detected');
@@ -161,6 +195,52 @@ async function exercise() {
     opt.querySelector('input').click();
     await tick();
     check(!q('[role="status"]'), 'opt-out dismisses offer');
+    // Exercise the actual popup routes with isolated mock sessions.
+    const loadPopup = async (view, id) => {
+      const frame = document.createElement('iframe');
+      const loaded = new Promise(resolve => frame.onload = resolve);
+      frame.src = '/?view=' + view + '&id=' + id;
+      document.body.appendChild(frame);
+      await loaded;
+      await tick();
+      return frame;
+    };
+    for (const [id, label] of ['Checking', 'Resume advertised', 'Verified resumable', 'Single stream'].entries()) {
+      const frame = await loadPopup('transfer', id);
+      const doc = frame.contentDocument;
+      const text = doc.body.innerText;
+      check(text.includes(label), 'resume evidence ' + label + ' ' + text.slice(0, 120));
+      check(!text.includes('SECRET') && !text.includes('PRIVATE'), 'redacted address');
+      if (id === 0) check(text.includes('Auto (OS default)'), 'OS default route badge');
+      if (id === 3) {
+        check(text.includes('Direct') && !text.includes('Auto (OS default)'), 'route from actual attempt');
+        check(text.includes('dial blocked') && text.includes('VPN or proxy') && text.includes('Next try'), 'cause plus route hint');
+      }
+      if (id === 1) {
+        const button = [...doc.querySelectorAll('button')].find(b => b.innerText === 'Open Network Settings');
+        check(button, 'choose an adapter');
+        button.click();
+        await tick();
+        check(doc.querySelector('[role="dialog"]')?.innerText.includes('all downloads') &&
+          !frame.contentWindow.saved && !frame.contentWindow.calls.some(p => p.endsWith('/resume')), 'opening settings never changes adapters');
+      }
+      frame.remove();
+    }
+    const frame = await loadPopup('capture', 'p');
+    const doc = frame.contentDocument;
+    const folder = doc.querySelector('[aria-label="Save directory"]');
+    check(folder.placeholder === 'C:/Downloads' && !folder.value, 'capture ignores disabled remembered path');
+    await choose(category(doc), 'Other');
+    check(folder.placeholder === 'C:/Remembered' && !folder.value, 'capture remembers via hint only');
+    frame.contentWindow.nexoraPickFolder = async () => 'C:/Chosen';
+    doc.querySelector('[title="Browse Folder"]').click();
+    await tick();
+    await choose(category(doc), 'Video');
+    check(folder.value === 'C:/Chosen', 'manual override survives category change');
+    [...doc.querySelectorAll('button')].find(b => b.innerText.includes('Download Later')).click();
+    await tick();
+    check(frame.contentWindow.confirmed?.save_dir === 'C:/Chosen', 'submit manual override');
+    frame.remove();
     document.body.dataset.result = 'PASS ' + passed;
   } catch (e) {
     document.body.dataset.result = 'FAIL ' + passed + ' ' + e.message + " " + selected() + " selected, " + document.body.innerText.slice(0,140) + " " + document.body.dataset.error;
@@ -173,11 +253,12 @@ const browser = process.env.CHROME_PATH || [
   'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
 ].find(existsSync);
 assert(browser, 'Set CHROME_PATH to a Chromium executable');
-const html = readFileSync(join(ui, 'index.html'), 'utf8')
-  .replace('<head>', '<head><script>(' + fixture + ')()</script>')
-  .replace('</body>', '<script>window.addEventListener("load",' + exercise + ')</script></body>');
+const popupHtml = readFileSync(join(ui, 'index.html'), 'utf8')
+  .replace('<head>', '<head><script>(' + fixture + ')()</script>');
+const html = popupHtml.replace('</body>', '<script>window.addEventListener("load",' + exercise + ')</script></body>');
 const server = createServer((req, res) => {
   if (req.url === '/') return res.end(html);
+  if (req.url.startsWith('/?view=')) return res.end(popupHtml);
   if (!/^\/assets\/[\w-]+\.(js|css)$/.test(req.url)) return res.writeHead(404).end();
   res.setHeader('Content-Type', req.url.endsWith('.css') ? 'text/css' : 'text/javascript');
   res.end(readFileSync(join(ui, req.url)));
@@ -187,7 +268,7 @@ await once(server, 'listening');
 const profile = mkdtempSync(resolve('.nexora-ui-test-'));
 try {
   const child = spawn(browser, ['--headless', '--disable-background-networking', '--disable-extensions',
-    '--no-first-run', '--user-data-dir=' + profile, '--window-size=1050,660', '--virtual-time-budget=6500',
+    '--no-first-run', '--user-data-dir=' + profile, '--window-size=1050,660', '--virtual-time-budget=13000',
     '--dump-dom', 'http://127.0.0.1:' + server.address().port + '/'], { windowsHide: true, timeout: 30000 });
   let output = '';
   let errors = '';

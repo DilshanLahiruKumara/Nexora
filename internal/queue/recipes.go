@@ -63,7 +63,7 @@ func BuiltinRecipes() []Recipe {
 		{
 			ID:               "night-unlimited",
 			Name:             "Night Unlimited",
-			Description:      "Schedule downloads for the 00:00-08:00 window at full multi-interface speed with auto-categorization.",
+			Description:      "Schedule downloads for the 00:00-08:00 window at full multi-interface speed.",
 			Builtin:          true,
 			BudgetMode:       scheduler.BudgetFullAggregate,
 			TailThresholdPct: 0.95,

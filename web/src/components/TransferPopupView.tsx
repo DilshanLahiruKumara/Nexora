@@ -15,6 +15,7 @@ import {
 import { api } from '../api';
 import { canPause, statusMeta } from '../jobStatus';
 import { colorForInterface, formatBytes, formatETA, formatMbps, formatSpeed, unitLabel } from '../format';
+import { TransferDiagnostic } from './TransferDiagnostic';
 import {
   nativeCloseWindow,
   nativeMinimizeToTray,
@@ -22,6 +23,7 @@ import {
   nativeSetAlwaysOnTop,
   nativeSetTitle,
 } from '../native';
+import { displayAddress } from '../downloadHelpers';
 import { Job, RoutingStatus, Settings } from '../types';
 import { FileTypeIcon, routeBadgeLabel } from './CapturePopupView';
 import { XRayBlockMap } from './XRayBlockMap';
@@ -115,11 +117,18 @@ export const TransferPopupView: React.FC<Props> = ({
       : job.status === 'completed'
       ? 100
       : 0;
-  const route = routeBadgeLabel(routingStatus);
+  const route = routeBadgeLabel(job.attempt_route ?? routingStatus);
   const ifaceIds = (job.interfaces || []).map((i) => i.id);
   const workers = job.workers || [];
   const blockMap = job.block_map || [];
   const capActive = (job.speed_limit_bps ?? 0) > 0;
+  const capability = job.resume_capability ?? (job.single_stream_fallback ? 'single_stream' : 'unknown');
+  const resumeLabels = {
+    unknown: 'Checking',
+    advertised: 'Resume advertised',
+    verified: 'Verified resumable',
+    single_stream: 'Single stream',
+  };
 
   const setCapMiB = async (mib: number) => {
     setSavingOpt(true);
@@ -159,7 +168,7 @@ export const TransferPopupView: React.FC<Props> = ({
             <div className="text-xs font-semibold truncate" title={job.filename}>
               {job.filename}
             </div>
-            <div className="text-[10px] text-fg3 truncate font-mono">{job.url}</div>
+            <div className="text-[10px] text-fg3 truncate font-mono">{displayAddress(job.url)}</div>
           </div>
         </div>
 
@@ -226,7 +235,7 @@ export const TransferPopupView: React.FC<Props> = ({
       {/* Main Scroll-Safe Body */}
       <div className="flex-1 min-h-0 flex flex-col gap-2.5 overflow-hidden">
         {tab === 'status' && (
-          <div className="flex-1 min-h-0 flex flex-col gap-2.5 overflow-hidden">
+          <div className="flex-1 min-h-0 flex flex-col gap-2.5 overflow-y-auto">
             {/* Summary */}
             <div className="shrink-0 grid grid-cols-2 gap-x-5 gap-y-1.5 p-3 rounded-xl bg-surface border border-line text-xs">
               <div className="flex items-center justify-between gap-2">
@@ -257,13 +266,20 @@ export const TransferPopupView: React.FC<Props> = ({
                 <span className="text-fg3 whitespace-nowrap">Resume Support</span>
                 <span
                   className={`font-medium whitespace-nowrap ${
-                    job.single_stream_fallback ? 'text-warn' : 'text-ok'
+                    capability === 'single_stream' ? 'text-warn' : capability === 'verified' ? 'text-ok' : 'text-fg3'
                   }`}
                 >
-                  {job.single_stream_fallback ? 'Single Stream (No Range)' : 'Verified Resumable'}
+                  {resumeLabels[capability]}
                 </span>
               </div>
             </div>
+
+            <TransferDiagnostic
+              job={job}
+              settings={settings}
+              routingStatus={routingStatus}
+              onRefresh={onRefresh}
+            />
 
             {/* Full-Width 0-100% Overall Progress Bar */}
             <div className="shrink-0 space-y-1">

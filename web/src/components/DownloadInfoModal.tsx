@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Clock, FileArchive, Loader2, Plus, ShieldCheck, Sparkles, X } from 'lucide-react';
 import { api } from '../api';
+import { destinationPreview, formatFriendlyError } from '../downloadHelpers';
 import { formatBytes } from '../format';
 import {
   BudgetMode,
@@ -23,6 +24,7 @@ interface Props {
   categories: CategoryRule[];
   queues: DownloadQueue[];
   defaultDir: string;
+  autoCategorize: boolean;
   onClose: () => void;
   onAdded: () => void;
   onCategoriesChanged: () => void;
@@ -38,6 +40,7 @@ export const DownloadInfoModal: React.FC<Props> = ({
   categories,
   queues,
   defaultDir,
+  autoCategorize,
   onClose,
   onAdded,
   onCategoriesChanged,
@@ -67,6 +70,7 @@ export const DownloadInfoModal: React.FC<Props> = ({
     if (!open) return;
     setErrMsg('');
     setAnotherCopyOf('');
+    setRememberPath(false);
     if (pending) {
       setUrl(pending.request.url);
       setFilename(pending.suggested_name || pending.request.filename || '');
@@ -112,7 +116,7 @@ export const DownloadInfoModal: React.FC<Props> = ({
       } catch (e) {
         if (!current) return;
         setPreflight(null);
-        setErrMsg(e instanceof Error ? e.message : 'Preflight failed');
+        setErrMsg(e instanceof Error ? formatFriendlyError(e.message) : 'Preflight failed');
       } finally {
         if (current) setProbing(false);
       }
@@ -125,6 +129,10 @@ export const DownloadInfoModal: React.FC<Props> = ({
   }, [url, open]);
 
   if (!open) return null;
+
+  const suggestedDir = destinationPreview(
+    defaultDir, category, categories, autoCategorize, recipes.find(r => r.id === recipeId), pending?.request.save_dir,
+  );
 
   const normalized = (value: string) => {
     try {
@@ -171,7 +179,7 @@ export const DownloadInfoModal: React.FC<Props> = ({
       onAdded();
       onClose();
     } catch (e) {
-      setErrMsg(e instanceof Error ? e.message : 'Failed to queue download');
+      setErrMsg(e instanceof Error ? formatFriendlyError(e.message) : 'Failed to queue download');
     } finally {
       setSubmitting(false);
     }
@@ -297,6 +305,7 @@ export const DownloadInfoModal: React.FC<Props> = ({
                   onChange={(e) => setCategory(e.target.value)}
                   className="flex-1 px-3 py-2 rounded-xl border border-line bg-surface"
                 >
+                  {!category && <option value="">Auto-detect</option>}
                   {categories.map((c) => (
                     <option key={c.id} value={c.name}>
                       {c.name}
@@ -344,12 +353,13 @@ export const DownloadInfoModal: React.FC<Props> = ({
             </div>
 
             <div className="space-y-1 sm:col-span-2">
-              <label className="block font-medium text-fg3">Save As Directory</label>
+              <label className="block font-medium text-fg3">Save As Directory · {saveDir.trim() ? 'Custom' : 'Automatic'}</label>
               <input
                 type="text"
                 value={saveDir}
                 onChange={(e) => setSaveDir(e.target.value)}
-                placeholder={defaultDir ? `${defaultDir}\\${category || 'Other'}` : 'Default category folder'}
+                aria-label="Save directory"
+                placeholder={suggestedDir || 'Default download folder'}
                 className="w-full px-3 py-2 rounded-xl border border-line bg-surface font-mono"
               />
               <label className="inline-flex items-center gap-2 pt-1 cursor-pointer text-fg3">

@@ -114,7 +114,8 @@ func TestTorrentEngineLocalSeedingAndSelectiveDownload(t *testing.T) {
 	}
 	defer store.Close()
 
-	saveDir := filepath.Join(workDir, "dl")
+	base := filepath.Join(workDir, "Nexora")
+	saveDir := filepath.Join(base, "Torrents")
 	unlimitedIface := netif.Interface{
 		GUID:         "{ETH-TOR}",
 		IfIndex:      21,
@@ -126,6 +127,7 @@ func TestTorrentEngineLocalSeedingAndSelectiveDownload(t *testing.T) {
 	mgr, err := NewManager(ManagerOptions{
 		Store:          store,
 		DefaultSaveDir: saveDir,
+		ManagedBase:    func() string { return base },
 		DiscoverFunc: func() ([]netif.Interface, error) {
 			return []netif.Interface{unlimitedIface}, nil
 		},
@@ -144,6 +146,10 @@ func TestTorrentEngineLocalSeedingAndSelectiveDownload(t *testing.T) {
 	}
 	defer mgr.Close()
 
+	old := time.Now().Add(-48 * time.Hour)
+	if err := os.Chtimes(base, old, old); err != nil {
+		t.Fatal(err)
+	}
 	// Find index of keep.bin.
 	probe, err := mgr.Probe("", torrentBytes)
 	if err != nil {
@@ -190,6 +196,16 @@ func TestTorrentEngineLocalSeedingAndSelectiveDownload(t *testing.T) {
 		t.Fatalf("torrent did not complete selective download: %+v", mgr.List())
 	}
 
+	for stop := time.Now().Add(3 * time.Second); ; {
+		st, err := os.Stat(base)
+		if err == nil && st.ModTime().After(old.Add(time.Hour)) {
+			break
+		}
+		if time.Now().After(stop) {
+			t.Fatal("torrent completion did not refresh managed root")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 	gotBytes, err := os.ReadFile(filepath.Join(saveDir, "bundle", "keep.bin"))
 	if err != nil {
 		t.Fatalf("read downloaded keep.bin: %v", err)

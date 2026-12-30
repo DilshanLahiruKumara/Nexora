@@ -106,6 +106,7 @@ func runDaemon(args []string, stdout, stderr io.Writer) int {
 		if tm, tmErr := torrent.NewManager(torrent.ManagerOptions{
 			Store:          torStore,
 			DefaultSaveDir: filepath.Join(mgr.GetSettings().DownloadDir, queue.CategoryTorrents),
+			ManagedBase:    func() string { return mgr.GetSettings().DownloadDir },
 			Monitor:        mon,
 		}); tmErr == nil {
 			torMgr = tm

@@ -66,7 +66,7 @@ type Server struct {
 	transferViews   map[string]time.Time
 
 	popupStateMu         sync.Mutex
-	handoffMu            sync.Mutex
+	handoffMu            [64]sync.Mutex
 	sessionInitiatedJobs map[string]time.Time
 	completePopupShown   map[string]time.Time
 
@@ -84,7 +84,7 @@ func NewServer(cfg Config) (*Server, error) {
 		cfg.DataDir = DefaultDataDir()
 	}
 	if cfg.Version == "" {
-		cfg.Version = "1.5.0"
+		cfg.Version = "1.5.1"
 	}
 
 	tok := cfg.Token
@@ -1181,10 +1181,18 @@ func (s *Server) handleMediaDownload(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, job)
 }
 
+// A bounded set of locks keeps lookups behind the corresponding add, even
+// across native connections. Unrelated IDs can usually proceed independently.
+func (s *Server) handoffLock(id string) *sync.Mutex {
+	hash := sha256.Sum256([]byte(id))
+	return &s.handoffMu[int(hash[0])%len(s.handoffMu)]
+}
+
 func (s *Server) handlePipeMessage(ctx context.Context, msg ipc.Message) ipc.Response {
 	if msg.Type != ipc.MsgAddDownload {
 		return s.handlePipeMessageUncached(ctx, msg)
 	}
+	msg.RequestID = strings.TrimSpace(msg.RequestID)
 	if msg.RequestID == "" || len(msg.RequestID) > 128 {
 		return ipc.Response{
 			Version:   ipc.ProtocolVersion,
@@ -1194,8 +1202,9 @@ func (s *Server) handlePipeMessage(ctx context.Context, msg ipc.Message) ipc.Res
 			Error:     "request_id is required",
 		}
 	}
-	s.handoffMu.Lock()
-	defer s.handoffMu.Unlock()
+	lock := s.handoffLock(msg.RequestID)
+	lock.Lock()
+	defer lock.Unlock()
 
 	sum := sha256.Sum256(msg.Payload)
 	payloadHash := hex.EncodeToString(sum[:])
@@ -1408,6 +1417,9 @@ func (s *Server) handlePipeMessageUncached(ctx context.Context, msg ipc.Message)
 		if reqID == "" {
 			return ipc.Response{Version: ipc.ProtocolVersion, RequestID: msg.RequestID, OK: false, ErrorCode: ipc.ErrCodeInternal, Error: "request_id is required"}
 		}
+		lock := s.handoffLock(reqID)
+		lock.Lock()
+		defer lock.Unlock()
 		rec, found, err := s.cfg.Manager.LookupBrowserHandoff(reqID)
 		if err != nil {
 			return ipc.Response{Version: ipc.ProtocolVersion, RequestID: msg.RequestID, OK: false, ErrorCode: ipc.ErrCodeInternal, Error: err.Error()}
@@ -1433,7 +1445,7 @@ func (s *Server) handlePipeMessageUncached(ctx context.Context, msg ipc.Message)
 					state = ipc.HandoffStateRejected
 				}
 			} else {
-				state = ipc.HandoffStateAbsent
+				return ipc.Response{Version: ipc.ProtocolVersion, RequestID: msg.RequestID, ErrorCode: ipc.ErrCodeInternal, Error: "handoff outcome unknown"}
 			}
 		}
 		errMsg := ""

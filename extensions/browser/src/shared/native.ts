@@ -25,7 +25,7 @@ interface PendingPortCall {
 
 const SESSION_STATE_KEY = 'nativeConnectionState';
 const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
-const COLD_START_TIMEOUT_MS = 6_000;
+const COLD_START_TIMEOUT_MS = 12_000;
 const RECONNECT_BACKOFF_MS = [500, 1500, 4000];
 const MAX_HANDOFF_RECORDS = 32;
 const HANDOFF_RECORD_TTL_MS = 10 * 60 * 1000;
@@ -111,10 +111,6 @@ function scheduleReconnect(): void {
 function handlePortMessage(raw: unknown): void {
   const resp = raw as IpcResponse<unknown> | undefined;
   if (!resp || typeof resp !== 'object') return;
-  if (connectionState !== 'READY' && nativeEnabled) {
-    setConnectionState('READY');
-    reconnectAttempt = 0;
-  }
   const reqId = resp.request_id;
   if (!reqId) return;
   const pending = pendingCalls.get(reqId);
@@ -252,7 +248,7 @@ export async function ensureNativeReady(timeoutMs = COLD_START_TIMEOUT_MS): Prom
       type: 'ping',
     };
     const resp = await sendViaPort<undefined, StatusPayload>(activePort, pingMsg, timeoutMs);
-    if (resp.ok) {
+    if (resp.ok && nativeEnabled && port === activePort) {
       setConnectionState('READY');
       reconnectAttempt = 0;
       return true;
@@ -348,7 +344,7 @@ export async function sendNative<ReqPayload = unknown, RespPayload = unknown>(
     return resp;
   }
 
-  if (!port) {
+  if (!port || connectionState !== 'READY') {
     const ready = await ensureNativeReady(COLD_START_TIMEOUT_MS);
     if (!ready || !port) {
       return {
@@ -408,16 +404,39 @@ export function sendStatus(): Promise<IpcResponse<StatusPayload>> {
   return sendNative<undefined, StatusPayload>('status');
 }
 
-export function sendGetHandoffStatus(requestId: string): Promise<IpcResponse<HandoffStatusPayload>> {
-  return sendNative<GetHandoffStatusPayload, HandoffStatusPayload>('get_handoff_status', {
-    request_id: requestId,
-  });
+export async function sendGetHandoffStatus(requestId: string): Promise<IpcResponse<HandoffStatusPayload>> {
+  const payload = { request_id: requestId };
+  // Recovery while disabled sends only an ID, never cookies or a new add.
+  let response: IpcResponse<HandoffStatusPayload>;
+  if (nativeEnabled) {
+    response = await sendNative('get_handoff_status', payload);
+  } else {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const timeout = new Promise<IpcResponse<HandoffStatusPayload>>(resolve => {
+        timer = setTimeout(() => resolve({
+          version: PROTOCOL_VERSION, ok: false, error_code: 'transport_disconnected',
+        }), COLD_START_TIMEOUT_MS);
+      });
+      response = await Promise.race([
+        sendStatelessNative<GetHandoffStatusPayload, HandoffStatusPayload>('get_handoff_status', payload),
+        timeout,
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+  if (response.ok && response.payload?.request_id !== requestId) {
+    return { version: PROTOCOL_VERSION, ok: false, error_code: 'internal_error', error: 'Mismatched handoff status.' };
+  }
+  return response;
 }
 
 export function sendAddDownload(
   payload: AddDownloadPayload,
   requestId?: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  onDispatch?: () => void
 ): Promise<
   IpcResponse<{ job_id?: string; pending_id?: string; confirm?: boolean; filename?: string }> & {
     not_sent?: boolean;
@@ -450,9 +469,9 @@ export function sendAddDownload(
     let sentOverWire = false;
     let resp: IpcResponse<{ job_id?: string; pending_id?: string; confirm?: boolean; filename?: string }>;
     if (typeof chrome.runtime?.connectNative === 'function') {
-      if (!port) {
+      if (!port || connectionState !== 'READY') {
         const ready = await ensureNativeReady(COLD_START_TIMEOUT_MS);
-        if (!ready || !port) {
+        if (!ready || !port || !nativeEnabled || getNativeConnectionState() !== 'READY') {
           await chrome.storage.local.set({
             [key]: { request_id: id, state: 'rejected', error: 'host_offline', updated_at: Date.now() },
           });
@@ -481,12 +500,14 @@ export function sendAddDownload(
           not_sent: true,
         };
       }
+      onDispatch?.();
       sentOverWire = true;
       resp = await sendViaPort<
         AddDownloadPayload,
         { job_id?: string; pending_id?: string; confirm?: boolean; filename?: string }
       >(port, { version: PROTOCOL_VERSION, request_id: id, type: 'add_download', payload }, DEFAULT_REQUEST_TIMEOUT_MS);
     } else {
+      onDispatch?.();
       sentOverWire = true;
       resp = await sendStatelessNative<
         AddDownloadPayload,
@@ -510,15 +531,13 @@ export function sendAddDownload(
 
     const isRejected =
       !resp.ok && (resp.error_code === 'excluded' || resp.error_code === 'invalid_url');
-    const state = resp.ok ? 'accepted' : isRejected ? 'rejected' : 'uncertain';
+    const state = resp.ok && (resp.payload?.job_id || resp.payload?.pending_id)
+      ? 'accepted' : isRejected || (resp as { not_sent?: boolean }).not_sent ? 'rejected' : 'uncertain';
     await chrome.storage.local.set({
-      [key]: { request_id: id, state, error: resp.error || '', updated_at: Date.now() },
-      lastHandoff: {
-        request_id: id,
-        state,
-        error: resp.error || '',
-      },
-    });
+      [key]: { request_id: id, state, error: resp.error_code || '', updated_at: Date.now() },
+      // The auto-handoff owner publishes status after browser cleanup.
+      ...(!signal && { lastHandoff: { request_id: id, state, error: resp.error_code || '' } }),
+    }).catch(() => {}); // a local status write must not discard an ACK
     if (state === 'accepted' || state === 'rejected') {
       void pruneTerminalHandoffRecords();
     }

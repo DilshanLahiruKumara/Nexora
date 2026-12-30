@@ -1,79 +1,52 @@
-# Browser Extension Store Publishing & Universal Native Messaging Guide
+# Nexora v1.5.1 browser store submissions
 
-Nexora ships a single Manifest V3 extension codebase in `extensions/browser/` with target builds for **Chrome/Chromium**, **Microsoft Edge**, and **Mozilla Firefox**, backed by a universal **7-browser HKCU Native Messaging installer** (`chrome`, `edge`, `brave`, `vivaldi`, `opera`, `chromium`, `firefox`).
+## 1. Build and verify
 
----
-
-## 1. Build All Extension Bundles
-
-From the repository root (or inside `extensions/browser/`):
+From the repository root on Windows, run the following commands.
 
 ```powershell
-cd extensions\browser
+Set-Location extensions\browser
 npm ci
 npm run typecheck
+node --test test/handoff.test.mjs
 npm run build
+Set-Location ..\..
+.\scripts\build-release.ps1 -Version "1.5.1"
 ```
 
-This produces clean, store-ready bundles under `extensions/browser/dist/`:
-- `dist/chrome/` (Chrome, Brave, Vivaldi, Opera, Chromium)
-- `dist/edge/` (Microsoft Edge Add-ons)
-- `dist/firefox/` (Mozilla AMO)
+Use the versioned archives in `release/`. Verify their hashes against `SHA256SUMS.txt` and check that each extension has a root manifest and forward-slash paths. Test automatic capture with browser Save As enabled, fallback with the desktop host unavailable and restart recovery. Confirm the floating media panel stays hidden on restricted video hosts, including short links and privacy-enhanced embeds.
 
-And `scripts/build-release.ps1` packages versioned zip archives (`nexora-extension-{chrome,edge,firefox}-v1.1.0.zip`) into `release/`.
+## 2. Update the published listings
 
----
+| Store | Existing listing ID | Archive |
+| --- | --- | --- |
+| Chrome Web Store | `acndbinkfmakejpabikfkhhbmmbbicii` | `nexora-extension-chrome-v1.5.1.zip` |
+| Microsoft Edge Add-ons | `odpeamgoacnacdcoejdfdecohgjpmafm` | `nexora-extension-edge-v1.5.1.zip` |
+| Firefox AMO | `nexora@dilshanlahiru.com` | `nexora-extension-firefox-v1.5.1.zip` |
 
-## 2. Store Submission Checklist
+Chrome and Edge use their existing store listings. Keep the published IDs in `internal/ipc/store_ids.go` and `installer/nexora.iss`. Firefox embeds its ID in the Gecko manifest. Attach `nexora-extension-source-v1.5.1.zip` for AMO review with the reproduction steps `npm ci` and `npm run build` from the extracted source root. Compare `dist/firefox/` to the submitted archive.
 
-### A. Mozilla Firefox Add-ons (AMO)
-- **Manifest location:** `extensions/browser/manifests/firefox.json`
-- **Gecko ID:** `nexora@dilshanlahiru.com`
-- **Minimum Version:** Firefox `121.0+`
-- **Data Collection Declaration:** `"data_collection_permissions": { "required": ["none"] }` is already configured under `browser_specific_settings.gecko`.
-- **Upload:** Zip the contents of `extensions/browser/dist/firefox/` (`nexora-extension-firefox-vX.Y.Z.zip`) to AMO Developer Hub and attach source bundle if requested (`extensions/browser/`).
+Firefox 140 or newer uses its built-in data consent prompt. Nexora declares `authenticationInfo`, `browsingActivity` and `websiteContent` as required under `data_collection_permissions` for session credentials, URLs, links and request information transmitted to the local app. Local Native Messaging is a transmission under [Mozilla's add-on policies](https://extensionworkshop.com/documentation/publish/add-on-policies/). Review the [Firefox data categories](https://extensionworkshop.com/documentation/develop/firefox-builtin-data-consent/) and test the consent prompt on installation and upgrade.
 
-### B. Microsoft Edge Add-ons
-- **Manifest location:** `extensions/browser/manifests/edge.json`
-- **Upload:** Zip `extensions/browser/dist/edge/` (`nexora-extension-edge-vX.Y.Z.zip`) to Partner Center -> Microsoft Edge Add-ons.
-- **Privacy Policy:** Link to `docs/PRIVACY_POLICY.md` (100% local Named Pipe IPC, zero telemetry, zero remote servers).
+## 3. Privacy disclosures and permission justifications
 
-### C. Google Chrome Web Store
-- **Manifest location:** `extensions/browser/manifests/chrome.json`
-- **Supported Browsers via CRX / Web Store:** Google Chrome, Brave, Vivaldi, Opera, Chromium.
-- **Permission Justifications:**
-  - `downloads`: Intercept user-initiated file downloads to hand off to local multi-NIC acceleration.
-  - `nativeMessaging`: Communicate strictly with local `com.nexora.downloadmanager` host over owner-ACL Windows Named Pipes (`\\.\pipe\nexora-ipc-<SID>`).
-  - `webRequest` + host access: Detect direct HTML5 media streams (`mp4`, `m3u8`, `mpd`) and forward authenticated session cookies only on explicit download handoff.
-  - `storage`: Persist user toggle preferences locally.
+Use the [public privacy policy](https://dilshanlahiru.com/nexora/privacy.html) after verifying that the [repository copy](PRIVACY_POLICY.md) and the live page agree. Disclose the following in each store listing and privacy questionnaire, including [Chrome's disclosure review](https://developer.chrome.com/docs/webstore/program-policies/disclosure-requirements).
 
----
+Auto-Intercept Downloads is on by default. For each eligible handoff, the extension can automatically send the download URL, filename, size, media type, referring page, browser user agent and cookies matching the target URL to the local app. This can happen before you confirm a download in the desktop app. Cookies can authorize access to a signed-in account.
 
-## 3. Pinning Published Store IDs (Post-Approval)
+The extension calls `cookies.getAll` for the target URL when preparing a handoff. Manual link, media and in-page batch requests can also include these headers. Media requests may include a page title. Passive detection keeps candidates in tab memory. Turn off Auto-Intercept Downloads in the extension popup to stop new automatic captures. The extension can still check prior handoffs by request ID.
 
-Once approved by Google Chrome Web Store and Microsoft Edge Add-ons, update **4 lines** so future installs & Inno Setup upgrades automatically trust the Store IDs out of the box:
+Nexora communicates with the desktop app through `com.nexora.downloadmanager`. The app requests files from their source providers. It uses Windows DPAPI for persisted headers and pending confirmations. No analytics, telemetry or advertising data is sent to Nexora servers. Tell reviewers how to install the per-user desktop host and how to turn off automatic capture.
 
-1. **`internal/ipc/store_ids.go`** (lines 8–9):
-   ```go
-   ChromeStoreExtensionID = "<32-char-chrome-web-store-id>"
-   EdgeStoreExtensionID   = "<32-char-edge-addons-store-id>"
-   ```
-
-2. **`installer/nexora.iss`** (lines 4–9):
-   ```iss
-   #ifndef ChromeStoreExtID
-     #define ChromeStoreExtID "<32-char-chrome-web-store-id>"
-   #endif
-   #ifndef EdgeStoreExtID
-     #define EdgeStoreExtID "<32-char-edge-addons-store-id>"
-   #endif
-   ```
-
-When both values are non-empty:
-- `nexora install-native-host --auto` merges them automatically into `com.nexora.downloadmanager.chromium.json` and `com.nexora.downloadmanager.edge.json` while **preserving** any unpacked extension IDs stored in `%LOCALAPPDATA%\Nexora\native-host\registered_origins.json`.
-- `Nexora-Setup.exe` writes the optional zero-admin `HKCU\Software\Google\Chrome\Extensions\<ID>` and `HKCU\Software\Microsoft\Edge\Extensions\<ID>` keys cleanly.
-
----
+- `downloads` — Detect new downloads, pause eligible transfers and resume browser fallback. After desktop acceptance, cancel the browser transfer and remove its history entry.
+- `nativeMessaging` — Send download requests and check queue and handoff status through the local Windows host.
+- `alarms` — Recheck interrupted handoffs after the extension worker stops or restarts.
+- `storage` — Keep local preferences, connection state, request IDs and recovery records so an interrupted handoff can be resolved.
+- `webRequest` — Observe methods and redirects to avoid capturing known form submissions. Inspect response headers to identify media formats and sizes.
+- `tabs` — Associate detected media with a tab, read its source address and title, and update its badge and progress display.
+- `cookies` — Read cookies matching a download URL on demand so the desktop app can request files that require a signed-in session. This includes automatic capture.
+- `contextMenus` — Offer commands for individual links, selected links and magnet links.
+- `<all_urls>` — Support download and media detection, matching cookies and in-page controls across sites and frames, including separate file and media hosts.
 
 ## 4. Testing Unpacked & Side-Loaded Extensions Locally
 

@@ -51,6 +51,10 @@ func LaunchPopupWindow(mode, targetID, dataDir string) error {
 			}
 		}
 	}
+	if mode == "complete" {
+		// A browser fallback would activate a tab while the user is typing.
+		return fmt.Errorf("native completion popup unavailable")
+	}
 	return LaunchBrowserUI(dataDir, mode, targetID)
 }
 

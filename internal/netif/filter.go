@@ -274,6 +274,10 @@ func IsActiveVPNAdapter(ifc Interface) bool {
 
 	for _, kw := range nonVPNVirtualKeywords {
 		if strings.Contains(combined, kw) {
+			// Some VPN clients (Cisco AnyConnect) ship as "Miniport" adapters.
+			if kw == "miniport" && matchesVPNKeyword(combined) {
+				continue
+			}
 			return false
 		}
 	}
@@ -281,12 +285,19 @@ func IsActiveVPNAdapter(ifc Interface) bool {
 	if ifc.IfType == IfTypeTunnel || isTunnelAlias(nameLower) {
 		return true
 	}
+	if matchesVPNKeyword(combined) {
+		return true
+	}
+	return containsWord(combined, "vpn")
+}
+
+func matchesVPNKeyword(combined string) bool {
 	for _, kw := range vpnKeywords {
 		if strings.Contains(combined, kw) {
 			return true
 		}
 	}
-	return containsWord(combined, "vpn")
+	return false
 }
 
 // DetectActiveVPNAdapter scans discovered adapters and returns the first active

@@ -288,6 +288,9 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 
 	for i := range loadedJobs {
 		j := loadedJobs[i]
+		if j.ManagedBase == "" {
+			j.ManagedBase = st.DownloadDir
+		} // legacy jobs still require containment
 		if j.MediaSpecJSON != "" && !strings.HasPrefix(j.MediaSpecJSON, "dpapi:") {
 			var legacy MediaJobSpec
 			if err := json.Unmarshal([]byte(j.MediaSpecJSON), &legacy); err == nil {
@@ -481,6 +484,9 @@ func (m *Manager) tickSchedule() {
 			}
 
 			cand.Status = StatusActive
+			cand.AttemptRoute = nil
+			cand.ResumeCapability = engine.ResumeUnknown
+			cand.SingleStream = false
 			cand.NextRetryAt = 0
 			cand.Error = ""
 			cand.UpdatedAt = now.Unix()
@@ -539,9 +545,20 @@ func (m *Manager) executeJob(job *Job, ar *activeRun) {
 	defer m.wg.Done()
 	defer close(ar.done)
 
-	specs, st, recipe := m.buildSpecsForJob(job)
-	if len(specs) == 0 {
-		m.finishJobRun(job.ID, ar, nil, engine.ErrWaitingNetwork)
+	specs, st, recipe, routing, decision, specErr := m.buildSpecsForJob(job)
+	m.mu.Lock()
+	if j := m.jobs[job.ID]; j != nil && m.runs[job.ID] == ar {
+		// Persist only mode and reason. Proxy credentials and addresses stay out of telemetry.
+		j.AttemptRoute = &dialer.AutoRoutingDecision{
+			ConfiguredMode: decision.ConfiguredMode,
+			EffectiveMode:  decision.EffectiveMode,
+			Reason:         decision.Reason,
+			ActiveNICCount: decision.ActiveNICCount,
+		}
+	}
+	m.mu.Unlock()
+	if specErr != nil {
+		m.finishJobRun(job.ID, ar, nil, specErr)
 		return
 	}
 
@@ -581,11 +598,10 @@ func (m *Manager) executeJob(job *Job, ar *activeRun) {
 	}
 
 	if job.MediaSpecJSON != "" {
-		m.executeMediaJob(job, ar, specs, st, budget, maxConns, hdrs)
+		m.executeMediaJob(job, ar, specs, routing, budget, maxConns, hdrs)
 		return
 	}
 
-	routing, _ := m.resolveEffectiveRouting()
 	clientFn := m.routingClientFactory(routing, job.UseChromeTLS)
 	var mon netif.Monitor
 	if routing.Mode == dialer.RoutingDirectMultiNIC {
@@ -608,6 +624,7 @@ func (m *Manager) executeJob(job *Job, ar *activeRun) {
 		Routing:              routing,
 		ClientFactory:        clientFn,
 		Monitor:              mon,
+		OnResumeCapability:   m.recordCapability(job.ID, ar),
 		OnProgress: func(snap engine.ProgressSnapshot) {
 			m.mu.Lock()
 			j, ok := m.jobs[job.ID]
@@ -639,6 +656,16 @@ func (m *Manager) executeJob(job *Job, ar *activeRun) {
 	})
 
 	m.finishJobRun(job.ID, ar, res, err)
+}
+
+func (m *Manager) recordCapability(id string, ar *activeRun) func(engine.ResumeCapability) {
+	return func(capability engine.ResumeCapability) {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if j := m.jobs[id]; j != nil && m.runs[id] == ar {
+			j.ResumeCapability = capability
+		}
+	}
 }
 
 func (m *Manager) finishJobRun(jobID string, ar *activeRun, res *engine.Result, runErr error) {
@@ -707,6 +734,10 @@ func (m *Manager) finishJobRun(jobID string, ar *activeRun, res *engine.Result, 
 		}
 		j.Error = ""
 
+	case errors.Is(runErr, errAdaptersDisabled), errors.Is(runErr, engine.ErrAdapterCap):
+		j.Status = StatusFailed
+		j.Error = runErr.Error()
+
 	case engine.IsTransientNetworkError(runErr):
 		retry := m.retries[jobID]
 		retry.delay = min(time.Minute, max(2*time.Second, 2*retry.delay))
@@ -736,6 +767,11 @@ func (m *Manager) finishJobRun(jobID string, ar *activeRun, res *engine.Result, 
 	m.mu.Unlock()
 
 	if shouldNotifyCompleted {
+		go func() {
+			if err := storage.TouchDirChain(completedCopy.FinalPath, completedCopy.ManagedBase); err != nil {
+				log.Printf("refresh folder dates for job %s: %v", completedCopy.ID, err)
+			}
+		}()
 		m.onJobCompletedMuNotify(completedCopy)
 	}
 	if completionAction != "" && completionAction != "none" && completedFinalPath != "" {
@@ -773,7 +809,10 @@ func captureJobSampleHash(dlID, finalPath string, totalSize int64) (int64, strin
 }
 
 func (m *Manager) currentRoutingConfig() dialer.RoutingConfig {
-	st := m.GetSettings()
+	return routingConfig(m.GetSettings())
+}
+
+func routingConfig(st Settings) dialer.RoutingConfig {
 	var pw string
 	if st.ProxyPasswordEnc != "" {
 		if dec, err := security.UnprotectString(st.ProxyPasswordEnc); err == nil {
@@ -801,37 +840,42 @@ func (m *Manager) routingClientFactory(routing dialer.RoutingConfig, useChromeTL
 }
 
 func (m *Manager) resolveEffectiveRouting() (dialer.RoutingConfig, dialer.AutoRoutingDecision) {
-	cfg := m.currentRoutingConfig()
-	mode := dialer.NormalizeRoutingMode(cfg.Mode)
+	cfg, dec, _, _ := m.resolveRoutingSnapshot(m.GetSettings())
+	return cfg, dec
+}
+
+func (m *Manager) resolveRoutingSnapshot(st Settings) (dialer.RoutingConfig, dialer.AutoRoutingDecision, []netif.Interface, error) {
+	cfg := routingConfig(st)
+	mode := cfg.Mode
 	switch mode {
 	case dialer.RoutingCustomProxy:
 		return cfg, dialer.AutoRoutingDecision{
 			ConfiguredMode: dialer.RoutingCustomProxy,
 			EffectiveMode:  dialer.RoutingCustomProxy,
 			Reason:         "custom_proxy",
-		}
+		}, nil, nil
 	case dialer.RoutingSystemVPN:
 		return cfg, dialer.AutoRoutingDecision{
 			ConfiguredMode: dialer.RoutingSystemVPN,
 			EffectiveMode:  dialer.RoutingSystemVPN,
 			Reason:         "manual_vpn",
 			SystemProxyURL: dialer.SanitizedProxyDisplay(m.sysProxyFunc()),
-		}
+		}, nil, nil
 	case dialer.RoutingDirectMultiNIC:
-		active, _ := m.discoverFunc()
+		active, err := m.discoverFunc()
 		return cfg, dialer.AutoRoutingDecision{
 			ConfiguredMode: dialer.RoutingDirectMultiNIC,
 			EffectiveMode:  dialer.RoutingDirectMultiNIC,
 			Reason:         "manual_direct",
 			ActiveNICCount: len(active),
-		}
+		}, active, err
 	default:
 		all, _ := m.discoverAllFunc()
-		active, _ := m.discoverFunc()
+		active, err := m.discoverFunc()
 		dec := dialer.ResolveAutoRouting(all, active, m.sysProxyFunc())
 		resolvedCfg := cfg
 		resolvedCfg.Mode = dec.EffectiveMode
-		return resolvedCfg, dec
+		return resolvedCfg, dec, active, err
 	}
 }
 
@@ -848,6 +892,15 @@ func (m *Manager) RoutedHTTPClient(timeout time.Duration) (*http.Client, error) 
 // RoutingStatus returns the live resolved routing mode, reason, and cached Exit IP.
 func (m *Manager) RoutingStatus(_ context.Context) dialer.AutoRoutingDecision {
 	_, dec := m.resolveEffectiveRouting()
+	// Manual Direct ignores VPNs and proxies, but the UI still needs to know
+	// about them to suggest switching when direct connections fail.
+	if dec.ConfiguredMode == dialer.RoutingDirectMultiNIC {
+		all, _ := m.discoverAllFunc()
+		if vpn, ok := netif.DetectActiveVPNAdapter(all); ok {
+			dec.VPNAdapterName = vpn.FriendlyName
+		}
+		dec.SystemProxyURL = dialer.SanitizedProxyDisplay(m.sysProxyFunc())
+	}
 	m.mu.Lock()
 	for _, ov := range m.ifaceCache {
 		if ov.PublicIP != "" {
@@ -921,7 +974,11 @@ func (m *Manager) TestRouting(ctx context.Context, override *dialer.RoutingConfi
 	return res, dec
 }
 
-func (m *Manager) buildSpecsForJob(job *Job) ([]engine.InterfaceSpec, Settings, *Recipe) {
+// errAdaptersDisabled is a configuration problem, not an outage, so it must not
+// match engine.IsTransientNetworkError and loop in waiting_network.
+var errAdaptersDisabled = errors.New("all network adapters are turned off for downloads; turn one on in Network settings")
+
+func (m *Manager) buildSpecsForJob(job *Job) ([]engine.InterfaceSpec, Settings, *Recipe, dialer.RoutingConfig, dialer.AutoRoutingDecision, error) {
 	m.mu.Lock()
 	st := m.settings
 	m.mu.Unlock()
@@ -939,36 +996,30 @@ func (m *Manager) buildSpecsForJob(job *Job) ([]engine.InterfaceSpec, Settings, 
 		}
 	}
 
-	routing, dec := m.resolveEffectiveRouting()
-	if routing.Mode != dialer.RoutingDirectMultiNIC && dec.Reason != "single_nic_os_default" {
+	routing, dec, active, err := m.resolveRoutingSnapshot(st)
+	if routing.Mode != dialer.RoutingDirectMultiNIC && (dec.Reason != "single_nic_os_default" || err != nil || len(active) == 0) {
 		virt := dialer.VirtualRoutingInterfaceForDecision(routing, dec)
 		pref := st.InterfacePrefs[virt.StableID()]
 		return []engine.InterfaceSpec{{
 			Interface:            virt,
 			CapBytes:             pref.CapBytes,
 			RateLimitBytesPerSec: pref.RateLimitBps,
-		}}, st, matchedRecipe
+		}}, st, matchedRecipe, routing, dec, nil
 	}
 
-	active, err := m.discoverFunc()
 	if err != nil || len(active) == 0 {
-		if dec.Reason == "single_nic_os_default" {
-			virt := dialer.VirtualRoutingInterfaceForDecision(routing, dec)
-			pref := st.InterfacePrefs[virt.StableID()]
-			return []engine.InterfaceSpec{{
-				Interface:            virt,
-				CapBytes:             pref.CapBytes,
-				RateLimitBytesPerSec: pref.RateLimitBps,
-			}}, st, matchedRecipe
-		}
-		return nil, Settings{}, nil
+		return nil, st, matchedRecipe, routing, dec, engine.ErrWaitingNetwork
 	}
+
+	// Under Auto with a sole adapter, traffic follows the OS default route
+	// whatever the adapter's switch says, so honouring it would only strand jobs.
+	soleAutoAdapter := dec.Reason == "single_nic_os_default" && len(active) == 1
 
 	var specs []engine.InterfaceSpec
 	for _, ifc := range active {
 		id := ifc.StableID()
 		pref, hasPref := st.InterfacePrefs[id]
-		if hasPref && !pref.Enabled {
+		if hasPref && !pref.Enabled && !soleAutoAdapter {
 			continue
 		}
 		specs = append(specs, engine.InterfaceSpec{
@@ -977,7 +1028,10 @@ func (m *Manager) buildSpecsForJob(job *Job) ([]engine.InterfaceSpec, Settings, 
 			RateLimitBytesPerSec: pref.RateLimitBps,
 		})
 	}
-	return specs, st, matchedRecipe
+	if len(specs) == 0 {
+		return nil, st, matchedRecipe, routing, dec, errAdaptersDisabled
+	}
+	return specs, st, matchedRecipe, routing, dec, nil
 }
 
 // Preflight analyzes rawURL using the best active bound or routed HTTP client and
@@ -1078,7 +1132,7 @@ func (m *Manager) prepareJob(req AddJobRequest) (Job, error) {
 	if saveDir == "" {
 		saveDir = st.DownloadDir
 		autoCat := st.AutoCategorize
-		if recipe != nil {
+		if recipe != nil && !recipe.Builtin {
 			autoCat = recipe.AutoCategorize
 		}
 		if autoCat && cat != "" {
@@ -1164,6 +1218,8 @@ func (m *Manager) prepareJob(req AddJobRequest) (Job, error) {
 		URL:              strings.TrimSpace(req.URL),
 		Filename:         filename,
 		FinalPath:        finalPath,
+		ManagedBase:      st.DownloadDir,
+		ResumeCapability: engine.ResumeUnknown,
 		Category:         cat,
 		QueueID:          queueID,
 		RecipeID:         req.RecipeID,
@@ -2162,7 +2218,7 @@ func (m *Manager) AddMediaJob(ctx context.Context, req AddMediaJobRequest) (Job,
 	if saveDir == "" {
 		saveDir = st.DownloadDir
 		autoCat := st.AutoCategorize
-		if recipe != nil {
+		if recipe != nil && !recipe.Builtin {
 			autoCat = recipe.AutoCategorize
 		}
 		if autoCat && cat != "" {
@@ -2262,6 +2318,8 @@ func (m *Manager) AddMediaJob(ctx context.Context, req AddMediaJobRequest) (Job,
 		URL:              strings.TrimSpace(req.URL),
 		Filename:         filename,
 		FinalPath:        finalPath,
+		ManagedBase:      st.DownloadDir,
+		ResumeCapability: engine.ResumeUnknown,
 		Category:         cat,
 		RecipeID:         req.RecipeID,
 		Status:           StatusQueued,
@@ -2314,7 +2372,7 @@ func (m *Manager) executeMediaJob(
 	job *Job,
 	ar *activeRun,
 	specs []engine.InterfaceSpec,
-	st Settings,
+	routing dialer.RoutingConfig,
 	budget scheduler.BoostBudgetPolicy,
 	maxConns int,
 	hdrs map[string]string,
@@ -2357,7 +2415,6 @@ func (m *Manager) executeMediaJob(
 		m.mu.Unlock()
 	}
 
-	routing, _ := m.resolveEffectiveRouting()
 	cf := m.routingClientFactory(routing, job.UseChromeTLS)
 	var mon netif.Monitor
 	if routing.Mode == dialer.RoutingDirectMultiNIC {
@@ -2467,6 +2524,7 @@ func (m *Manager) executeMediaJob(
 			Routing:              routing,
 			ClientFactory:        cf,
 			Monitor:              mon,
+			OnResumeCapability:   m.recordCapability(job.ID, ar),
 			OnProgress:           emitProg,
 		})
 		if dErr != nil {

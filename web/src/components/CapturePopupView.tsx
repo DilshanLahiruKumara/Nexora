@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api';
+import { destinationPreview, displayAddress, formatFriendlyError } from '../downloadHelpers';
 import { formatBytes } from '../format';
 import { nativeCloseWindow, nativePickFolder, nativeSetTitle } from '../native';
 import {
@@ -60,10 +61,8 @@ export function routeBadgeLabel(routingStatus: RoutingStatus | null): { label: s
   const eff = routingStatus.effective_mode;
   if (eff === 'custom_proxy') return { label: 'Custom Proxy', tunneled: true };
   if (eff === 'system_vpn') {
-    if (reason === 'vpn_adapter' || reason === 'system_proxy' || routingStatus.configured_mode === 'system_vpn') {
-      return { label: 'Auto: VPN', tunneled: true };
-    }
-    return { label: 'Direct', tunneled: false };
+    if (reason === 'single_nic_os_default') return { label: 'Auto (OS default)', tunneled: false };
+    return { label: routingStatus.configured_mode === 'auto' ? 'Auto: VPN / Proxy' : 'VPN / Proxy', tunneled: true };
   }
   if ((routingStatus.active_nic_count || 0) >= 2) {
     return { label: `${routingStatus.active_nic_count} adapters`, tunneled: false };
@@ -151,15 +150,6 @@ export const CapturePopupView: React.FC<Props> = ({
     }
   }, [pendingFromWS]);
 
-  useEffect(() => {
-    if (!saveDir && settings?.download_dir && category) {
-      const catObj = categories.find((c) => c.name === category);
-      if (catObj?.save_dir) {
-        setSaveDir(catObj.save_dir);
-      }
-    }
-  }, [category, categories, saveDir, settings?.download_dir]);
-
   const handleCancel = async () => {
     try {
       await api.dismissPending(pendingId);
@@ -194,7 +184,7 @@ export const CapturePopupView: React.FC<Props> = ({
         onStarted(job);
       }
     } catch (err) {
-      setErrMsg(err instanceof Error ? err.message : 'Failed to start download');
+      setErrMsg(err instanceof Error ? formatFriendlyError(err.message) : 'Failed to start download');
       setSubmitting(false);
     }
   };
@@ -217,7 +207,7 @@ export const CapturePopupView: React.FC<Props> = ({
   });
 
   const handlePickFolder = async () => {
-    const chosen = await nativePickFolder(saveDir || settings?.download_dir || '');
+    const chosen = await nativePickFolder(saveDir || suggestedDir);
     if (chosen) setSaveDir(chosen);
   };
 
@@ -234,9 +224,10 @@ export const CapturePopupView: React.FC<Props> = ({
 
   const route = routeBadgeLabel(routingStatus);
   const displayName = filename || pending?.suggested_name || 'Incoming Download';
-  const defaultPlaceholder = settings?.download_dir
-    ? `${settings.download_dir}\\${category || 'Other'}`
-    : 'Default category folder';
+  const recipe = recipes.find((r) => r.id === recipeId);
+  const suggestedDir = destinationPreview(
+    settings?.download_dir || '', category, categories, !!settings?.auto_categorize, recipe, pending?.request.save_dir,
+  );
 
   return (
     <div className="h-screen w-screen overflow-y-auto bg-canvas text-fg flex flex-col justify-between p-4 select-none">
@@ -282,7 +273,7 @@ export const CapturePopupView: React.FC<Props> = ({
           <div>
             <label className="block text-[11px] text-fg3 mb-1">Download URL</label>
             <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-surface border border-line font-mono text-[11px] text-fg2">
-              <span className="truncate flex-1 select-text">{pending?.request.url || 'Loading...'}</span>
+              <span className="truncate flex-1 select-text">{displayAddress(pending?.request.url || 'Loading...')}</span>
               <button
                 type="button"
                 onClick={() => {
@@ -363,7 +354,7 @@ export const CapturePopupView: React.FC<Props> = ({
           {/* Save Path + Native Folder Picker */}
           <div>
             <div className="flex items-center justify-between mb-1">
-              <label className="text-[11px] text-fg3">Save To Folder</label>
+              <label className="text-[11px] text-fg3">Save To Folder · {saveDir.trim() ? 'Custom' : 'Automatic'}</label>
               <label className="inline-flex items-center gap-1.5 text-[11px] text-fg3 cursor-pointer">
                 <input
                   type="checkbox"
@@ -379,7 +370,8 @@ export const CapturePopupView: React.FC<Props> = ({
                 type="text"
                 value={saveDir}
                 onChange={(e) => setSaveDir(e.target.value)}
-                placeholder={defaultPlaceholder}
+                aria-label="Save directory"
+                placeholder={suggestedDir || 'Default download folder'}
                 className="flex-1 px-2.5 py-1.5 rounded-lg bg-surface border border-line focus:border-accent/30 focus:outline-none font-mono text-[11px]"
               />
               <button

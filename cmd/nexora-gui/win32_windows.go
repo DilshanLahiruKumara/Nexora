@@ -67,6 +67,17 @@ var dpiWndProc = windows.NewCallback(func(hwnd, msg, wParam, lParam uintptr) uin
 	if old == 0 {
 		return 0
 	}
+	switch msg {
+	case wmReveal:
+		if presentation.ready {
+			revealWindow(hwnd, presentation.mode)
+		}
+		return 0
+	case 6: // WM_ACTIVATE
+		if wParam&0xffff != 0 {
+			releaseTemporaryRaise(hwnd)
+		}
+	}
 	result, _, _ := procCallWindowProcW.Call(old, hwnd, msg, wParam, lParam)
 	if msg == 0x02E0 && lParam != 0 {
 		var r winRect
@@ -95,7 +106,14 @@ const (
 	dwmwaUseImmersiveDarkMode19 = 19
 	colorRefObsidian            = 0x00160D09 // #090D16 in 0x00BBGGRR
 	gclpHbrBackground           = ^uintptr(9)
-	swShow                      = 5
+	swShowNoActivate            = 4
+	swpFrameChanged             = 0x0020
+	gwlExStyle                  = ^uintptr(19)
+	wsExAppWindow               = 0x40000
+	wsExToolWindow              = 0x80
+	wsExNoActivate              = 0x08000000
+	wsExTopMost                 = 8
+	wmReveal                    = 0x8000 + 101
 	swpNoSize                   = 0x0001
 	swpNoMove                   = 0x0002
 	swpNoZOrder                 = 0x0004
@@ -147,10 +165,10 @@ var (
 	procGetMonitorInfoW     = user32DLL.NewProc("GetMonitorInfoW")
 	procGetCursorPos        = user32DLL.NewProc("GetCursorPos")
 	procGetForegroundWindow = user32DLL.NewProc("GetForegroundWindow")
-	procGetWinThreadProcId  = user32DLL.NewProc("GetWindowThreadProcessId")
-	procAttachThreadInput   = user32DLL.NewProc("AttachThreadInput")
-	procBringWindowToTop    = user32DLL.NewProc("BringWindowToTop")
-	procSetActiveWindow     = user32DLL.NewProc("SetActiveWindow")
+	procIsIconic            = user32DLL.NewProc("IsIconic")
+	procFlashWindowEx       = user32DLL.NewProc("FlashWindowEx")
+	procPostMessage         = user32DLL.NewProc("PostMessageW")
+	procGetWindowLongPtrW   = user32DLL.NewProc("GetWindowLongPtrW")
 	shcoreDLL               = windows.NewLazySystemDLL("shcore.dll")
 	procGetDpiForMonitor    = shcoreDLL.NewProc("GetDpiForMonitor")
 )
@@ -193,45 +211,131 @@ func focusWindowByPropKey(key string) bool {
 	state := &enumWindowState{key: ptr}
 	enumerateWindows(state)
 	if state.found != 0 {
-		forceForegroundWindow(state.found, false)
-		return true
+		// The owner knows the current view (including an in-place completion)
+		// and whether the topmost bit was set by the user.
+		ok, _, _ := procPostMessage.Call(state.found, wmReveal, 0, 0)
+		return ok != 0
 	}
 	return false
 }
 
-// forceForegroundWindow reliably brings a popup in front of active browser windows
-// without leaving it permanently stuck on top unless keepTopMost is true.
-func forceForegroundWindow(hwnd uintptr, keepTopMost bool) {
+type presentationPolicy uint32
+
+const (
+	dashboard presentationPolicy = iota
+	interactivePopup
+	notification
+)
+
+func (p presentationPolicy) interactive() bool { return p != notification }
+
+// Leave a visible dashboard in its current placement, including maximized.
+func (p presentationPolicy) showCommand(iconic, visible bool) uintptr {
+	if !p.interactive() {
+		return swShowNoActivate
+	}
+	if iconic {
+		return swRestore
+	}
+	if !visible {
+		return swShowNoActivate
+	}
+	return 0
+}
+
+func (p presentationPolicy) style(style uintptr, startup bool) uintptr {
+	if p.interactive() {
+		style = (style | wsExAppWindow) &^ wsExToolWindow
+		if !startup {
+			return style &^ wsExNoActivate
+		}
+	}
+	return style | wsExNoActivate
+}
+
+// One WebView per GUI process. Only accessed on its locked UI thread.
+type windowPresentation struct {
+	mode                     presentationPolicy
+	ready, pinned, temporary bool
+}
+
+var presentation windowPresentation
+
+func (p *windowPresentation) releaseRaise() bool {
+	drop := p.temporary && !p.pinned
+	p.temporary = false
+	return drop
+}
+
+func releaseTemporaryRaise(hwnd uintptr) {
+	if presentation.releaseRaise() {
+		setAlwaysOnTop(hwnd, false)
+	}
+}
+
+func applyPresentationStyle(hwnd uintptr, policy presentationPolicy, startup bool) {
+	style, _, _ := procGetWindowLongPtrW.Call(hwnd, gwlExStyle)
+	next := policy.style(style, startup)
+	if style == next {
+		return
+	}
+	if visible, _, _ := procIsWindowVisible.Call(hwnd); visible != 0 {
+		cloakWindow(hwnd, true)
+		procShowWindow.Call(hwnd, 0) // SW_HIDE before changing taskbar eligibility
+	}
+	procSetWindowLongPtrW.Call(hwnd, gwlExStyle, next)
+	procSetWindowPos.Call(hwnd, 0, 0, 0, 0, 0, swpFrameChanged|swpNoActivate|swpNoSize|swpNoMove|swpNoZOrder)
+}
+
+func revealWindow(hwnd uintptr, policy presentationPolicy) {
 	if hwnd == 0 {
 		return
 	}
-	_, _, _ = procShowWindow.Call(hwnd, swRestore)
-	_, _, _ = procShowWindow.Call(hwnd, swShow)
-
-	fg, _, _ := procGetForegroundWindow.Call()
-	curThread, _, _ := procGetCurrentThreadId.Call()
-	var fgThread uintptr
-	if fg != 0 && fg != hwnd {
-		fgThread, _, _ = procGetWinThreadProcId.Call(fg, 0)
+	if !presentation.ready {
+		applyPresentationStyle(hwnd, policy, false)
+		presentation.ready = true
 	}
-	attached := false
-	if fgThread != 0 && fgThread != curThread {
-		if ok, _, _ := procAttachThreadInput.Call(curThread, fgThread, 1); ok != 0 {
-			attached = true
+	iconic, _, _ := procIsIconic.Call(hwnd)
+	visible, _, _ := procIsWindowVisible.Call(hwnd)
+	if command := policy.showCommand(iconic != 0, visible != 0); command != 0 {
+		procShowWindow.Call(hwnd, command)
+	}
+	const show = swpNoActivate | swpShowWindow | swpNoSize | swpNoMove
+	style, _, _ := procGetWindowLongPtrW.Call(hwnd, gwlExStyle)
+	if policy == interactivePopup {
+		if style&wsExTopMost == 0 && !presentation.pinned {
+			presentation.temporary = true
 		}
+		procSetWindowPos.Call(hwnd, hwndTopMost, 0, 0, 0, 0, show)
+	} else {
+		// HWND_TOP for ordinary windows. Preserve an existing user pin.
+		var z uintptr
+		if presentation.pinned || style&wsExTopMost != 0 {
+			z = hwndTopMost
+		}
+		procSetWindowPos.Call(hwnd, z, 0, 0, 0, 0, show)
 	}
-	if attached {
-		defer func() { _, _, _ = procAttachThreadInput.Call(curThread, fgThread, 0) }()
+	cloakWindow(hwnd, false)
+	if !policy.interactive() {
+		return
 	}
-
-	_, _, _ = procSetWindowPos.Call(hwnd, hwndTopMost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpShowWindow)
-	_, _, _ = procBringWindowToTop.Call(hwnd)
-	_, _, _ = procSetForegroundWin.Call(hwnd)
-	_, _, _ = procSetActiveWindow.Call(hwnd)
-
-	if !keepTopMost {
-		_, _, _ = procSetWindowPos.Call(hwnd, hwndNoTopMost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpShowWindow)
+	procSetForegroundWin.Call(hwnd)
+	if fg, _, _ := procGetForegroundWindow.Call(); fg == hwnd {
+		releaseTemporaryRaise(hwnd)
+		return
 	}
+	// Foreground lock denied. Flash three times, without attaching input queues.
+	if policy == dashboard && !presentation.pinned && style&wsExTopMost == 0 {
+		setAlwaysOnTop(hwnd, true)
+		setAlwaysOnTop(hwnd, false)
+	}
+	var flash struct {
+		size                  uint32
+		hwnd                  uintptr
+		flags, count, timeout uint32
+	}
+	flash.size, flash.hwnd, flash.flags, flash.count = uint32(unsafe.Sizeof(flash)), hwnd, 3, 3
+	procFlashWindowEx.Call(uintptr(unsafe.Pointer(&flash)))
 }
 
 func setAlwaysOnTop(hwnd uintptr, pinned bool) {
@@ -449,7 +553,17 @@ func cloakWindow(hwnd uintptr, cloak bool) {
 
 // go-webview2 shows its HWND before NewWithOptions returns. Observe only
 // this UI thread during construction so the first paint is cloaked too.
-var startupPopup atomic.Bool
+var startupPolicy atomic.Uint32
+
+// The underlying WebView calls SW_SHOW and SetFocus itself. Veto those
+// activation requests during construction, even before the HWND is returned.
+var startupFocusGuard = windows.NewCallback(func(code, wParam, lParam uintptr) uintptr {
+	if code == 5 || code == 9 { // HCBT_ACTIVATE, HCBT_SETFOCUS
+		return 1
+	}
+	next, _, _ := user32DLL.NewProc("CallNextHookEx").Call(0, code, wParam, lParam)
+	return next
+})
 var startupCallback = windows.NewCallback(func(code, wParam, lParam uintptr) uintptr {
 	if int32(code) >= 0 && lParam != 0 {
 		var message struct {
@@ -464,10 +578,10 @@ var startupCallback = windows.NewCallback(func(code, wParam, lParam uintptr) uin
 			var class [32]uint16
 			user32DLL.NewProc("GetClassNameW").Call(message.hwnd, uintptr(unsafe.Pointer(&class[0])), uintptr(len(class)))
 			if windows.UTF16ToString(class[:]) == "webview" {
-				if startupPopup.Load() && message.msg == wmCreate {
-					setStartupNoActivate(message.hwnd, true)
-				}
 				cloakWindow(message.hwnd, true)
+				if message.msg == wmCreate {
+					applyPresentationStyle(message.hwnd, presentationPolicy(startupPolicy.Load()), true)
+				}
 			}
 		}
 	}
@@ -475,26 +589,19 @@ var startupCallback = windows.NewCallback(func(code, wParam, lParam uintptr) uin
 	return result
 })
 
-func setStartupNoActivate(hwnd uintptr, on bool) {
-	const gwlExStyle = ^uintptr(19)
-	const wsExNoActivate = 0x08000000
-	style, _, _ := user32DLL.NewProc("GetWindowLongPtrW").Call(hwnd, gwlExStyle)
-	if on {
-		style |= wsExNoActivate
-	} else {
-		style &^= wsExNoActivate
-	}
-	procSetWindowLongPtrW.Call(hwnd, gwlExStyle, style)
-}
-
-func guardInitialPaint(popup bool) func() {
-	startupPopup.Store(popup)
+func guardInitialPaint(policy presentationPolicy) (func(), bool) {
+	startupPolicy.Store(uint32(policy))
 	thread, _, _ := procGetCurrentThreadId.Call()
 	const whCallWndProc = 4
+	const whCBT = 5
+	focusHook, _, _ := user32DLL.NewProc("SetWindowsHookExW").Call(whCBT, startupFocusGuard, 0, thread)
 	hook, _, _ := user32DLL.NewProc("SetWindowsHookExW").Call(whCallWndProc, startupCallback, 0, thread)
 	return func() {
+		if focusHook != 0 {
+			user32DLL.NewProc("UnhookWindowsHookEx").Call(focusHook)
+		}
 		if hook != 0 {
 			user32DLL.NewProc("UnhookWindowsHookEx").Call(hook)
 		}
-	}
+	}, focusHook != 0 && hook != 0
 }

@@ -19,6 +19,7 @@ import (
 	"github.com/anacrolix/torrent/metainfo"
 	btstorage "github.com/anacrolix/torrent/storage"
 	"github.com/nexora-dl/nexora/internal/netif"
+	"github.com/nexora-dl/nexora/internal/storage"
 	"golang.org/x/time/rate"
 )
 
@@ -90,6 +91,7 @@ type Snapshot struct {
 type ManagerOptions struct {
 	Store            *Store
 	DefaultSaveDir   string
+	ManagedBase      func() string // trusted desktop setting, never supplied by torrent metadata
 	DiscoverFunc     func() ([]netif.Interface, error)
 	Monitor          netif.Monitor
 	PreferredIfaceID string
@@ -113,6 +115,7 @@ type managedEntry struct {
 type Manager struct {
 	store            *Store
 	defaultSaveDir   string
+	managedBase      func() string
 	discoverFunc     func() ([]netif.Interface, error)
 	monitor          netif.Monitor
 	preferredIfaceID string
@@ -155,10 +158,14 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		discover = netif.DiscoverActiveIPv4
 	}
 
+	if opts.ManagedBase == nil {
+		opts.ManagedBase = func() string { return saveDir }
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	m := &Manager{
 		store:            opts.Store,
 		defaultSaveDir:   saveDir,
+		managedBase:      opts.ManagedBase,
 		discoverFunc:     discover,
 		monitor:          opts.Monitor,
 		preferredIfaceID: opts.PreferredIfaceID,
@@ -176,6 +183,9 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 	if loaded, err := opts.Store.LoadAll(); err == nil {
 		for _, rec := range loaded {
 			r := rec
+			if r.ManagedBase == "" {
+				r.ManagedBase = opts.ManagedBase()
+			}
 			m.entries[r.ID] = &managedEntry{rec: r, lastSample: time.Now()}
 		}
 	}
@@ -320,6 +330,7 @@ func (m *Manager) Add(req AddRequest) (Snapshot, error) {
 	}
 
 	rec := Record{
+		ManagedBase:     m.managedBase(),
 		ID:              newTorrentID(),
 		InfoHash:        probe.InfoHash,
 		Name:            probe.Name,
@@ -447,6 +458,9 @@ func (m *Manager) StopSeeding(id string) (Snapshot, error) {
 		e.tor.DisallowDataDownload()
 	}
 	if e.rec.DownloadedBytes >= e.rec.TotalBytes && e.rec.TotalBytes > 0 {
+		if e.rec.Status == StatusDownloading {
+			m.refreshCompletedFolders(e)
+		}
 		e.rec.Status = StatusCompleted
 	} else {
 		e.rec.Status = StatusPaused
@@ -807,6 +821,7 @@ func (m *Manager) refreshMetrics() {
 			}
 
 			if e.rec.Status == StatusDownloading && e.rec.TotalBytes > 0 && e.rec.DownloadedBytes >= e.rec.TotalBytes {
+				m.refreshCompletedFolders(e)
 				if e.rec.AutoStopSeeding {
 					e.tor.DisallowDataUpload()
 					e.rec.Status = StatusCompleted
@@ -821,6 +836,36 @@ func (m *Manager) refreshMetrics() {
 			}
 		}
 	}
+}
+
+// Snapshot selected paths while the torrent is attached. Filesystem work
+// never holds the manager lock, and seeding ticks do not refresh dates.
+func (m *Manager) refreshCompletedFolders(e *managedEntry) {
+	if e.tor == nil || e.tor.Info() == nil {
+		return
+	}
+	dirs := make(map[string]string)
+	selected := make(map[int]bool, len(e.rec.SelectedFiles))
+	for _, i := range e.rec.SelectedFiles {
+		selected[i] = true
+	}
+	for i, f := range e.tor.Files() {
+		if len(selected) > 0 && !selected[i] {
+			continue
+		}
+		rel := filepath.FromSlash(f.Path())
+		if !filepath.IsLocal(rel) {
+			continue
+		}
+		file := filepath.Join(e.rec.SaveDir, rel)
+		dirs[filepath.Dir(file)] = file
+	}
+	base := e.rec.ManagedBase
+	go func() {
+		for _, file := range dirs {
+			_ = storage.TouchDirChain(file, base)
+		}
+	}()
 }
 
 func selectedTotalLength(t *bt.Torrent, selected []int) int64 {

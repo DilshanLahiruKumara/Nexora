@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -21,7 +22,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-var version = "1.5.0"
+var version = "1.5.1"
 
 const (
 	defaultTitle   = "Nexora — Multi-Network Download Manager"
@@ -38,7 +39,6 @@ const (
 
 var (
 	user32DLL            = windows.NewLazySystemDLL("user32.dll")
-	procFindWindowW      = user32DLL.NewProc("FindWindowW")
 	procShowWindow       = user32DLL.NewProc("ShowWindow")
 	procSetForegroundWin = user32DLL.NewProc("SetForegroundWindow")
 	procLoadImageW       = user32DLL.NewProc("LoadImageW")
@@ -47,6 +47,7 @@ var (
 )
 
 type windowSpec struct {
+	policy    presentationPolicy
 	width     int
 	height    int
 	title     string
@@ -69,6 +70,7 @@ func resolveWindowSpec(mode, pendingID, jobID string) windowSpec {
 			title:     "Download File Info — Nexora",
 			mutexName: `Local\NexoraCapture_` + id,
 			view:      "capture",
+			policy:    interactivePopup,
 			targetID:  id,
 		}
 	case "transfer":
@@ -79,6 +81,7 @@ func resolveWindowSpec(mode, pendingID, jobID string) windowSpec {
 			title:     "Downloading — Nexora",
 			mutexName: `Local\NexoraTransfer_` + id,
 			view:      "transfer",
+			policy:    interactivePopup,
 			targetID:  id,
 		}
 	case "complete":
@@ -89,6 +92,7 @@ func resolveWindowSpec(mode, pendingID, jobID string) windowSpec {
 			title:     "Download Complete — Nexora",
 			mutexName: `Local\NexoraComplete_` + id,
 			view:      "complete",
+			policy:    notification,
 			targetID:  id,
 		}
 	default:
@@ -97,6 +101,7 @@ func resolveWindowSpec(mode, pendingID, jobID string) windowSpec {
 			height:    820,
 			title:     defaultTitle,
 			mutexName: dashboardMutex,
+			policy:    dashboard,
 			view:      "",
 			targetID:  "",
 		}
@@ -130,7 +135,7 @@ func run() int {
 
 	spec := resolveWindowSpec(mode, pendingID, jobID)
 
-	// Per-window single-instance guard: bring existing popup or dashboard to foreground.
+	// Per-window single-instance guard: let the owner apply its current presentation policy.
 	if spec.mutexName != "" {
 		mutexPtr, _ := windows.UTF16PtrFromString(spec.mutexName)
 		hMutex, err := windows.CreateMutex(nil, false, mutexPtr)
@@ -139,9 +144,7 @@ func run() int {
 				if hMutex != 0 {
 					_ = windows.CloseHandle(hMutex)
 				}
-				if !focusWindowByPropKey(spec.mutexName) {
-					focusExistingWindow(spec.title)
-				}
+				focusWindowByPropKey(spec.mutexName)
 				return 0
 			}
 		} else {
@@ -151,6 +154,9 @@ func run() int {
 
 	info, err := ensureDaemon(dataDir)
 	if err != nil {
+		if spec.policy == notification {
+			return 1
+		}
 		showErrorBox("Unable to Start Nexora Daemon", err.Error())
 		return 1
 	}
@@ -158,10 +164,17 @@ func run() int {
 	webviewData := filepath.Join(dataDir, "webview2")
 	_ = os.MkdirAll(webviewData, 0o700)
 
-	endGuard := guardInitialPaint(spec.view != "")
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	endGuard, guarded := guardInitialPaint(spec.policy)
+	if !guarded && spec.policy == notification {
+		// Without both hooks the WebView constructor can take keyboard focus.
+		endGuard()
+		return 1
+	}
 	w := webview2.NewWithOptions(webview2.WebViewOptions{
 		Debug:     false,
-		AutoFocus: spec.view == "",
+		AutoFocus: spec.policy.interactive(),
 		DataPath:  webviewData,
 		WindowOptions: webview2.WindowOptions{
 			Title:  spec.title,
@@ -174,6 +187,9 @@ func run() int {
 	endGuard()
 	if w == nil {
 		// Graceful fallback if Microsoft Edge WebView2 Runtime is missing.
+		if spec.policy == notification {
+			return 1
+		}
 		if err := daemon.LaunchBrowserUI(dataDir, spec.view, spec.targetID); err != nil {
 			showErrorBox("Nexora WebView2 Unavailable", fmt.Sprintf("Failed to launch WebView2 or fallback browser: %v", err))
 			return 1
@@ -183,6 +199,7 @@ func run() int {
 	defer w.Destroy()
 
 	hwnd := uintptr(w.Window())
+	presentation.mode = spec.policy
 	installDPIHandler(hwnd)
 	cloakWindow(hwnd, true)
 	setWindowPropKey(hwnd, spec.mutexName)
@@ -208,9 +225,19 @@ func run() int {
 			resizeWindowDIP(hwnd, width, height)
 		})
 	})
-	_ = w.Bind("nexoraSetAlwaysOnTop", func(pinned bool) {
-
+	_ = w.Bind("nexoraCompleted", func() {
+		if !isPopup {
+			return
+		}
 		w.Dispatch(func() {
+			presentation.mode = notification
+			releaseTemporaryRaise(hwnd)
+		})
+	})
+	_ = w.Bind("nexoraSetAlwaysOnTop", func(pinned bool) {
+		w.Dispatch(func() {
+			presentation.pinned = pinned
+			presentation.temporary = false
 			setAlwaysOnTop(hwnd, pinned)
 		})
 	})
@@ -228,13 +255,7 @@ func run() int {
 	reveal := func() {
 		once.Do(func() {
 			w.Dispatch(func() {
-				cloakWindow(hwnd, false)
-				if isPopup {
-					setStartupNoActivate(hwnd, false)
-				}
-				if !isPopup {
-					forceForegroundWindow(hwnd, false)
-				}
+				revealWindow(hwnd, presentation.mode)
 			})
 		})
 	}
@@ -252,17 +273,6 @@ func run() int {
 	w.Navigate(u.String())
 	w.Run()
 	return 0
-}
-
-func focusExistingWindow(title string) {
-	if title == "" {
-		title = defaultTitle
-	}
-	titlePtr, _ := windows.UTF16PtrFromString(title)
-	hwnd, _, _ := procFindWindowW.Call(0, uintptr(unsafe.Pointer(titlePtr)))
-	if hwnd != 0 {
-		forceForegroundWindow(hwnd, false)
-	}
 }
 
 func applyWindowIcon(hwnd uintptr) {

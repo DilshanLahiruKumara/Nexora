@@ -590,6 +590,7 @@ const DashboardApp: React.FC = () => {
         categories={daemon.categories}
         queues={daemon.queues}
         defaultDir={settings?.download_dir || ''}
+        autoCategorize={!!settings?.auto_categorize}
         onClose={() => setAddOpen(false)}
         onAdded={reload}
         onCategoriesChanged={reload}

@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -81,11 +82,14 @@ func TestChunkDialLossReturnsWaitingWithJournal(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	dst := filepath.Join(t.TempDir(), "test.zip")
-	_, err := Download(ctx, Config{JobID: "offline", URL: srv.URL, OutputPath: dst, Interfaces: testInterfaces()[:1], ClientFactory: func(netif.Interface, time.Duration) (*http.Client, error) {
+	_, err := Download(ctx, Config{JobID: "offline", URL: srv.URL + "?sig=secret", OutputPath: dst, Interfaces: testInterfaces()[:1], ClientFactory: func(netif.Interface, time.Duration) (*http.Client, error) {
 		return &http.Client{Transport: offlineAfterProbe{srv.Client().Transport}}, nil
 	}})
 	if !errors.Is(err, ErrWaitingNetwork) {
 		t.Fatalf("expected waiting for network, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "network offline") || strings.Contains(err.Error(), "secret") {
+		t.Fatalf("missing cause or leaked URL: %v", err)
 	}
 	part, db := storage.StagingPaths(dst, "offline")
 	for _, p := range []string{part, db} {

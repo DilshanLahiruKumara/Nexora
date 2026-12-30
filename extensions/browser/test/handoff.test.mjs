@@ -280,6 +280,18 @@ test('lost ACK reconciled as accepted cancels and erases WITHOUT resuming', asyn
   assert.equal(calls.includes('resume'), false);
 });
 
+test('stalled preparation resumes the unsent browser item and cannot dispatch later', async () => {
+  const { runPausedHandoff } = await autoHandoffModule();
+  const { calls, ops } = makeOps({ ok: true, version: 1 });
+  const preparation = deferred();
+  ops.prepare = () => preparation.promise;
+  assert.equal(await runPausedHandoff({ url: 'https://example.test/' }, ops), 'resumed');
+  preparation.resolve(true);
+  await tick();
+  assert.deepEqual(calls.slice(-2), ['resume', 'clear']);
+  assert.ok(!calls.includes('send'));
+});
+
 test('timeout with unreachable status check stays paused and NEVER resumes', async () => {
   const { runPausedHandoff } = await autoHandoffModule();
   const { calls, ops } = makeOps({ ok: false, version: 1 });
@@ -331,94 +343,245 @@ test('browser cancel failure after acceptance retries cancel and NEVER resumes',
   assert.equal(calls.some((call) => call.includes('could not be canceled')), true);
 });
 
-test('cold-start MV3 race pauses immediately before hydrating settings and suppresses Save-As', async () => {
+function deferred() {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+const tick = () => new Promise(resolve => setImmediate(resolve));
+
+async function coldWorker({ fail, uncertain = false } = {}) {
   const callbacks = {};
-  const event = (name) => ({ addListener(fn) { callbacks[name] = fn; } });
+  const event = name => ({ addListener(fn) { callbacks[name] = fn; } });
   const records = { interceptionSettings: { enabled: true, excludedSites: [] } };
   const calls = [];
-  let releaseStorage;
-  const storageGate = new Promise((resolve) => { releaseStorage = resolve; });
-
+  const settings = deferred();
+  const cancellation = deferred();
+  const item = { id: 77, url: 'https://example.test/archive.zip', fileSize: 500, filename: 'archive.zip' };
+  const key = 'auto-handoff:77';
+  let reply = 'unknown';
+  let guard;
+  const native = msg => {
+    calls.push('native:' + msg.type);
+    const response = { version: 1, request_id: msg.request_id, ok: true };
+    if (msg.type === 'get_handoff_status') {
+      if (reply === 'unknown') return { ...response, ok: false };
+      return { ...response, payload: { request_id: msg.payload.request_id, state: reply, job_id: 'recovered' } };
+    }
+    if (msg.type === 'add_download') {
+      assert.equal(records[key].request_id, msg.request_id);
+      return uncertain ? { ...response, ok: false } : { ...response, payload: { job_id: 'job-cold' } };
+    }
+    return { ...response, payload: { status: 'ok' } };
+  };
   const chrome = {
     storage: {
       local: {
-        get: async (key) => {
-          if (key === 'interceptionSettings') await storageGate;
-          return key === null ? { ...records } : { [key]: records[key] };
+        get: async name => {
+          if (name === 'interceptionSettings') {
+            await settings.promise;
+            if (fail === 'hydrate') throw Error('read failed');
+          }
+          return name === null ? { ...records } : { [name]: records[name] };
         },
-        set: async (values) => Object.assign(records, values),
-        remove: async (keys) => {
+        set: async values => {
+          const state = values[key]?.state;
+          if (state) calls.push('persist:' + state);
+          if ((state && state === fail) ||
+              (fail === 'pending' && Object.keys(values).some(k => k.startsWith('handoff:')))) throw Error('storage failed');
+          Object.assign(records, values);
+        },
+        remove: async keys => {
           for (const k of Array.isArray(keys) ? keys : [keys]) delete records[k];
         },
       },
       onChanged: event('storage'),
     },
     runtime: {
-      onInstalled: event('installed'),
-      onStartup: event('startup'),
-      onMessage: event('message'),
-      connectNative: () =>
-        makeMockPort((msg) => {
-          calls.push(`native:${msg.type}`);
-          return {
-            version: 1,
-            request_id: msg.request_id,
-            ok: true,
-            payload: msg.type === 'add_download' ? { job_id: 'job-cold' } : { status: 'ok' },
-          };
-        }),
+      onInstalled: event('installed'), onStartup: event('startup'), onMessage: event('message'),
+      connectNative: () => makeMockPort(native),
+      sendNativeMessage: async (_, msg) => native(msg),
     },
     tabs: { onRemoved: event('removed'), onUpdated: event('updated') },
     webRequest: {
-      onBeforeRequest: event('before'),
-      onBeforeRedirect: event('redirect'),
-      onHeadersReceived: event('headers'),
+      onBeforeRequest: event('before'), onBeforeRedirect: event('redirect'), onHeadersReceived: event('headers'),
     },
     contextMenus: { onClicked: event('clicked') },
-    alarms: { onAlarm: event('alarm'), create: async () => { calls.push('alarm'); }, clear: async () => true },
+    alarms: {
+      onAlarm: event('alarm'),
+      create: async () => {
+        calls.push('alarm');
+        if (fail === 'alarm') throw Error('alarm unavailable');
+      },
+      clear: async () => true,
+    },
     downloads: {
-      onCreated: event('created'),
-      onDeterminingFilename: event('determine'),
-      pause: async (id) => { calls.push(`pause:${id}`); },
-      cancel: async (id) => { calls.push(`cancel:${id}`); },
-      erase: async ({ id }) => { calls.push(`erase:${id}`); },
-      resume: async (id) => { calls.push(`resume:${id}`); },
+      onCreated: event('created'), onDeterminingFilename: event('determine'),
+      pause: async () => { calls.push('pause'); },
+      cancel: async () => { calls.push('cancel'); await cancellation.promise; calls.push('settled'); },
+      erase: async () => { calls.push('erase'); },
+      resume: async () => { calls.push('resume'); },
       search: async () => [],
     },
-    action: { setBadgeText: async () => {} },
+    action: { setBadgeText: async ({text}) => { calls.push('badge:' + text); } },
     cookies: { getAll: async () => [] },
   };
-
   const module = { exports: {} };
   let serial = 0;
   vm.runInNewContext(await bundle('src/background/service_worker.ts'), {
-    module,
-    exports: module.exports,
-    chrome,
-    crypto: { randomUUID: () => `id-${++serial}` },
-    Date,
-    URL,
-    setTimeout,
-    clearTimeout,
-    AbortController,
-    navigator: {},
+    module, exports: module.exports, chrome,
+    crypto: { randomUUID: () => 'id-' + ++serial },
+    Date, URL, clearTimeout, AbortController, navigator: {},
+    setTimeout: (fn, delay) => {
+      if (delay === 90_000) guard = fn;
+      return setTimeout(fn, delay).unref();
+    },
   });
+  return {
+    calls, records, callbacks, item, settings, cancellation, expireGate: () => guard(),
+    determine: () => callbacks.determine(item, () => calls.push('suggest')),
+    reconcile(state) { reply = state; callbacks.alarm({ name: 'nexora-auto-recovery:77' }); },
+  };
+}
 
-  // Trigger download BEFORE storage hydration finishes (cold-start SW).
-  callbacks.created({ id: 77, url: 'https://example.test/archive.zip', fileSize: 500, filename: 'archive.zip' });
-  let suggested = false;
-  const held = callbacks.determine({ id: 77 }, () => { suggested = true; });
-  assert.equal(held, true);
-  assert.equal(calls.includes('pause:77'), true);
+for (const first of ['created', 'determine']) {
+  test('cold start with ' + first + ' first owns one pause and awaits cancel before suggest', async () => {
+    const w = await coldWorker();
+    if (first === 'created') w.callbacks.created(w.item);
+    assert.equal(w.determine(), true);
+    if (first === 'determine') w.callbacks.created(w.item);
+    await tick();
+    assert.deepEqual(w.calls, ['persist:pausing', 'alarm', 'pause', 'persist:paused']);
+    assert.ok(w.records['auto-handoff:77'].request_id);
+    w.settings.resolve();
+    await tick();
+    assert.ok(w.calls.includes('cancel'));
+    assert.ok(!w.calls.includes('suggest'));
+    w.cancellation.resolve();
+    await tick();
+    w.callbacks.created(w.item);
+    await tick();
+    assert.deepEqual(w.calls.filter(c => ['pause', 'native:add_download', 'cancel', 'settled', 'suggest', 'erase', 'resume'].includes(c)),
+      ['pause', 'native:add_download', 'cancel', 'settled', 'suggest', 'erase']);
+    assert.equal(w.records['auto-handoff:77'], undefined);
+  });
+}
 
-  // Now finish storage hydration and verify full durable capture completes without resuming.
-  releaseStorage();
-  await new Promise((resolve) => setTimeout(resolve, 40));
-  assert.equal(suggested, true);
-  assert.equal(calls.includes('native:add_download'), true);
-  assert.equal(calls.includes('cancel:77'), true);
-  assert.equal(calls.includes('erase:77'), true);
-  assert.equal(calls.includes('resume:77'), false);
+test('uncertain handoff holds suggest until accepted recovery even while disabled', async () => {
+  const w = await coldWorker({ uncertain: true });
+  w.determine();
+  w.settings.resolve();
+  await tick();
+  assert.equal(w.records['auto-handoff:77'].state, 'uncertain');
+  assert.ok(w.calls.includes('badge:!'));
+  assert.ok(!w.calls.includes('suggest'));
+  w.callbacks.storage({ interceptionSettings: { newValue: { enabled: false } } }, 'local');
+  w.reconcile('accepted');
+  await tick();
+  assert.ok(w.calls.includes('cancel'));
+  assert.ok(!w.calls.includes('suggest'));
+  w.cancellation.resolve();
+  await tick();
+  assert.deepEqual(w.calls.slice(-4), ['settled', 'suggest', 'erase', 'badge:']);
+  assert.equal(w.records.lastHandoff.state, 'resolved');
+  assert.ok(!w.calls.includes('resume'));
+});
+
+test('a late filename event stays held until a fresh absent lookup releases it before resume', async () => {
+  const w = await coldWorker({ uncertain: true });
+  w.callbacks.created(w.item);
+  w.settings.resolve();
+  await tick();
+  assert.equal(w.records['auto-handoff:77'].state, 'uncertain');
+  assert.equal(w.determine(), true);
+  assert.ok(!w.calls.includes('suggest'));
+  w.reconcile('absent');
+  await tick();
+  assert.deepEqual(w.calls.slice(-3), ['suggest', 'resume', 'badge:']);
+  assert.equal(w.calls.filter(c => c === 'native:add_download').length, 1);
+});
+
+test('filename cleanup releases once without resuming an unresolved download', async () => {
+  const w = await coldWorker({ uncertain: true });
+  w.determine();
+  w.settings.resolve();
+  await tick();
+  assert.ok(!w.calls.includes('suggest'));
+  w.expireGate();
+  w.expireGate();
+  assert.equal(w.calls.filter(c => c === 'suggest').length, 1);
+  assert.ok(!w.calls.includes('resume'));
+  assert.equal(w.records['auto-handoff:77'].state, 'uncertain');
+});
+
+test('expired or undated absent results require manual resolution', async () => {
+  for (const timestamp of [undefined, Date.now() - 86400001]) {
+    const w = await coldWorker({ uncertain: true });
+    w.determine();
+    w.settings.resolve();
+    await tick();
+    Object.assign(w.records['auto-handoff:77'], {started_at: timestamp, updated_at: timestamp});
+    w.reconcile('absent');
+    await tick();
+    assert.equal(w.records['auto-handoff:77'].state, 'manual');
+    assert.ok(!w.calls.includes('resume') && !w.calls.includes('cancel'));
+    assert.match(w.records.lastHandoff.error, /expired/);
+  }
+});
+
+test('cold start cannot pause without a journal and a scheduled recovery', async () => {
+  for (const fail of ['pausing', 'alarm']) {
+    const w = await coldWorker({ fail });
+    w.determine();
+    await tick();
+    assert.ok(!w.calls.includes('pause') && !w.calls.includes('native:add_download'), fail);
+    assert.ok(w.calls.includes('suggest'));
+  }
+});
+
+test('cold storage and hydration failures after pause release suggest before resuming unsent downloads', async () => {
+  for (const fail of ['paused', 'hydrate', 'sending', 'pending']) {
+    const w = await coldWorker({ fail });
+    w.determine();
+    await tick();
+    w.settings.resolve();
+    await tick();
+    assert.deepEqual(w.calls.filter(c => ['pause','suggest','resume','native:add_download'].includes(c)),
+      ['pause','suggest','resume'], fail);
+    assert.equal(w.records['auto-handoff:77'], undefined);
+  }
+});
+
+test('a port with an outstanding startup ping cannot send add_download', async () => {
+  const module = { exports: {} };
+  let ping, port;
+  const sent = [];
+  const delays = [];
+  const chrome = {
+    runtime: { connectNative: () => port = makeMockPort(msg => {
+      sent.push(msg.type);
+      if (msg.type === 'ping') { ping = msg; return; }
+      return { version: 1, request_id: msg.request_id, ok: true, payload: { job_id: 'j' } };
+    }) },
+    storage: { local: { set: async () => {}, get: async () => ({}) } },
+  };
+  vm.runInNewContext(await bundle('src/shared/native.ts'), {
+    module, exports: module.exports, chrome, crypto: { randomUUID: () => 'ping' }, Date,
+    setTimeout: (fn, ms) => { delays.push(ms); return setTimeout(fn, ms); }, clearTimeout,
+  });
+  const ready = module.exports.ensureNativeReady();
+  const add = module.exports.sendAddDownload({url:'https://example.test/a.zip'}, 'req');
+  await tick();
+  port.emitMessage({ version: 1, request_id: 'unrelated', ok: true });
+  await tick();
+  assert.equal(delays[0], 12000);
+  assert.equal(module.exports.getNativeConnectionState(), 'CONNECTING');
+  assert.deepEqual(sent, ['ping']);
+  port.emitMessage({ version: 1, request_id: ping.request_id, ok: true, payload: {status:'ok'} });
+  assert.equal(await ready, true);
+  assert.equal((await add).ok, true);
+  assert.deepEqual(sent, ['ping','add_download']);
 });
 
 test('Alt+Click intentional bypass skips capture and POST redirects are ignored', async () => {
@@ -498,7 +661,9 @@ test('Alt+Click intentional bypass skips capture and POST redirects are ignored'
       resolve
     );
   });
-  callbacks.created({ id: 10, url: 'https://example.test/skip.zip', fileSize: 100, filename: 'skip.zip' });
+  const bypass = { id: 10, url: 'https://example.test/skip.zip', fileSize: 100, filename: 'skip.zip' };
+  assert.equal(callbacks.determine(bypass, () => assert.fail('unexpected gate')), false);
+  callbacks.created(bypass);
   // POST -> redirect -> GET must also be ignored.
   callbacks.before({ url: 'https://example.test/post', method: 'POST', requestId: 'p1' });
   callbacks.redirect({ url: 'https://example.test/post', redirectUrl: 'https://cdn.example.test/out.zip', requestId: 'p1' });
@@ -511,7 +676,7 @@ test('worker restart reconciles sending handoffs via get_handoff_status', async 
   const event = () => ({ addListener() {} });
   const records = {
     'auto-handoff:55': { id: 55, request_id: 'req-accepted', state: 'sending' },
-    'auto-handoff:56': { id: 56, request_id: 'req-absent', state: 'uncertain' },
+    'auto-handoff:56': { id: 56, request_id: 'req-absent', state: 'uncertain', updated_at: Date.now() },
     'auto-handoff:57': { id: 57, state: 'paused' },
   };
   const calls = [];
@@ -710,4 +875,18 @@ test('media routing sends HLS/DASH playlists to add_media_download and filters s
   assert.equal(interceptMod.exports.DEFAULT_EXCLUDED_SITES.length, 11);
   assert.equal(interceptMod.exports.DEFAULT_EXCLUDED_SITES.includes('*.delivery.mp.microsoft.com'), true);
   assert.equal(interceptMod.exports.DEFAULT_EXCLUDED_SITES.includes('addons.mozilla.org'), true);
+});
+
+test('floating video controls exclude restricted hostnames and embeds, without matching lookalikes', async () => {
+  const module = { exports: {} };
+  vm.runInNewContext(await bundle('src/content/overlay.ts'), {
+    module, exports: module.exports, window: { self: {}, top: {} }, document: { querySelectorAll: () => [] },
+  });
+  const { isRestrictedVideoHost } = module.exports;
+  for (const host of ['youtube.com', 'WWW.YouTube.com.', 'music.youtube.com', 'youtu.be', 'www.youtube-nocookie.com']) {
+    assert.equal(isRestrictedVideoHost(host), true, host);
+  }
+  for (const host of ['notyoutube.com', 'youtube.com.example.org', 'example.test']) {
+    assert.equal(isRestrictedVideoHost(host), false, host);
+  }
 });

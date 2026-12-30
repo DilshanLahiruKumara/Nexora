@@ -25,6 +25,7 @@ const (
 
 // Record persists one torrent/magnet job in SQLite WAL.
 type Record struct {
+	ManagedBase     string  `json:"-"`
 	ID              string  `json:"id"`
 	InfoHash        string  `json:"info_hash"`
 	Name            string  `json:"name"`
@@ -105,6 +106,17 @@ CREATE TABLE IF NOT EXISTS torrents (
 		_ = db.Close()
 		return nil, fmt.Errorf("init torrent schema: %w", err)
 	}
+	var exists int
+	if err := db.QueryRow("SELECT COUNT(*) FROM pragma_table_info('torrents') WHERE name='managed_base'").Scan(&exists); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if exists == 0 {
+		if _, err := db.Exec("ALTER TABLE torrents ADD COLUMN managed_base TEXT NOT NULL DEFAULT ''"); err != nil {
+			db.Close()
+			return nil, err
+		}
+	}
 	return &Store{db: db}, nil
 }
 
@@ -134,14 +146,14 @@ INSERT INTO torrents (
 	bound_iface_id, bound_iface_name, status, selected_files,
 	total_bytes, downloaded_bytes, uploaded_bytes, share_ratio,
 	seed_ratio_limit, auto_stop_seeding, download_limit_bps, upload_limit_bps,
-	error, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	error, created_at, updated_at, managed_base
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
 	info_hash = excluded.info_hash,
 	name = excluded.name,
 	source_type = excluded.source_type,
 	source_data = excluded.source_data,
-	save_dir = excluded.save_dir,
+	save_dir = excluded.save_dir, managed_base = excluded.managed_base,
 	bound_iface_id = excluded.bound_iface_id,
 	bound_iface_name = excluded.bound_iface_name,
 	status = excluded.status,
@@ -160,7 +172,7 @@ ON CONFLICT(id) DO UPDATE SET
 		r.BoundIfaceID, r.BoundIfaceName, string(r.Status), string(selJSON),
 		r.TotalBytes, r.DownloadedBytes, r.UploadedBytes, r.ShareRatio,
 		r.SeedRatioLimit, autoStop, r.DownloadLimit, r.UploadLimit,
-		r.Error, r.CreatedAt, r.UpdatedAt,
+		r.Error, r.CreatedAt, r.UpdatedAt, r.ManagedBase,
 	)
 	return err
 }
@@ -171,7 +183,7 @@ SELECT id, info_hash, name, source_type, source_data, save_dir,
        bound_iface_id, bound_iface_name, status, selected_files,
        total_bytes, downloaded_bytes, uploaded_bytes, share_ratio,
        seed_ratio_limit, auto_stop_seeding, download_limit_bps, upload_limit_bps,
-       error, created_at, updated_at
+       error, created_at, updated_at, managed_base
 FROM torrents ORDER BY created_at DESC;`)
 	if err != nil {
 		return nil, err
@@ -188,7 +200,7 @@ FROM torrents ORDER BY created_at DESC;`)
 			&r.BoundIfaceID, &r.BoundIfaceName, &statusStr, &selJSON,
 			&r.TotalBytes, &r.DownloadedBytes, &r.UploadedBytes, &r.ShareRatio,
 			&r.SeedRatioLimit, &autoStop, &r.DownloadLimit, &r.UploadLimit,
-			&r.Error, &r.CreatedAt, &r.UpdatedAt,
+			&r.Error, &r.CreatedAt, &r.UpdatedAt, &r.ManagedBase,
 		); err != nil {
 			return nil, err
 		}

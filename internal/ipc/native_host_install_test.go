@@ -147,6 +147,7 @@ func TestFirefoxManifestGeckoIDAndDataCollectionPermissions(t *testing.T) {
 		BrowserSpecificSettings struct {
 			Gecko struct {
 				ID                        string `json:"id"`
+				StrictMinVersion          string `json:"strict_min_version"`
 				DataCollectionPermissions struct {
 					Required []string `json:"required"`
 				} `json:"data_collection_permissions"`
@@ -162,7 +163,13 @@ func TestFirefoxManifestGeckoIDAndDataCollectionPermissions(t *testing.T) {
 	if doc.BrowserSpecificSettings.Gecko.ID != FirefoxAddonID {
 		t.Fatalf("expected gecko.id=%q, got %q", FirefoxAddonID, doc.BrowserSpecificSettings.Gecko.ID)
 	}
-	if !slices.Equal(doc.BrowserSpecificSettings.Gecko.DataCollectionPermissions.Required, []string{"none"}) {
-		t.Fatalf("expected data_collection_permissions.required=[none], got %v", doc.BrowserSpecificSettings.Gecko.DataCollectionPermissions.Required)
+	if minimum := doc.BrowserSpecificSettings.Gecko.StrictMinVersion; minimum != "140.0" {
+		t.Fatalf("expected gecko.strict_min_version=140.0, got %q", minimum)
+	}
+	want := []string{"authenticationInfo", "browsingActivity", "websiteContent"}
+	got := doc.BrowserSpecificSettings.Gecko.DataCollectionPermissions.Required
+	slices.Sort(got)
+	if !slices.Equal(got, want) {
+		t.Fatalf("expected data_collection_permissions.required=%v, got %v", want, got)
 	}
 }

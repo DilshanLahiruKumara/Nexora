@@ -67,6 +67,8 @@ export interface Job {
   eta_seconds: number;
   total_steals: number;
   single_stream_fallback: boolean;
+  resume_capability?: 'unknown' | 'advertised' | 'verified' | 'single_stream';
+  attempt_route?: RoutingStatus;
   reliability_score: number;
   reliability_grade?: string;
   budget_mode: BudgetMode;
@@ -164,6 +166,7 @@ export interface TorrentSnapshot {
 export interface PendingConfirmation {
   id: string;
   request: {
+    save_dir?: string;
     url: string;
     filename?: string;
     source_page_url?: string;

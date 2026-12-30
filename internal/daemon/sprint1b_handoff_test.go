@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -217,5 +218,83 @@ func TestSprint1BHandoffStatusPingErrorCodesAndMediaRouting(t *testing.T) {
 		if out.JobID == "" || out.MediaKind != tc.wantKind {
 			t.Fatalf("media case %d got %+v, want kind=%q", i, out, tc.wantKind)
 		}
+	}
+}
+
+func TestHandoffStatusWaitsForInFlightAdd(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "queue.db")
+	// Acquire the write reservation at transaction start so the WAL writer waits
+	// instead of failing a read-to-write upgrade with SQLITE_BUSY.
+	store, err := queue.OpenStore(dbPath + "?_txlock=immediate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	mgr, err := queue.NewManager(queue.ManagerOptions{Store: store, FallbackDir: dir, RTTProber: staticProber{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+	settings := mgr.GetSettings()
+	settings.ConfirmBrowserDownloads = false
+	settings.ShowTransferPopup = false
+	if _, err = mgr.UpdateSettings(settings); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{cfg: Config{Manager: mgr}, sessionInitiatedJobs: make(map[string]time.Time)}
+	// A second WAL connection blocks writes but allows a concurrent lookup
+	// to observe an empty table if the status handler skips the request lock.
+	blocker, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocker.Close()
+	conn, err := blocker.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err = conn.ExecContext(context.Background(), "BEGIN IMMEDIATE"); err != nil {
+		t.Fatal(err)
+	}
+	defer conn.ExecContext(context.Background(), "ROLLBACK")
+	const id = "in-flight"
+	add := make(chan ipc.Response, 1)
+	go func() {
+		add <- s.handlePipeMessage(context.Background(), ipc.Message{Type: ipc.MsgAddDownload, RequestID: id, Payload: ipc.MarshalPayload(ipc.AddDownloadPayload{URL: "https://example.test/item.zip"})})
+	}()
+	lock := s.handoffLock(id)
+	deadline := time.Now().Add(2 * time.Second)
+	for lock.TryLock() {
+		lock.Unlock()
+		if time.Now().After(deadline) {
+			t.Fatal("add did not enter critical section")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	status := make(chan ipc.Response, 1)
+	go func() {
+		status <- s.handlePipeMessage(context.Background(), ipc.Message{Type: ipc.MsgGetHandoffStatus, RequestID: "query", Payload: ipc.MarshalPayload(ipc.GetHandoffStatusPayload{RequestID: id})})
+	}()
+	select {
+	case early := <-status:
+		t.Fatalf("lookup escaped uncommitted add: %s", early.Payload)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if _, err = conn.ExecContext(context.Background(), "ROLLBACK"); err != nil {
+		t.Fatal(err)
+	}
+	if resp := <-add; !resp.OK {
+		t.Fatalf("add: %+v", resp)
+	}
+	select {
+	case result := <-status:
+		var got ipc.HandoffStatusPayload
+		if !result.OK || json.Unmarshal(result.Payload, &got) != nil || got.State != ipc.HandoffStateAccepted || got.RequestID != id || got.JobID == "" {
+			t.Fatalf("status: %+v %s", result, result.Payload)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("lookup blocked after commit")
 	}
 }
