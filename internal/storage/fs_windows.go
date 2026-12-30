@@ -158,6 +158,66 @@ func pathWithin(path, dir string) bool {
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, `..\`)
 }
 
+type dirID struct {
+	vol, high, low uint32
+}
+
+func lookupDirID(path string) (dirID, bool) {
+	p, err := windows.UTF16PtrFromString(NormalizeLongPath(path))
+	if err != nil {
+		return dirID{}, false
+	}
+	h, err := windows.CreateFile(p, windows.FILE_READ_ATTRIBUTES, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return dirID{}, false
+	}
+	defer windows.CloseHandle(h)
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		return dirID{}, false
+	}
+	return dirID{vol: info.VolumeSerialNumber, high: info.FileIndexHigh, low: info.FileIndexLow}, true
+}
+
+func longPath(p string) (string, error) {
+	src, err := windows.UTF16PtrFromString(NormalizeLongPath(p))
+	if err != nil {
+		return "", err
+	}
+	size := max(260, len(p)+16)
+	for i := 0; i < 4; i++ {
+		buf := make([]uint16, size)
+		n, err := windows.GetLongPathName(src, &buf[0], uint32(len(buf)))
+		if err != nil {
+			return "", err
+		}
+		if int(n) >= len(buf) {
+			size = int(n) + 1
+			continue
+		}
+		out := strings.TrimPrefix(windows.UTF16ToString(buf[:n]), `\\?\`)
+		return filepath.Clean(out), nil
+	}
+	return "", fmt.Errorf("GetLongPathName(%q): path kept growing", p)
+}
+
+func finalPathByHandle(h windows.Handle) (string, error) {
+	size := 260
+	for i := 0; i < 4; i++ {
+		buf := make([]uint16, size)
+		n, err := windows.GetFinalPathNameByHandle(h, &buf[0], uint32(len(buf)), 0)
+		if err != nil {
+			return "", err
+		}
+		if int(n) >= len(buf) {
+			size = int(n) + 1
+			continue
+		}
+		return windows.UTF16ToString(buf[:n]), nil
+	}
+	return "", errors.New("GetFinalPathNameByHandle: path kept growing")
+}
+
 // TouchDirChain sets LastWriteTime to now on the folders from finalPath's parent
 // up to and including baseDir. NTFS only updates the immediate parent, which
 // leaves the download root looking stale in Explorer. It does nothing when
@@ -171,6 +231,26 @@ func TouchDirChain(finalPath, baseDir string) error {
 	dir := filepath.Dir(filepath.Clean(finalPath))
 	volume := filepath.VolumeName(base)
 	// Only local drive paths. Reject device namespaces, UNC and drive roots.
+	// Defer pathWithin until after longPath so mixed 8.3 short/long inputs match.
+	if len(volume) != 2 || base == volume+"\\" {
+		return nil
+	}
+	var err error
+	base, err = longPath(base)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	dir, err = longPath(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	volume = filepath.VolumeName(base)
 	if len(volume) != 2 || base == volume+"\\" || !pathWithin(dir, base) {
 		return nil
 	}
@@ -178,9 +258,20 @@ func TouchDirChain(finalPath, baseDir string) error {
 	if err != nil {
 		return err
 	}
+	protectedIDs := make(map[dirID]struct{}, len(protected))
 	for _, p := range protected {
-		if pathWithin(p, base) {
+		lp, lErr := longPath(p)
+		if lErr != nil {
+			if !errors.Is(lErr, os.ErrNotExist) {
+				return lErr
+			}
+			lp = filepath.Clean(p)
+		}
+		if pathWithin(lp, base) {
 			return nil
+		}
+		if id, ok := lookupDirID(lp); ok {
+			protectedIDs[id] = struct{}{}
 		}
 	}
 
@@ -215,13 +306,14 @@ func TouchDirChain(finalPath, baseDir string) error {
 			return nil
 		}
 		if touch {
-			// Reject alternate spellings such as short names of protected roots.
-			buf := make([]uint16, len(current)+8)
-			n, err := windows.GetFinalPathNameByHandle(h, &buf[0], uint32(len(buf)), 0)
+			if _, blocked := protectedIDs[dirID{vol: info.VolumeSerialNumber, high: info.FileIndexHigh, low: info.FileIndexLow}]; blocked {
+				return nil
+			}
+			final, err := finalPathByHandle(h)
 			if err != nil {
 				return err
 			}
-			if int(n) >= len(buf) || !strings.EqualFold(windows.UTF16ToString(buf[:n]), "\\\\?\\"+current) {
+			if !strings.EqualFold(final, `\\?\`+current) {
 				return nil
 			}
 			managed = append(managed, h)

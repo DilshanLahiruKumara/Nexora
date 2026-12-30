@@ -9,6 +9,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
 var testOld = time.Now().Add(-48 * time.Hour).Truncate(time.Second)
@@ -144,5 +146,92 @@ func TestTouchDirChainRequiresKnownFolders(t *testing.T) {
 	ageDirs(t, base)
 	if TouchDirChain(filepath.Join(base, "file.zip"), base) == nil || !stale(t, base) {
 		t.Fatal("failed open")
+	}
+}
+
+func shortPath(t *testing.T, p string) string {
+	t.Helper()
+	src, err := windows.UTF16PtrFromString(NormalizeLongPath(p))
+	if err != nil {
+		t.Fatal(err)
+	}
+	size := max(260, len(p)+16)
+	for i := 0; i < 4; i++ {
+		buf := make([]uint16, size)
+		n, err := windows.GetShortPathName(src, &buf[0], uint32(len(buf)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if int(n) >= len(buf) {
+			size = int(n) + 1
+			continue
+		}
+		return windows.UTF16ToString(buf[:n])
+	}
+	t.Fatalf("GetShortPathName(%q): path kept growing", p)
+	return ""
+}
+
+func TestTouchDirChainShortPath(t *testing.T) {
+	downloads := filepath.Join(t.TempDir(), "LongRunnerAdminDir", "Downloads")
+	base := filepath.Join(downloads, "Nexora")
+	leaf := filepath.Join(base, "Archives", "Deep")
+	if err := os.MkdirAll(leaf, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	all := []string{leaf, filepath.Dir(leaf), base, downloads}
+	withProtected(t, downloads)
+
+	shortLeaf := shortPath(t, leaf)
+	shortBase := shortPath(t, base)
+	shortDownloads := shortPath(t, downloads)
+	if shortLeaf == leaf {
+		t.Logf("note: volume did not generate an 8.3 short name for %q", leaf)
+	}
+
+	// 1. Both finalPath and baseDir given as 8.3 short paths.
+	ageDirs(t, all...)
+	if err := TouchDirChain(filepath.Join(shortLeaf, "f.zip"), shortBase); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range all[:3] {
+		if stale(t, d) {
+			t.Fatalf("short/short: %s not refreshed (leaf=%q base=%q)", d, shortLeaf, shortBase)
+		}
+	}
+	if !stale(t, downloads) {
+		t.Fatal("short/short: touched protected downloads dir")
+	}
+
+	// 2. Mixed long/short combinations.
+	for _, c := range []struct {
+		name, final, base string
+	}{
+		{"long/short", filepath.Join(leaf, "f.zip"), shortBase},
+		{"short/long", filepath.Join(shortLeaf, "f.zip"), base},
+	} {
+		ageDirs(t, all...)
+		if err := TouchDirChain(c.final, c.base); err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		for _, d := range all[:3] {
+			if stale(t, d) {
+				t.Fatalf("%s: %s not refreshed", c.name, d)
+			}
+		}
+		if !stale(t, downloads) {
+			t.Fatalf("%s: touched protected downloads dir", c.name)
+		}
+	}
+
+	// 3. Protected folder passed via its 8.3 short path must still be rejected.
+	ageDirs(t, all...)
+	if err := TouchDirChain(filepath.Join(shortLeaf, "f.zip"), shortDownloads); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range all {
+		if !stale(t, d) {
+			t.Fatalf("short protected base touched %s", d)
+		}
 	}
 }
